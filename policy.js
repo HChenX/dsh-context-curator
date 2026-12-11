@@ -1,0 +1,132 @@
+/**
+ * Pure budget and range-selection math for the curator engine.
+ *
+ * The base engine's `selectCompactableRange` is not exported, so this module
+ * mirrors its observable contract: never touch the system head, keep a priced
+ * recent tail, never split an assistant tool-call/result pair, and never pick a
+ * range that is too small to justify a surface rewrite.
+ */
+
+/**
+ * Resolve the concrete pressure budgets for one routed target.
+ * @param config - resolved curator configuration.
+ * @param info - adapter model info (`context.contextWindow`, `defaultMaxTokens`).
+ * @param header - latest durable request header, when one exists.
+ * @returns frozen budgets, or throws with an actionable message.
+ */
+export function resolvePolicy(config, info, header) {
+  const contextWindow = info?.context?.contextWindow
+  if (!Number.isSafeInteger(contextWindow) || contextWindow <= 0) {
+    throw new Error(
+      'context-curator: the routed model declares no context capacity; '
+      + 'configure contextWindow on that adapter model',
+    )
+  }
+  const reserved = header?.config?.maxTokens ?? info?.defaultMaxTokens ?? 0
+  if (!Number.isSafeInteger(reserved) || reserved < 0) {
+    throw new Error('context-curator: the routed output reservation must be a non-negative integer')
+  }
+  const messageBudget = contextWindow - reserved
+  const pressureBudget = messageBudget - config.headroomTokens
+  if (pressureBudget <= 0) {
+    throw new Error(
+      `context-curator: ${contextWindow}-token window minus ${reserved} reserved output minus `
+      + `${config.headroomTokens} headroom leaves no pressure budget; lower headroomTokens or maxTokens`,
+    )
+  }
+  const ratioCap = Math.floor(contextWindow * config.thresholdRatio)
+  const hard = Math.floor(Math.min(
+    ratioCap,
+    pressureBudget,
+    config.thresholdTokens === null ? Number.POSITIVE_INFINITY : config.thresholdTokens,
+  ))
+  const retain = config.retainTokens
+  if (retain >= hard) {
+    throw new Error(
+      `context-curator: retainTokens (${retain}) must be below the resolved threshold (${hard})`,
+    )
+  }
+  // A shallow target would re-trigger immediately, so never retain more than
+  // half the trigger as the post-checkpoint working set.
+  const target = Math.max(retain + 1, Math.min(config.targetTokens, Math.floor(hard / 2), hard - 1))
+  const clearAt = Math.max(target + 1, Math.min(config.clear.clearAtTokens, hard - 1))
+  return Object.freeze({
+    contextWindow,
+    reserved,
+    hard,
+    target,
+    retain,
+    clearAt,
+    minShadowTokens: config.minShadowTokens,
+  })
+}
+
+/**
+ * Choose the oldest balanced surface span to replace with one checkpoint.
+ * @param input.nodes - priced surface nodes from `tokenMeter.measure()`.
+ * @param input.surface - current surface seqs, head to tail.
+ * @param input.systemHeadSeq - seq known to hold the surface-node-0 system message, or null.
+ * @param input.isBalancedBefore - predicate: cutting before this seq keeps tool pairs paired.
+ * @param input.isToolResult - predicate: this seq is a tool result, when retention needs it.
+ * @param input.retainTokens - priced recent tail kept verbatim.
+ * @param input.retainToolResults - last N tool results kept whole regardless of the token tail.
+ * @param input.minShadowTokens - minimum priced size of the shadowed span.
+ * @param input.protectedIndex - first index the range end must stay below, or null.
+ * @returns inclusive index range and its priced size, or null when no useful span exists.
+ */
+export function selectRange(input) {
+  const { nodes, surface, systemHeadSeq, isBalancedBefore, retainTokens, minShadowTokens } = input
+  if (nodes.length === 0 || surface.length === 0 || nodes.length !== surface.length) return null
+  const firstIdx = systemHeadSeq !== null && surface[0] === systemHeadSeq ? 1 : 0
+
+  let accumulated = 0
+  let keepFrom = nodes.length
+  for (let index = nodes.length - 1; index >= 0; index -= 1) {
+    accumulated += nodes[index].tokens
+    keepFrom = index
+    if (accumulated >= retainTokens) break
+  }
+  if (keepFrom >= nodes.length) keepFrom = nodes.length - 1
+
+  // Keep the last N tool results whole: a single large read must not be cut in
+  // half just because the token tail happened to be smaller.
+  if (input.retainToolResults > 0 && typeof input.isToolResult === 'function') {
+    let seen = 0
+    let index = surface.length - 1
+    for (; index >= firstIdx; index -= 1) {
+      if (input.isToolResult(surface[index])) seen += 1
+      if (seen >= input.retainToolResults) break
+    }
+    if (seen >= input.retainToolResults && index < keepFrom) keepFrom = index
+  }
+
+  // Best-effort instruction protection: keep the last user message only when
+  // doing so still leaves a useful span. A single old instruction at the head
+  // of a long turn must not make compaction impossible; the summary carries it
+  // verbatim instead.
+  if (input.protectedIndex !== null && input.protectedIndex < keepFrom) {
+    const candidate = input.protectedIndex
+    let candidateShadowed = 0
+    for (let index = firstIdx; index < candidate; index += 1) candidateShadowed += nodes[index].tokens
+    if (candidate > firstIdx && candidateShadowed >= minShadowTokens) keepFrom = candidate
+  }
+
+  while (keepFrom > firstIdx && !isBalancedBefore(surface[keepFrom])) keepFrom -= 1
+  if (keepFrom <= firstIdx) return null
+
+  let shadowed = 0
+  for (let index = firstIdx; index < keepFrom; index += 1) shadowed += nodes[index].tokens
+  if (shadowed < minShadowTokens) return null
+
+  return Object.freeze({ startIdx: firstIdx, endIdx: keepFrom - 1, shadowedTokens: shadowed })
+}
+
+/**
+ * Decide whether a clearing pass is worth its cache cost.
+ * @param tokensRemoved - estimated tokens removed by the planned replacements.
+ * @param minClearTokens - configured floor.
+ * @returns whether the pass should be applied.
+ */
+export function clearIsWorthIt(tokensRemoved, minClearTokens) {
+  return tokensRemoved >= minClearTokens
+}

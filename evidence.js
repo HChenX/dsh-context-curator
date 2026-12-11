@@ -1,0 +1,138 @@
+/**
+ * Deterministic evidence extraction for the summarizer.
+ *
+ * The evidence pack is appended to the compaction instruction, not to the
+ * replayed conversation prefix, so the provider's warm prefix cache survives.
+ * It gives the summarizer exact paths, commands, error strings, and verbatim
+ * user directives it would otherwise paraphrase away.
+ */
+
+/** Read the concatenated text of a content-block list. */
+export function textOf(content) {
+  if (!Array.isArray(content)) return ''
+  let text = ''
+  for (const block of content) {
+    if (block?.type === 'text' && typeof block.text === 'string') text += block.text
+  }
+  return text
+}
+
+/** Parse a tool-call argument string, returning null for malformed JSON. */
+export function parseArgs(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed !== null && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/** Detect the dominant language of the user's own messages. */
+export function detectLanguage(messages, configured = 'auto') {
+  if (configured === 'en' || configured === 'zh') return configured
+  let cjk = 0
+  let total = 0
+  for (const message of messages ?? []) {
+    if (message?.role !== 'user') continue
+    const kind = message.source?.kind
+    if (kind !== undefined && kind !== 'user') continue
+    const text = textOf(message.content)
+    for (const char of text) {
+      if (/\s/.test(char)) continue
+      total += 1
+      if (/[\u3400-\u9fff\uf900-\ufaff]/.test(char)) cjk += 1
+    }
+  }
+  if (total === 0) return 'en'
+  return cjk / total >= 0.06 ? 'zh' : 'en'
+}
+
+/** Clip one line so a single item cannot dominate the pack. */
+function clip(text, max) {
+  const single = String(text).replaceAll(/\s+/g, ' ').trim()
+  return single.length <= max ? single : `${single.slice(0, max - 1)}…`
+}
+
+/**
+ * Build the deterministic evidence sheet for one shadowed span.
+ * @param messages - the replayed messages of the span.
+ * @param options.maxTokens - approximate size budget.
+ * @returns the evidence text (empty string when nothing was extracted).
+ */
+export function buildEvidence(messages, options = {}) {
+  const maxChars = Math.max(400, (options.maxTokens ?? 1500) * 4)
+  const directives = []
+  const files = new Map()
+  const commands = []
+  const errors = []
+  const calls = new Map()
+
+  for (const message of messages ?? []) {
+    if (message?.role === 'assistant') {
+      for (const block of message.content ?? []) {
+        if (block?.type === 'tool-call' && typeof block.id === 'string') calls.set(block.id, block)
+      }
+      continue
+    }
+    if (message?.role === 'tool') {
+      const call = message.toolCallId === undefined ? undefined : calls.get(message.toolCallId)
+      const name = typeof call?.name === 'string' ? call.name : 'tool'
+      const args = parseArgs(call?.arguments)
+      const text = textOf(message.content)
+      if (args !== null && typeof args.command === 'string' && (name === 'bash' || name === 'pwsh')) {
+        commands.push(clip(args.command, 100))
+      }
+      if (message.isError) {
+        if (text.length > 0) errors.push(clip(`[${name}] ${text}`, 220))
+        continue
+      }
+      if (args !== null && typeof args.file_path === 'string' && (name === 'read' || name === 'edit' || name === 'write')) {
+        const entry = files.get(args.file_path) ?? { ops: [], last: name }
+        entry.ops.push(name)
+        entry.last = name
+        files.set(args.file_path, entry)
+      }
+      continue
+    }
+    if (message?.role === 'user') {
+      const kind = message.source?.kind
+      if (kind !== undefined && kind !== 'user') continue
+      const text = textOf(message.content)
+      if (text.trim().length > 0) directives.push(clip(text, 400))
+    }
+  }
+
+  const sections = []
+  if (directives.length > 0) {
+    sections.push('USER DIRECTIVES (verbatim, newest last):\n'
+      + directives.slice(-12).map(line => `- ${line}`).join('\n'))
+  }
+  if (files.size > 0) {
+    const lines = [...files.entries()].slice(-40).map(([path, entry]) => (
+      `- ${path} — ${entry.ops.length} op(s), last ${entry.last}`
+    ))
+    sections.push(`FILES TOUCHED:\n${lines.join('\n')}`)
+  }
+  if (commands.length > 0) {
+    sections.push('COMMANDS RUN:\n' + [...new Set(commands)].slice(-20).map(line => `- ${line}`).join('\n'))
+  }
+  if (errors.length > 0) {
+    sections.push('ERRORS SEEN:\n' + [...new Set(errors)].slice(-10).map(line => `- ${line}`).join('\n'))
+  }
+  if (sections.length === 0) return ''
+
+  const header = 'EVIDENCE (deterministic extraction from the span; exact strings, do not paraphrase):\n'
+  let text = header + sections.join('\n\n')
+  if (text.length <= maxChars) return text
+
+  // Keep directives first; drop later sections until the pack fits.
+  const kept = [sections[0]]
+  for (const section of sections.slice(1)) {
+    const next = header + [...kept, section].join('\n\n')
+    if (next.length > maxChars) break
+    kept.push(section)
+  }
+  text = header + kept.join('\n\n')
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`
+}

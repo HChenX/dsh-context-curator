@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Context curator",
+    "description": "Tiered context management: clears stale tool output, checkpoints with evidence, and keeps a tail focus card.",
+    "detail": "docs/DETAIL.md"
+  }
+}

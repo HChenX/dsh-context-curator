@@ -1,0 +1,271 @@
+/**
+ * Configuration defaults, validation, and the projection of the public config
+ * onto the fields `@deepseek-ai/dsh-compaction-basic` understands.
+ *
+ * This module is dependency-free on purpose: unit tests import it directly,
+ * and the base engine never sees the curator-only keys.
+ */
+
+/** Tool names whose repeated calls can be collapsed without losing state. */
+export const READ_ONLY_TOOLS = Object.freeze(['read', 'grep', 'glob'])
+
+/** Tool names whose later output supersedes every earlier output. */
+export const POLL_TOOLS = Object.freeze(['job_output', 'job_list', 'schedule_list', 'schedule_view'])
+
+/** Absolute defaults; the preset may override any of them. */
+export const DEFAULTS = Object.freeze({
+  thresholdRatio: 0.42,
+  thresholdTokens: 400_000,
+  targetTokens: 120_000,
+  retainTokens: 24_000,
+  // Keep the last N tool results whole, even when the token tail is smaller.
+  retainToolResults: 3,
+  headroomTokens: 32_768,
+  minShadowTokens: 40_000,
+  maxRounds: 3,
+  keepCurrentTurn: false,
+  protectLastUserMessage: true,
+  maxTokens: 16_384,
+  compactionRetries: 1,
+  maxOverflowRetries: 1,
+  auto: true,
+  summarizationProvider: '',
+  summarizationModel: '',
+  modelPolicies: [],
+  clear: Object.freeze({
+    // Off by default: every rewrite invalidates the provider's prefix cache,
+    // and a 5-pass prune cycle measured 99% -> 70% cache hits. Enable it only
+    // when junk growth matters more than cache stability.
+    enabled: false,
+    clearAtTokens: 300_000,
+    minClearTokens: 40_000,
+    minResultChars: 200,
+    maxReplacementsPerPass: 40,
+    staleRead: true,
+    duplicateCalls: true,
+    stalePolls: true,
+    excludeTools: Object.freeze(['read_image']),
+  }),
+  summary: Object.freeze({
+    mode: 'curator',
+    language: 'auto',
+    includeFileLedger: true,
+    evidenceMaxTokens: 1500,
+  }),
+  focus: Object.freeze({
+    enabled: true,
+    order: 220,
+    maxChars: 1600,
+    includeGoal: true,
+    includeTodos: true,
+    includeRecentFiles: true,
+    includeLastInstruction: true,
+    includeResume: true,
+  }),
+})
+
+const TOP_LEVEL_KEYS = new Set([
+  'thresholdRatio', 'thresholdTokens', 'targetTokens', 'retainTokens', 'retainToolResults', 'headroomTokens',
+  'minShadowTokens', 'maxRounds', 'keepCurrentTurn', 'protectLastUserMessage',
+  'maxTokens', 'compactionRetries', 'maxOverflowRetries', 'auto',
+  'summarizationProvider', 'summarizationModel', 'modelPolicies',
+  'clear', 'summary', 'focus',
+])
+
+const CLEAR_KEYS = new Set([
+  'enabled', 'clearAtTokens', 'minClearTokens', 'minResultChars', 'maxReplacementsPerPass',
+  'staleRead', 'duplicateCalls', 'stalePolls', 'excludeTools',
+])
+
+const SUMMARY_KEYS = new Set(['mode', 'language', 'includeFileLedger', 'evidenceMaxTokens'])
+
+const FOCUS_KEYS = new Set([
+  'enabled', 'order', 'maxChars', 'includeGoal', 'includeTodos',
+  'includeRecentFiles', 'includeLastInstruction', 'includeResume',
+])
+
+const SUMMARY_MODES = new Set(['curator', 'augment', 'basic'])
+const LANGUAGES = new Set(['auto', 'en', 'zh'])
+
+/** Reject a key that no configuration layer consumes. */
+function rejectUnknown(source, allowed, name) {
+  for (const key of Object.keys(source)) {
+    if (!allowed.has(key)) throw new Error(`context-curator: unknown ${name} key ${JSON.stringify(key)}`)
+  }
+}
+
+/** Accept a positive safe integer, or throw with the exact field name. */
+function positiveInt(value, name) {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`context-curator: ${name} must be a positive safe integer, got ${String(value)}`)
+  }
+  return value
+}
+
+/** Accept a non-negative safe integer, or throw with the exact field name. */
+function nonNegativeInt(value, name) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`context-curator: ${name} must be a non-negative safe integer, got ${String(value)}`)
+  }
+  return value
+}
+
+/** Accept a boolean, or throw with the exact field name. */
+function boolean(value, name) {
+  if (typeof value !== 'boolean') throw new Error(`context-curator: ${name} must be a boolean`)
+  return value
+}
+
+/** Merge one nested section over its defaults, rejecting unknown keys. */
+function section(raw, defaults, allowed, name) {
+  if (raw === undefined) return { ...defaults }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`context-curator: ${name} must be an object`)
+  }
+  rejectUnknown(raw, allowed, name)
+  return { ...defaults, ...raw }
+}
+
+/**
+ * Validate one raw row configuration and merge it over the defaults.
+ * @param raw - untrusted Loader row configuration.
+ * @returns a detached, frozen configuration with every default applied.
+ */
+export function resolveConfig(raw = {}) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('context-curator: configuration must be an object')
+  }
+  rejectUnknown(raw, TOP_LEVEL_KEYS, 'configuration')
+
+  const clear = section(raw.clear, DEFAULTS.clear, CLEAR_KEYS, 'clear')
+  const summary = section(raw.summary, DEFAULTS.summary, SUMMARY_KEYS, 'summary')
+  const focus = section(raw.focus, DEFAULTS.focus, FOCUS_KEYS, 'focus')
+
+  const get = (key) => (raw[key] === undefined ? DEFAULTS[key] : raw[key])
+
+  const thresholdRatio = get('thresholdRatio')
+  if (typeof thresholdRatio !== 'number' || !(thresholdRatio > 0) || thresholdRatio > 1) {
+    throw new Error('context-curator: thresholdRatio must be a number in (0, 1]')
+  }
+  const thresholdTokens = get('thresholdTokens')
+  if (thresholdTokens !== null && thresholdTokens !== undefined) positiveInt(thresholdTokens, 'thresholdTokens')
+
+  const retainTokens = positiveInt(get('retainTokens'), 'retainTokens')
+  const retainToolResults = nonNegativeInt(get('retainToolResults'), 'retainToolResults')
+  const targetTokens = positiveInt(get('targetTokens'), 'targetTokens')
+  const headroomTokens = nonNegativeInt(get('headroomTokens'), 'headroomTokens')
+  const minShadowTokens = nonNegativeInt(get('minShadowTokens'), 'minShadowTokens')
+  const maxRounds = positiveInt(get('maxRounds'), 'maxRounds')
+  const maxTokens = positiveInt(get('maxTokens'), 'maxTokens')
+  const compactionRetries = nonNegativeInt(get('compactionRetries'), 'compactionRetries')
+  const maxOverflowRetries = nonNegativeInt(get('maxOverflowRetries'), 'maxOverflowRetries')
+
+  const clearEnabled = boolean(clear.enabled, 'clear.enabled')
+  const clearAtTokens = positiveInt(clear.clearAtTokens, 'clear.clearAtTokens')
+  const minClearTokens = nonNegativeInt(clear.minClearTokens, 'clear.minClearTokens')
+  const minResultChars = positiveInt(clear.minResultChars, 'clear.minResultChars')
+  const maxReplacementsPerPass = nonNegativeInt(clear.maxReplacementsPerPass, 'clear.maxReplacementsPerPass')
+  for (const key of ['staleRead', 'duplicateCalls', 'stalePolls']) boolean(clear[key], `clear.${key}`)
+  if (!Array.isArray(clear.excludeTools) || clear.excludeTools.some(tool => typeof tool !== 'string')) {
+    throw new Error('context-curator: clear.excludeTools must be an array of tool names')
+  }
+  if (!SUMMARY_MODES.has(summary.mode)) {
+    throw new Error(`context-curator: summary.mode must be one of ${[...SUMMARY_MODES].join(', ')}`)
+  }
+  if (!LANGUAGES.has(summary.language)) {
+    throw new Error(`context-curator: summary.language must be one of ${[...LANGUAGES].join(', ')}`)
+  }
+  boolean(summary.includeFileLedger, 'summary.includeFileLedger')
+  const evidenceMaxTokens = positiveInt(summary.evidenceMaxTokens, 'summary.evidenceMaxTokens')
+
+  const focusEnabled = boolean(focus.enabled, 'focus.enabled')
+  const focusOrder = nonNegativeInt(focus.order, 'focus.order')
+  const focusMaxChars = positiveInt(focus.maxChars, 'focus.maxChars')
+  const includeResume = boolean(focus.includeResume, 'focus.includeResume')
+  for (const key of ['includeGoal', 'includeTodos', 'includeRecentFiles', 'includeLastInstruction']) {
+    boolean(focus[key], `focus.${key}`)
+  }
+
+  const resolved = {
+    thresholdRatio,
+    thresholdTokens: thresholdTokens ?? null,
+    targetTokens,
+    retainTokens,
+    retainToolResults,
+    headroomTokens,
+    minShadowTokens,
+    maxRounds,
+    keepCurrentTurn: boolean(get('keepCurrentTurn'), 'keepCurrentTurn'),
+    protectLastUserMessage: boolean(get('protectLastUserMessage'), 'protectLastUserMessage'),
+    maxTokens,
+    compactionRetries,
+    maxOverflowRetries,
+    auto: boolean(get('auto'), 'auto'),
+    summarizationProvider: String(get('summarizationProvider') ?? ''),
+    summarizationModel: String(get('summarizationModel') ?? ''),
+    modelPolicies: Array.isArray(get('modelPolicies')) ? [...get('modelPolicies')] : [],
+    clear: {
+      ...clear,
+      excludeTools: [...clear.excludeTools],
+      enabled: clearEnabled,
+      clearAtTokens,
+      minClearTokens,
+      minResultChars,
+      maxReplacementsPerPass,
+    },
+    summary: {
+      mode: summary.mode,
+      language: summary.language,
+      includeFileLedger: summary.includeFileLedger,
+      evidenceMaxTokens,
+    },
+    focus: {
+      enabled: focusEnabled,
+      order: focusOrder,
+      maxChars: focusMaxChars,
+      includeGoal: focus.includeGoal,
+      includeTodos: focus.includeTodos,
+      includeRecentFiles: focus.includeRecentFiles,
+      includeLastInstruction: focus.includeLastInstruction,
+      includeResume,
+    },
+  }
+  if (resolved.thresholdTokens !== null && resolved.retainTokens >= resolved.thresholdTokens) {
+    throw new Error('context-curator: retainTokens must be below thresholdTokens')
+  }
+  if (resolved.retainTokens >= resolved.targetTokens) {
+    throw new Error('context-curator: retainTokens must be below targetTokens')
+  }
+  return deepFreeze(resolved)
+}
+
+/** Freeze a plain configuration tree in place. */
+export function deepFreeze(value) {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) deepFreeze(child)
+    Object.freeze(value)
+  }
+  return value
+}
+
+/**
+ * Project the resolved configuration onto the base engine's accepted keys.
+ * The base validates unknown keys and rejects retainRatio together with
+ * retainTokens, so only the absolute retention form is passed.
+ * @param config - resolved curator configuration.
+ * @returns the exact `BasicCompactionConfig` subset.
+ */
+export function toBaseConfig(config) {
+  return {
+    thresholdRatio: config.thresholdRatio,
+    headroomTokens: config.headroomTokens,
+    retainTokens: config.retainTokens,
+    maxTokens: config.maxTokens,
+    compactionRetries: config.compactionRetries,
+    maxOverflowRetries: config.maxOverflowRetries,
+    auto: config.auto,
+    summarizationProvider: config.summarizationProvider,
+    summarizationModel: config.summarizationModel,
+    modelPolicies: config.modelPolicies.map(policy => ({ ...policy })),
+  }
+}

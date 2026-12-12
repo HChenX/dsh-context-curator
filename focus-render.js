@@ -36,17 +36,18 @@ export function renderFocus(state, maxChars) {
     lines.push('Resume after checkpoint:')
     for (const item of state.resume.slice(0, 3)) lines.push(`- ${item}`)
   }
-  if (Array.isArray(state.files) && state.files.length > 0) {
-    lines.push('Recently touched: ' + state.files.slice(0, 6).map(file => `${file.path} (${file.op})`).join(', '))
-  }
   if (typeof state.lastInstruction === 'string' && state.lastInstruction.length > 0) {
     lines.push(`Last user instruction: ${state.lastInstruction}`)
+  }
+  if (Array.isArray(state.files) && state.files.length > 0) {
+    lines.push('Recently touched: ' + state.files.slice(0, 6).map(file => `${file.path} (${file.op})`).join(', '))
   }
   if (lines.length === 0) return ''
 
   let text = lines.join('\n')
   if (text.length <= maxChars) return text
-  // Drop from the tail of the card (files, then todos) before clipping text.
+  // Drop the least important tail (the file list) before clipping text; the
+  // last user instruction and the resume actions stay longer.
   while (lines.length > 1 && lines.join('\n').length > maxChars) lines.pop()
   text = lines.join('\n')
   return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`

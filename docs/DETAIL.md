@@ -82,6 +82,9 @@ pretending nothing is lost:
 - In the production preset the trigger is 400k and the post-checkpoint target
   is 120k, leaving ~280k of headroom: a re-read after a checkpoint cannot
   immediately trigger another one.
+- Manual `/compact` keeps the shipped behaviour (a deep cut that keeps only the
+  last unit); `retainToolResults` and `protectLastUserMessage` apply to the
+  automatic pressure checkpoints.
 
 ## Safety properties
 

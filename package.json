@@ -1,11 +1,12 @@
 {
   "name": "@local/dsh-context-curator",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "private": true,
   "type": "module",
   "description": "Tiered context curation for DeepSeek Harness: deterministic tool-result clearing, evidence-backed checkpoints, and a tail focus card.",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./settings": "./settings.js",
     "./settings/locale/*.json": "./settings/locale/*.json",
     "./locale/*.json": "./locale/*.json",
@@ -13,6 +14,7 @@
   },
   "files": [
     "index.js",
+    "client.js",
     "settings.js",
     "settings/locale",
     "engine.js",
@@ -35,6 +37,10 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
     }
   }
 }

@@ -100,9 +100,10 @@ pretending nothing is lost:
 
 ## How to use
 
-1. The bundle is installed in the `web` profile and adds the **Curator** agent
-   preset.
-2. Open **Settings → General → Agent preset** and select **Curator**.
+1. The bundle is installed in the `web` profile and adds the **整理模式**
+   agent preset (based on the shipped `ptc` preset) plus the **整理模式（测试）**
+   test preset.
+2. Open **Settings → General → Agent preset** and select **整理模式**.
 3. Start a new session. Existing sessions keep the preset they started with.
 
 `/compact` keeps working and is the way to force a checkpoint below the trigger.
@@ -115,9 +116,9 @@ pretending nothing is lost:
   `<profile>/node_modules`: it makes the host load its own packages through the
   profile path, so their sibling dependencies (`koffi`, `zod`, …) can no longer
   be resolved and every subprocess tool fails with `Cannot find module 'koffi'`.
-- The `curator` preset is a copy of the shipped `cordis` preset. After a DSH
-  upgrade, compare it with the shipped preset and re-install if the plugin list
-  changed.
+- The `整理模式` preset is a copy of the shipped `ptc` preset with this
+  bundle's compaction backend. After a DSH upgrade, compare it with the shipped
+  preset and re-install if the plugin list changed.
 - `curator-bench` is a test-only preset with a 90k trigger, used to force
   compaction inside a short realistic coding session. Do not use it for daily
   work.

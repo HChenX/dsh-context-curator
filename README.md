@@ -45,8 +45,9 @@ locale/ icon.svg docs/ test/
 ## Install
 
 Install the package as a local bundle in a DSH profile (Plugin Manager or
-`dsh plugin --profile <name> add <dir>`), then select the **Curator** preset in
-Settings → General → Agent preset and start a new session.
+`dsh plugin --profile <name> add <dir>`), then select the **整理模式** preset in
+Settings → General → Agent preset and start a new session. The benchmark preset
+appears as **整理模式（测试）**.
 
 The bundle imports the shipped `@deepseek-ai/*` packages at runtime. Keep a
 `node_modules/@deepseek-ai` junction to the installation **inside the bundle**;
@@ -67,8 +68,9 @@ evidence, focus rendering) and config validation.
 
 - Every checkpoint invalidates the prefix cache once; the hit rate recovers on
   the next request. Between checkpoints the plugin writes nothing.
-- The `curator` preset is a copy of the shipped `cordis` preset; after a DSH
-  upgrade, compare the plugin list and reinstall if it changed.
+- The `整理模式` preset is a copy of the shipped `ptc` preset with this
+  bundle's compaction backend; after a DSH upgrade, compare the plugin list and
+  reinstall if it changed.
 - `curator-bench` is a test-only preset with a 65k trigger used to force
   compaction in a short session.
 

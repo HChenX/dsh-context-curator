@@ -1,24 +1,22 @@
 # Context Curator bundle patch.
 #
-# Adds one agent preset, `curator`: the shipped `cordis` preset with its
-# compaction backend replaced by this bundle's tiered engine. The shipped
-# presets stay untouched, so switching back is a settings change, not a
-# reinstall.
+# Adds two agent presets based on the shipped `ptc` preset: the same tools and
+# delegation, with the compaction backend replaced by this bundle's tiered
+# engine. The shipped presets stay untouched, so switching back is a settings
+# change, not a reinstall.
 - insert:
     - id: preset-curator
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: curator
-        name: Curator
-        description: 'Tiered context curation: clears stale tool output, checkpoints with evidence, and keeps a tail focus card.'
+        name: 整理模式
+        description: '在 PTC 模式基础上加入分层上下文管理：清理过时的工具输出、生成带证据的检查点，并在尾部保留焦点卡。'
         order: 5
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: >-
-                You are a coding agent powered by the {{model}} model.
-                You help the user customize DeepSeek Harness itself.
+              prefix: You are a coding agent powered by the {{model}} model.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -43,6 +41,10 @@
             name: '@deepseek-ai/dsh-tool-jobs'
           - id: tool-schedule
             name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
           - id: command-goal
             name: '@deepseek-ai/dsh-command-goal'
           - id: tool-goal
@@ -75,15 +77,10 @@
               compaction: true
               toolResultPruner: true
             config:
-              # Tiered curator engine: clears stale tool output first, then
-              # replaces the oldest balanced span with an evidence-backed
-              # checkpoint. `/compact` and the pruner keep working unchanged.
               - id: compaction-curator
                 name: '@local/dsh-context-curator'
                 config:
                   thresholdRatio: 0.42
-                  # Cache-first tuning: one checkpoint per ~280k tokens of
-                  # growth, and no prune-only passes between checkpoints.
                   thresholdTokens: 400000
                   targetTokens: 120000
                   retainTokens: 24000
@@ -97,18 +94,10 @@
                   compactionRetries: 1
                   maxOverflowRetries: 1
                   clear:
-                    # Disabled by default; enable for a single pass near the
-                    # threshold when junk growth outranks cache stability.
                     enabled: false
                     clearAtTokens: 300000
                     minClearTokens: 40000
                     minResultChars: 200
-                    maxReplacementsPerPass: 40
-                    staleRead: true
-                    duplicateCalls: true
-                    stalePolls: true
-                    excludeTools:
-                      - read_image
                   summary:
                     mode: curator
                     language: auto
@@ -155,10 +144,12 @@
                   toolName: subagent_fork
               - id: workflow-ptc
                 name: '@deepseek-ai/dsh-workflow-ptc'
+                disabled: true
                 config:
                   provider: spawn
               - id: tool-workflow
                 name: '@deepseek-ai/dsh-tool-workflow'
+                disabled: true
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
@@ -170,25 +161,20 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
-          - id: tool-cordis
-            name: '@deepseek-ai/dsh-tool-cordis'
-          - id: skill-filesystem
-            name: '@deepseek-ai/dsh-skill-filesystem'
-            config:
-              customSkillDirs:
-                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-executor-ptc
+            name: '@deepseek-ai/dsh-tool-executor-ptc'
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-office
+            name: '@deepseek-ai/dsh-tool-office'
           - id: tool-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
-            disabled: !!js "!ctx.get('profileContext')"
+            disabled: true
           - id: tool-plugin-market
             name: '@deepseek-ai/dsh-plugin-market/tools'
-            disabled: !!js "!ctx.get('profileContext')"
+            disabled: true
 
-# Benchmark preset: identical to `curator` except for a low trigger, so a
+# Benchmark preset: the same PTC-based composition with a low trigger, so a
 # realistic coding session compacts within one sitting. Production stays at
 # 400k; use this preset only for tests.
 - insert:
@@ -196,16 +182,14 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: curator-bench
-        name: Curator bench
-        description: 'Test-only preset with a 65k trigger to force compaction during a realistic coding session.'
+        name: 整理模式（测试）
+        description: '仅供测试：PTC 模式的 65k 触发变体，用于在真实编码会话中强制压缩。'
         order: 6
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: >-
-                You are a coding agent powered by the {{model}} model.
-                You help the user customize DeepSeek Harness itself.
+              prefix: You are a coding agent powered by the {{model}} model.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -230,6 +214,10 @@
             name: '@deepseek-ai/dsh-tool-jobs'
           - id: tool-schedule
             name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
           - id: command-goal
             name: '@deepseek-ai/dsh-command-goal'
           - id: tool-goal
@@ -329,10 +317,12 @@
                   toolName: subagent_fork
               - id: workflow-ptc
                 name: '@deepseek-ai/dsh-workflow-ptc'
+                disabled: true
                 config:
                   provider: spawn
               - id: tool-workflow
                 name: '@deepseek-ai/dsh-tool-workflow'
+                disabled: true
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
@@ -344,20 +334,15 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
-          - id: tool-cordis
-            name: '@deepseek-ai/dsh-tool-cordis'
-          - id: skill-filesystem
-            name: '@deepseek-ai/dsh-skill-filesystem'
-            config:
-              customSkillDirs:
-                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-executor-ptc
+            name: '@deepseek-ai/dsh-tool-executor-ptc'
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-office
+            name: '@deepseek-ai/dsh-tool-office'
           - id: tool-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
-            disabled: !!js "!ctx.get('profileContext')"
+            disabled: true
           - id: tool-plugin-market
             name: '@deepseek-ai/dsh-plugin-market/tools'
-            disabled: !!js "!ctx.get('profileContext')"
+            disabled: true

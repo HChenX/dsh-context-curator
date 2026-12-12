@@ -9,17 +9,7 @@
 
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { parseArgs } from './evidence.js'
-import { clipInstruction, renderFocus } from './focus-render.js'
-
-/** One-line target for a tool call, used by the post-checkpoint resume card. */
-function actionTarget(args) {
-  if (args === null) return ''
-  if (typeof args.file_path === 'string') return args.file_path
-  if (typeof args.command === 'string') return args.command.replaceAll(/\s+/g, ' ').slice(0, 60)
-  if (typeof args.pattern === 'string') return args.pattern
-  if (typeof args.job_id === 'string') return `job ${args.job_id}`
-  return ''
-}
+import { actionTarget, clipInstruction, renderFocus } from './focus-render.js'
 
 /**
  * Collect focus state from the live session. The scan is bounded and

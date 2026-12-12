@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-context-curator",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "description": "Tiered context curation for DeepSeek Harness: deterministic tool-result clearing, evidence-backed checkpoints, and a tail focus card.",

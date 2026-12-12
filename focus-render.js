@@ -3,6 +3,24 @@
  * unit-tested without the Harness runtime.
  */
 
+/** One-line target for a tool call, used by the post-checkpoint resume card. */
+export function actionTarget(args) {
+  if (args === null || typeof args !== 'object') return ''
+  if (typeof args.file_path === 'string') return args.file_path
+  if (typeof args.command === 'string') return args.command.replaceAll(/\s+/g, ' ').slice(0, 60)
+  if (typeof args.pattern === 'string') return args.pattern
+  if (typeof args.job_id === 'string') return `job ${args.job_id}`
+  if (typeof args.code === 'string') {
+    // PTC run_code scripts carry no file_path; show the paths they touch, or
+    // their first line, so the resume card is not three bare tool names.
+    const paths = [...new Set(args.code.match(/[\w./\\-]+\.(?:js|mjs|cjs|json|md)/g) ?? [])].slice(0, 2)
+    if (paths.length > 0) return paths.join(', ').slice(0, 70)
+    const line = args.code.split('\n').map(part => part.trim()).find(part => part.length > 0) ?? ''
+    return line.slice(0, 60)
+  }
+  return ''
+}
+
 /** Fold one todo item into a stable marker line. */
 export function todoLine(todo) {
   const status = todo?.status === 'completed' ? 'x' : todo?.status === 'in_progress' ? '~' : ' '

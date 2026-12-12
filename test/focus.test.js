@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { clipInstruction, renderFocus, todoLine } from '../focus-render.js'
+import { actionTarget, clipInstruction, renderFocus, todoLine } from '../focus-render.js'
 
 test('the card renders each collected part', () => {
   const text = renderFocus({
@@ -42,6 +42,14 @@ test('the resume section lists recent actions', () => {
   assert.match(text, /Resume after checkpoint:/)
   assert.match(text, /- read a\.js/)
   assert.match(text, /pwsh node --test \(error\)/)
+})
+
+test('action targets cover files, shells, and PTC scripts', () => {
+  assert.equal(actionTarget({ file_path: 'src/a.js' }), 'src/a.js')
+  assert.equal(actionTarget({ command: 'node   --test' }), 'node --test')
+  assert.equal(actionTarget({ code: 'fix src/entities/vehicle/repo.js' }), 'src/entities/vehicle/repo.js')
+  assert.equal(actionTarget({ code: 'const answer = 42' }), 'const answer = 42')
+  assert.equal(actionTarget(null), '')
 })
 
 test('todo markers and instruction clipping are stable', () => {

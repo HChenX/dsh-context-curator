@@ -11,8 +11,9 @@
  * transaction.
  */
 
-import { BlockAssembler, LlmError } from '@deepseek-ai/dsh-llm'
-import { deepFreeze } from './config.js'
+import { BlockAssembler, LlmError, contentHasImage } from '@deepseek-ai/dsh-llm'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
+import { applyModelPolicy, deepFreeze } from './config.js'
 import { buildEvidence, detectLanguage, textOf } from './evidence.js'
 
 /** Human-readable language name used inside the instruction. */
@@ -104,6 +105,65 @@ function finishError(finish) {
 }
 
 /**
+ * Resolve the exact provider/model tuple for the auxiliary call.
+ *
+ * Both fields come from one source: mixing a configured provider with a routed
+ * model (or the reverse) can name a route the deployment never registered.
+ * Precedence mirrors the shipped summarizer — explicit pair, then the latest
+ * durable request, then the agent's own route.
+ *
+ * @param config - resolved curator configuration.
+ * @param header - latest durable request config, when one exists.
+ * @param options - agent-level route fallback (`provider`/`model`).
+ * @returns the selected target.
+ * @throws when no source names both fields.
+ */
+export function resolveSummaryTarget(config, header, options = {}) {
+  const configuredProvider = typeof config.summarizationProvider === 'string' ? config.summarizationProvider : ''
+  const configuredModel = typeof config.summarizationModel === 'string' ? config.summarizationModel : ''
+  const configured = configuredProvider.length > 0 && configuredModel.length > 0
+    ? { provider: configuredProvider, model: configuredModel }
+    : undefined
+  const latest = header !== undefined
+    && typeof header.provider === 'string' && header.provider.length > 0
+    && typeof header.model === 'string' && header.model.length > 0
+    ? { provider: header.provider, model: header.model }
+    : undefined
+  const agentTarget = typeof options.provider === 'string' && options.provider.length > 0
+    && typeof options.model === 'string' && options.model.length > 0
+    ? { provider: options.provider, model: options.model }
+    : undefined
+  const target = configured ?? latest ?? agentTarget
+  if (target === undefined) {
+    throw new Error(
+      'no provider/model available for summarization: configure summarizationProvider/summarizationModel '
+      + 'or route one request first',
+    )
+  }
+  return target
+}
+
+/**
+ * Synthesize the session's own user messages for the language fallback.
+ *
+ * The compacted span may hold no direct prompt: a checkpoint is a user message
+ * with a compaction source, and newer prompts usually sit in the retained tail.
+ * Scanning the whole session keeps `auto` from silently switching a Chinese
+ * session's checkpoints to English after the first one.
+ */
+function sessionUserMessages(session) {
+  const messages = []
+  for (let seq = Number(session.seq) - 1; seq >= 0 && messages.length < 20; seq -= 1) {
+    const event = session.eventAt(SessionSeq(seq))
+    if (event?.type !== 'user/message') continue
+    if (event.data?.source?.kind !== 'user') continue
+    if (!Array.isArray(event.data.content)) continue
+    messages.push({ role: 'user', source: event.data.source, content: event.data.content })
+  }
+  return messages
+}
+
+/**
  * Run one curator summarization request.
  * @param ctx - context providing the LLM service.
  * @param config - resolved curator configuration.
@@ -113,18 +173,17 @@ function finishError(finish) {
  * @returns the text-only summary with the exact call envelope.
  */
 export async function summarizeCurator(ctx, config, input, agent, signal) {
-  const header = agent.session.requestHeader()?.config
-  const provider = config.summarizationProvider || header?.provider || agent.options.provider
-  const model = config.summarizationModel || header?.model || agent.options.model
-  if (typeof provider !== 'string' || provider.length === 0 || typeof model !== 'string' || model.length === 0) {
-    throw new Error(
-      'no provider/model available for summarization: configure summarizationProvider/summarizationModel '
-      + 'or route one request first',
-    )
-  }
-
+  const target = resolveSummaryTarget(config, agent.session.requestHeader()?.config, agent.options)
+  // Per-model overrides apply to the curator's own cap as well as the routing.
+  const effective = applyModelPolicy(config, target.provider, target.model)
+  const cap = effective.maxTokens
   const language = detectLanguage(input.messages, config.summary.language)
-  const evidence = buildEvidence(input.messages, { maxTokens: config.summary.evidenceMaxTokens })
+    ?? detectLanguage(sessionUserMessages(agent.session), 'auto')
+    ?? 'en'
+  const evidence = buildEvidence(input.messages, {
+    maxTokens: config.summary.evidenceMaxTokens,
+    includeFileLedger: config.summary.includeFileLedger,
+  })
   const instruction = renderInstruction({
     evidence,
     language,
@@ -137,8 +196,8 @@ export async function summarizeCurator(ctx, config, input, agent, signal) {
 
   const attempt = async (maxTokens) => {
     const options = {
-      provider,
-      model,
+      provider: target.provider,
+      model: target.model,
       messages,
       toolHistory: agent.session.toolHistory(),
       ...input.tools === undefined ? {} : { tools: [...input.tools] },
@@ -153,6 +212,9 @@ export async function summarizeCurator(ctx, config, input, agent, signal) {
     if (error !== undefined) throw error
 
     const rawOutput = assembler.blocks()
+    if (contentHasImage(rawOutput)) {
+      throw new LlmError('compaction summary cannot contain image output', 'UNSUPPORTED_CONTENT')
+    }
     const summary = rawOutput.filter(block => block.type === 'text')
     if (!summary.some(block => block.text.trim().length > 0)) {
       throw new Error('summarization produced no text summary content')
@@ -161,20 +223,20 @@ export async function summarizeCurator(ctx, config, input, agent, signal) {
       summary,
       rawOutput,
       llmStreamCall: true,
-      provider,
-      model,
+      provider: target.provider,
+      model: target.model,
       maxTokens,
       ...assembler.usage === undefined ? {} : { usage: assembler.usage },
     }
   }
 
   try {
-    return await attempt(config.maxTokens)
+    return await attempt(cap)
   } catch (error) {
     // Reasoning tokens count toward the cap; one retry at double the budget
     // avoids failing the transaction for a checkpoint that was nearly done.
-    if (error?.code === 'MAX_TOKENS' && config.maxTokens < 65536) {
-      return attempt(Math.min(config.maxTokens * 2, 65536))
+    if (error?.code === 'MAX_TOKENS' && cap < 65536) {
+      return attempt(Math.min(cap * 2, 65536))
     }
     throw error
   }

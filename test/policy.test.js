@@ -35,8 +35,36 @@ test('the target never exceeds half the trigger on small windows', () => {
   assert.ok(resolved.target <= Math.floor(resolved.hard / 2))
 })
 
-test('retention at or above the trigger is rejected', () => {
-  assert.throws(() => policy({ thresholdTokens: null, retainTokens: 450_000, targetTokens: 460_000 }), /retainTokens/)
+test('small windows scale retention and the shadow minimum instead of failing', () => {
+  for (const window of [128_000, 96_000, 65_536]) {
+    const resolved = resolvePolicy(resolveConfig({}), {
+      context: { contextWindow: window },
+      defaultMaxTokens: 8_192,
+    }, { config: { provider: 'x', model: 'y' } })
+    assert.ok(resolved.retain < resolved.hard, `${window}: retain ${resolved.retain} < hard ${resolved.hard}`)
+    assert.ok(
+      resolved.retain + resolved.minShadowTokens <= resolved.hard,
+      `${window}: retention plus shadow minimum must fit one checkpoint`,
+    )
+  }
+  // A very small window needs a smaller headroom; the policy must then scale
+  // rather than reject the retention.
+  const tiny = resolvePolicy(resolveConfig({ headroomTokens: 4_096 }), {
+    context: { contextWindow: 32_768 },
+    defaultMaxTokens: 4_096,
+  }, { config: { provider: 'x', model: 'y' } })
+  assert.ok(tiny.retain + tiny.minShadowTokens <= tiny.hard)
+})
+
+test('a vanished model capacity still fails loudly', () => {
+  assert.throws(
+    () => resolvePolicy(resolveConfig({}), {}, { config: { provider: 'x', model: 'y' } }),
+    /context capacity/,
+  )
+  assert.throws(
+    () => resolvePolicy(resolveConfig({}), { context: { contextWindow: 10_000 }, defaultMaxTokens: 9_000 }, { config: { provider: 'x', model: 'y' } }),
+    /no pressure budget/,
+  )
 })
 
 function surfaceOf(count, tokensEach = 10_000) {
@@ -149,6 +177,20 @@ test('a span below the minimum shadow size is skipped', () => {
     protectedIndex: null,
   })
   assert.equal(range, null)
+})
+
+test('a stale measurement is rejected instead of pricing the wrong nodes', () => {
+  const { nodes, surface } = surfaceOf(5)
+  nodes[2] = { seq: 99, tokens: 10_000 }
+  assert.throws(() => selectRange({
+    nodes,
+    surface,
+    systemHeadSeq: 0,
+    isBalancedBefore: () => true,
+    retainTokens: 10_000,
+    minShadowTokens: 1_000,
+    protectedIndex: null,
+  }), /does not match/)
 })
 
 test('clearing must clear the minimum saving', () => {

@@ -36,8 +36,23 @@ test('missing and malformed values keep the preset value', () => {
 test('numbers are clamped and a zero ceiling disables the absolute trigger', () => {
   const merged = mergeSettings(base, { thresholdRatio: 9, targetTokens: -5, thresholdTokens: 0 })
   assert.equal(merged.thresholdRatio, 0.95)
-  assert.equal(merged.targetTokens, 1000)
+  assert.equal(merged.targetTokens, 2000)
   assert.equal(merged.thresholdTokens, null)
+})
+
+test('retention is clamped below the requested target and an absolute trigger', () => {
+  const merged = mergeSettings(base, { retainTokens: 200_000 })
+  assert.equal(merged.retainTokens, 119_000)
+  const lowCeiling = mergeSettings(base, { thresholdTokens: 80_000, targetTokens: 60_000, retainTokens: 100_000 })
+  assert.equal(lowCeiling.retainTokens, 59_000, 'clamped below the target')
+  const belowCeiling = mergeSettings(base, { thresholdTokens: 80_000, targetTokens: 60_000, retainTokens: 50_000 })
+  assert.equal(belowCeiling.retainTokens, 50_000)
+})
+
+test('the newer knobs reach the effective config', () => {
+  const merged = mergeSettings(base, { minShadowTokens: 12_000, includeFileLedger: false })
+  assert.equal(merged.minShadowTokens, 12_000)
+  assert.equal(merged.summary.includeFileLedger, false)
 })
 
 test('no settings means the preset config is used unchanged', () => {

@@ -25,7 +25,9 @@ export function collectFocusState(ctx, agent, options) {
     try {
       const goals = ctx.get?.('goals')
       const goal = goals?.get?.(agent)
-      if (goal !== undefined && goal !== null) state.goal = { objective: goal.objective, phase: goal.phase }
+      if (goal !== undefined && goal !== null && goal.phase !== 'complete') {
+        state.goal = { objective: goal.objective, phase: goal.phase }
+      }
     } catch {
       // A goal read is best-effort.
     }
@@ -67,7 +69,7 @@ export function collectFocusState(ctx, agent, options) {
     if (event.type === 'tool/call') {
       const name = event.data?.name
       if (recentActions.length < 3 && name !== 'todo_write') {
-        recentActions.push({ callId: event.data.callId, name, args: parseArgs(event.data.arguments) })
+        recentActions.push({ callId: event.data.callId, name, args: parseArgs(event.data.arguments), seq: Number(event.seq) })
       }
       if (todos === null && name === 'todo_write') {
         const args = parseArgs(event.data.arguments)
@@ -85,13 +87,18 @@ export function collectFocusState(ctx, agent, options) {
   }
 
   // The card is emitted between the checkpoint and the next focus snapshot:
-  // one resume card per compaction, listing what the session just did.
-  if (options.includeResume && lastCompactionSeq > lastFocusSeq && recentActions.length > 0) {
-    state.resume = recentActions.map((action) => {
-      const target = actionTarget(action.args)
-      const error = resultErrors.get(action.callId) === true ? ' (error)' : ''
-      return `${action.name}${target.length > 0 ? ` ${target}` : ''}${error}`
-    })
+  // one resume card per compaction, listing what the session just did. Only
+  // calls that landed before the checkpoint belong to it; a call appended
+  // after the surface was replaced is already visible and must not be reported
+  // as "resume".
+  if (options.includeResume && lastCompactionSeq > lastFocusSeq) {
+    state.resume = recentActions
+      .filter(action => action.seq < lastCompactionSeq)
+      .map((action) => {
+        const target = actionTarget(action.args)
+        const error = resultErrors.get(action.callId) === true ? ' (error)' : ''
+        return `${action.name}${target.length > 0 ? ` ${target}` : ''}${error}`
+      })
   }
 
   if (options.includeLastInstruction) state.lastInstruction = lastInstruction

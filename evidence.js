@@ -28,7 +28,14 @@ export function parseArgs(raw) {
   }
 }
 
-/** Detect the dominant language of the user's own messages. */
+/**
+ * Detect the dominant language of the user's own messages.
+ * @param messages - replayed messages (or synthesized `{ role, source, content }` facts).
+ * @param configured - `en`/`zh` pins the answer; `auto` inspects the messages.
+ * @returns `'zh'`/`'en'`, or `undefined` when no direct user text was available
+ *   (the caller decides the fallback; guessing English would flip a Chinese
+ *   session's checkpoint language once the span starts after the last prompt).
+ */
 export function detectLanguage(messages, configured = 'auto') {
   if (configured === 'en' || configured === 'zh') return configured
   let cjk = 0
@@ -44,24 +51,29 @@ export function detectLanguage(messages, configured = 'auto') {
       if (/[\u3400-\u9fff\uf900-\ufaff]/.test(char)) cjk += 1
     }
   }
-  if (total === 0) return 'en'
+  if (total === 0) return undefined
   return cjk / total >= 0.06 ? 'zh' : 'en'
 }
 
 /** Clip one line so a single item cannot dominate the pack. */
 function clip(text, max) {
   const single = String(text).replaceAll(/\s+/g, ' ').trim()
-  return single.length <= max ? single : `${single.slice(0, max - 1)}…`
+  const points = [...single]
+  return points.length <= max ? single : `${points.slice(0, max - 1).join('')}…`
 }
 
 /**
  * Build the deterministic evidence sheet for one shadowed span.
  * @param messages - the replayed messages of the span.
  * @param options.maxTokens - approximate size budget.
+ * @param options.includeFileLedger - include the touched-file ledger; defaults true.
  * @returns the evidence text (empty string when nothing was extracted).
  */
 export function buildEvidence(messages, options = {}) {
+  // A zero budget means "no evidence sheet" rather than a 400-character floor.
+  if (options.maxTokens === 0) return ''
   const maxChars = Math.max(400, (options.maxTokens ?? 1500) * 4)
+  const includeFileLedger = options.includeFileLedger !== false
   const directives = []
   const files = new Map()
   const commands = []
@@ -108,7 +120,7 @@ export function buildEvidence(messages, options = {}) {
     sections.push('USER DIRECTIVES (verbatim, newest last):\n'
       + directives.slice(-12).map(line => `- ${line}`).join('\n'))
   }
-  if (files.size > 0) {
+  if (files.size > 0 && includeFileLedger) {
     const lines = [...files.entries()].slice(-40).map(([path, entry]) => (
       `- ${path} — ${entry.ops.length} op(s), last ${entry.last}`
     ))
@@ -134,5 +146,5 @@ export function buildEvidence(messages, options = {}) {
     kept.push(section)
   }
   text = header + kept.join('\n\n')
-  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`
+  return text.length <= maxChars ? text : `${[...text].slice(0, maxChars - 1).join('')}…`
 }

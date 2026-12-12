@@ -11,6 +11,7 @@ import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import { parseArgs } from './evidence.js'
 import { planClear } from './plan-clear.js'
+import { clearIsWorthIt } from './policy.js'
 
 /** Read the open turn number from the log, or null when no turn is open. */
 export function currentTurnOf(session) {
@@ -54,7 +55,7 @@ function snapshotResults(session) {
     const event = session.eventAt(seq)
     if (event?.type !== 'tool/result') continue
     const message = session.deriveEventMessage(event)
-    if (message === undefined) continue
+    if (message === null || message === undefined) continue
     const content = Array.isArray(message.content) ? message.content : []
     const textBlocks = content.filter(block => block?.type === 'text')
     const hasNonText = content.some(block => block?.type !== 'text')
@@ -77,6 +78,13 @@ function snapshotResults(session) {
 
 /**
  * Clear stale tool results when the savings justify the rewrite.
+ *
+ * The plan is priced through the token meter before anything is appended: a
+ * pass whose estimated saving is below `clear.minClearTokens` writes nothing,
+ * because every replacement invalidates the provider's prefix cache. A shorter
+ * result that the heuristic still prices at least as high as its source is
+ * dropped from the pass as well.
+ *
  * @param ctx - engine context (`tokenMeter` is required).
  * @param session - session whose surface may be rewritten.
  * @param config - resolved curator configuration.
@@ -97,33 +105,66 @@ export function applyClear(ctx, session, config, options) {
   })
   if (candidates.length === 0) return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
 
-  let applied = 0
-  let charsRemoved = 0
+  const planned = []
+  let estimatedTokens = 0
   for (const candidate of candidates) {
     const event = session.eventAt(SessionSeq(candidate.seq))
     if (event?.type !== 'tool/result') continue
     const original = session.deriveEventMessage(event)
-    if (original === undefined) continue
+    if (original === null || original === undefined) continue
+    const replacedText = [...candidate.replacement]
     const replacementMessage = freezeMessage({
       ...original,
       content: [{ type: 'text', text: candidate.replacement }],
     })
+    const tokensBefore = ctx.tokenMeter.estimateMessage(original)
+    const tokensAfter = ctx.tokenMeter.estimateMessage(replacementMessage)
+    if (tokensAfter >= tokensBefore) continue
+    planned.push({
+      event,
+      replacementMessage,
+      tokensBefore,
+      charsBefore: candidate.charsBefore,
+      replacementLength: replacedText.length,
+    })
+    estimatedTokens += tokensBefore - tokensAfter
+  }
+  if (!clearIsWorthIt(estimatedTokens, config.clear.minClearTokens)) {
+    return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
+  }
+
+  let applied = 0
+  let appliedChars = 0
+  for (const entry of planned) {
+    let pruned = false
     try {
       session.append('compaction/prune', {
-        shadowedRange: { start: event.seq, end: event.seq },
-        shadowedSeqs: [event.seq],
-        shadowedTokenCount: ctx.tokenMeter.estimateMessage(original),
+        shadowedRange: { start: entry.event.seq, end: entry.event.seq },
+        shadowedSeqs: [entry.event.seq],
+        shadowedTokenCount: entry.tokensBefore,
       })
-      session.append('tool/result', { ...event.data, message: replacementMessage }, {
-        surfaceOp: { op: 'replace', startSeq: event.seq, endSeq: event.seq },
-        sourceEventSeqs: [event.seq],
+      pruned = true
+      session.append('tool/result', { ...entry.event.data, message: entry.replacementMessage }, {
+        surfaceOp: { op: 'replace', startSeq: entry.event.seq, endSeq: entry.event.seq },
+        sourceEventSeqs: [entry.event.seq],
       })
-    } catch {
-      // A rejected replacement keeps earlier durable edits; stop the pass.
+    } catch (error) {
+      // A rejected replacement keeps earlier durable edits; stop the pass. If
+      // the shadow-price event already landed without its replacement, say so:
+      // the append-only log cannot retract it.
+      try {
+        ctx.logger?.warn?.(
+          `[context-curator] clearing stopped at seq ${entry.event.seq}`
+          + `${pruned ? ' after its shadow-price event landed' : ''}: `
+          + `${error instanceof Error ? error.message : String(error)}`,
+        )
+      } catch {
+        // Logging is best-effort.
+      }
       break
     }
     applied += 1
-    charsRemoved += candidate.charsBefore - candidate.replacement.length
+    appliedChars += entry.charsBefore - entry.replacementLength
   }
-  return { applied, charsRemoved, estimatedTokens: Math.ceil(charsRemoved / 4) }
+  return { applied, charsRemoved: appliedChars, estimatedTokens }
 }

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Context curator engine",
+    "description": "Compaction engine: clears stale tool results, writes evidence-backed checkpoints, and appends the tail focus card."
+  }
+}

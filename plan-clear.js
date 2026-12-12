@@ -3,8 +3,8 @@
  *
  * The planner never mutates a session: it receives a snapshot of the current
  * tool results plus their parsed arguments and returns the exact replacements
- * worth applying. The engine decides whether the savings justify the cache
- * cost of rewriting the surface.
+ * worth applying. The caller prices the plan and decides whether the saving
+ * justifies the cache cost of rewriting the surface (see `clear-apply.js`).
  */
 
 /** Keep a path readable inside a tombstone without letting it dominate. */
@@ -25,8 +25,21 @@ export function stableKey(value) {
 
 /** Build one tombstone that is always shorter than the text it replaces. */
 function tombstone(text, charsBefore) {
-  if (text.length < charsBefore) return text
-  return text.slice(0, Math.max(0, charsBefore - 1))
+  const points = [...String(text)]
+  if (points.length < charsBefore) return points.join('')
+  return points.slice(0, Math.max(0, charsBefore - 1)).join('')
+}
+
+/** Discriminating argument that separates one job/schedule from another. */
+function pollTarget(result) {
+  const args = result.args
+  if (args !== null && typeof args === 'object') {
+    for (const key of ['job_id', 'id', 'schedule_id', 'session_id']) {
+      const value = args[key]
+      if (typeof value === 'string' && value.length > 0) return value
+    }
+  }
+  return ''
 }
 
 /**
@@ -59,7 +72,7 @@ export function planClear(input) {
     if (!eligible(result)) return
     if (typeof text !== 'string' || text.length === 0) return
     const replacement = tombstone(text, result.chars)
-    if (replacement.length >= result.chars) return
+    if ([...replacement].length >= result.chars) return
     candidates.set(result.seq, {
       seq: result.seq,
       callId: result.callId,
@@ -122,15 +135,19 @@ export function planClear(input) {
     }
   }
 
-  // 3. Polling tools: only the newest output can still be current.
+  // 3. Polling tools: only the newest output of the same target can still be
+  // current. Grouping by name alone would tombstone a different job's only
+  // output and cite that other job as "latest".
   if (rules.stalePolls) {
     const groups = new Map()
     for (const result of results) {
       if (!pollTools.has(result.name)) continue
-      if (!groups.has(result.name)) groups.set(result.name, [])
-      groups.get(result.name).push(result)
+      const key = `${result.name}\u0000${pollTarget(result)}`
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key).push(result)
     }
-    for (const [name, group] of groups) {
+    for (const [key, group] of groups) {
+      const name = key.slice(0, key.indexOf('\u0000'))
       for (let index = 0; index < group.length - 1; index += 1) {
         const result = group[index]
         const latest = group[group.length - 1]

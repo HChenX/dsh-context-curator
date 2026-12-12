@@ -151,7 +151,10 @@ export function resolveConfig(raw = {}) {
     throw new Error('context-curator: thresholdRatio must be a number in (0, 1]')
   }
   const thresholdTokens = get('thresholdTokens')
-  if (thresholdTokens !== null && thresholdTokens !== undefined) positiveInt(thresholdTokens, 'thresholdTokens')
+  // 0 and null both mean "no absolute ceiling": the window ratio alone decides.
+  if (thresholdTokens !== null && thresholdTokens !== undefined && thresholdTokens !== 0) {
+    positiveInt(thresholdTokens, 'thresholdTokens')
+  }
 
   const retainTokens = positiveInt(get('retainTokens'), 'retainTokens')
   const retainToolResults = nonNegativeInt(get('retainToolResults'), 'retainToolResults')
@@ -180,7 +183,7 @@ export function resolveConfig(raw = {}) {
     throw new Error(`context-curator: summary.language must be one of ${[...LANGUAGES].join(', ')}`)
   }
   boolean(summary.includeFileLedger, 'summary.includeFileLedger')
-  const evidenceMaxTokens = positiveInt(summary.evidenceMaxTokens, 'summary.evidenceMaxTokens')
+  const evidenceMaxTokens = nonNegativeInt(summary.evidenceMaxTokens, 'summary.evidenceMaxTokens')
 
   const focusEnabled = boolean(focus.enabled, 'focus.enabled')
   const focusOrder = nonNegativeInt(focus.order, 'focus.order')
@@ -192,7 +195,9 @@ export function resolveConfig(raw = {}) {
 
   const resolved = {
     thresholdRatio,
-    thresholdTokens: thresholdTokens ?? null,
+    thresholdTokens: thresholdTokens === null || thresholdTokens === undefined || thresholdTokens === 0
+      ? null
+      : thresholdTokens,
     targetTokens,
     retainTokens,
     retainToolResults,
@@ -242,6 +247,41 @@ export function resolveConfig(raw = {}) {
     throw new Error('context-curator: retainTokens must be below targetTokens')
   }
   return deepFreeze(resolved)
+}
+
+/** Per-target override keys the curator policy itself understands. */
+const MODEL_OVERRIDE_KEYS = Object.freeze([
+  'thresholdRatio', 'headroomTokens', 'retainTokens', 'maxTokens',
+  'summarizationProvider', 'summarizationModel',
+])
+
+/**
+ * Merge one exact provider/model override over the resolved configuration.
+ *
+ * `modelPolicies` is the shipped backend's per-route table; the curator reads
+ * the same subset it can price for its own pressure decisions. Keys the curator
+ * does not support per target (`targetTokens`, `minShadowTokens`, the `clear`
+ * and `focus` sections) stay global so a malformed override cannot fail a turn.
+ * The base engine keeps the full table for its model-switch and overflow paths.
+ *
+ * @param config - resolved curator configuration.
+ * @param provider - routed provider id.
+ * @param model - routed model id.
+ * @returns the base config, or a shallow override merged for that target.
+ */
+export function applyModelPolicy(config, provider, model) {
+  const policies = config?.modelPolicies
+  if (!Array.isArray(policies) || policies.length === 0) return config
+  const match = policies.find(policy => (
+    policy !== null && typeof policy === 'object'
+    && policy.provider === provider && policy.model === model
+  ))
+  if (match === undefined) return config
+  const merged = { ...config }
+  for (const key of MODEL_OVERRIDE_KEYS) {
+    if (match[key] !== undefined) merged[key] = match[key]
+  }
+  return merged
 }
 
 /** Freeze a plain configuration tree in place. */

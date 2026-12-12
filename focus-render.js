@@ -28,10 +28,16 @@ export function todoLine(todo) {
   return `- [${status}] ${content}`
 }
 
+/** Truncate by Unicode code point so a surrogate pair cannot be split. */
+function clipPoints(text, max) {
+  const points = [...text]
+  return points.length <= max ? text : `${points.slice(0, max - 1).join('')}…`
+}
+
 /** Clip a user instruction without losing its beginning. */
 export function clipInstruction(text, max = 200) {
   const single = String(text).replaceAll(/\s+/g, ' ').trim()
-  return single.length <= max ? single : `${single.slice(0, max - 1)}…`
+  return clipPoints(single, max)
 }
 
 /**
@@ -68,5 +74,5 @@ export function renderFocus(state, maxChars) {
   // last user instruction and the resume actions stay longer.
   while (lines.length > 1 && lines.join('\n').length > maxChars) lines.pop()
   text = lines.join('\n')
-  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`
+  return clipPoints(text, maxChars)
 }

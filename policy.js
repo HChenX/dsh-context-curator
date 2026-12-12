@@ -3,8 +3,9 @@
  *
  * The base engine's `selectCompactableRange` is not exported, so this module
  * mirrors its observable contract: never touch the system head, keep a priced
- * recent tail, never split an assistant tool-call/result pair, and never pick a
- * range that is too small to justify a surface rewrite.
+ * recent tail, never split an assistant tool-call/result pair, never pick a
+ * range that is too small to justify a surface rewrite, and reject a measured
+ * surface that no longer matches the session's current nodes.
  */
 
 /**
@@ -40,12 +41,12 @@ export function resolvePolicy(config, info, header) {
     pressureBudget,
     config.thresholdTokens === null ? Number.POSITIVE_INFINITY : config.thresholdTokens,
   ))
-  const retain = config.retainTokens
-  if (retain >= hard) {
-    throw new Error(
-      `context-curator: retainTokens (${retain}) must be below the resolved threshold (${hard})`,
-    )
-  }
+  const retain = Math.max(0, Math.min(config.retainTokens, Math.floor(hard / 3)))
+  // Scale the shadow minimum with the resolved trigger as well: a fixed 40k
+  // floor combined with a 24k tail makes "shadowed >= floor" unreachable just
+  // above a small window's trigger, which is exactly where the pressure check
+  // runs. Clamping keeps one useful checkpoint possible on every window.
+  const minShadowTokens = Math.max(0, Math.min(config.minShadowTokens, Math.floor(hard / 2)))
   // A shallow target would re-trigger immediately, so never retain more than
   // half the trigger as the post-checkpoint working set.
   const target = Math.max(retain + 1, Math.min(config.targetTokens, Math.floor(hard / 2), hard - 1))
@@ -57,7 +58,7 @@ export function resolvePolicy(config, info, header) {
     target,
     retain,
     clearAt,
-    minShadowTokens: config.minShadowTokens,
+    minShadowTokens,
   })
 }
 
@@ -76,7 +77,12 @@ export function resolvePolicy(config, info, header) {
  */
 export function selectRange(input) {
   const { nodes, surface, systemHeadSeq, isBalancedBefore, retainTokens, minShadowTokens } = input
-  if (nodes.length === 0 || surface.length === 0 || nodes.length !== surface.length) return null
+  if (nodes.length === 0 || surface.length === 0) return null
+  // A stale measurement would price the wrong nodes; the shipped selector
+  // rejects the same mismatch instead of guessing a range.
+  if (nodes.length !== surface.length || nodes.some((node, index) => node.seq !== surface[index])) {
+    throw new Error('context-curator: token-meter surface does not match the current session surface')
+  }
   const firstIdx = systemHeadSeq !== null && surface[0] === systemHeadSeq ? 1 : 0
 
   let accumulated = 0

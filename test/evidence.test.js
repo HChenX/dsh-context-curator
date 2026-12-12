@@ -36,6 +36,27 @@ test('language detection follows the user messages', () => {
   assert.equal(detectLanguage(MESSAGES, 'en'), 'en')
 })
 
+test('a span without direct user text reports no language instead of guessing', () => {
+  const toolOnly = [
+    { role: 'assistant', content: [{ type: 'text', text: 'still working' }] },
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'Current runtime context' }] },
+  ]
+  assert.equal(detectLanguage(toolOnly, 'auto'), undefined)
+  assert.equal(detectLanguage([], 'auto'), undefined)
+})
+
+test('the file ledger can be turned off', () => {
+  const withLedger = buildEvidence(MESSAGES, { maxTokens: 1500 })
+  assert.match(withLedger, /FILES TOUCHED/)
+  const withoutLedger = buildEvidence(MESSAGES, { maxTokens: 1500, includeFileLedger: false })
+  assert.doesNotMatch(withoutLedger, /FILES TOUCHED/)
+  assert.match(withoutLedger, /USER DIRECTIVES/)
+})
+
+test('a zero evidence budget disables the sheet', () => {
+  assert.equal(buildEvidence(MESSAGES, { maxTokens: 0 }), '')
+})
+
 test('textOf ignores non-text blocks', () => {
   assert.equal(textOf([{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }]), 'ab')
 })

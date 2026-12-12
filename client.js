@@ -1,12 +1,17 @@
 /**
  * Browser half of the context curator's settings page.
  *
- * The page occupies the official Plugins bundle page: the plugin manager
- * renders `plugins.row.config` for the `curator-settings` row, and the form is
- * the Host settings form controller for the same profile entry
- * (`ctx.configForms`). Every value writes immediately; the Host service updates
- * the volatile Config in place, so the engine sees the change without a
- * restart.
+ * The page lives on the Plugins page: `plugins.row.config` is keyed by
+ * `<package name>#<row id>` with the row id the bundle's patch declares, and a
+ * registered entry gives that row a configure control that opens the row's own
+ * page. `ctx.configForms.get` binds the same Host settings namespace the row's
+ * `Config` is served as, so every value writes through the shared form and the
+ * volatile Config updates in place — the preset engine sees the change without
+ * a restart.
+ *
+ * `dsh-client-modules` attaches this file to the Loader row whose specifier is
+ * the bare package name, so the bundle patch must keep the `curator-settings`
+ * row on `@local/dsh-context-curator` itself.
  */
 window.__ModuleLoader__.load({
   id: '@local/dsh-context-curator',
@@ -14,7 +19,9 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
 
+    /** `<package name>#<row id>`, the key the Plugins page dispatches. */
     const ROW_KEY = '@local/dsh-context-curator#curator-settings'
+    /** Settings namespace of that row: its Loader entry id. */
     const NAMESPACE = 'curator-settings'
 
     const FIELDS = [
@@ -25,6 +32,7 @@ window.__ModuleLoader__.load({
       { section: '压缩', key: 'retainToolResults', label: '保留最近工具结果（个）', kind: 'number' },
       { section: '压缩', key: 'headroomTokens', label: '完成预留（tokens）', kind: 'number' },
       { section: '压缩', key: 'maxTokens', label: '摘要输出上限（tokens）', kind: 'number' },
+      { section: '压缩', key: 'minShadowTokens', label: '最小可压缩区间（tokens）', kind: 'number', hint: '窗口较小时会自动下调' },
       { section: '清理', key: 'clearEnabled', label: '启用工具结果清理', kind: 'boolean', hint: '每次清理都会让前缀缓存失效一次' },
       { section: '清理', key: 'clearAtTokens', label: '清理起始压力（tokens）', kind: 'number' },
       { section: '清理', key: 'minClearTokens', label: '最小清理量（tokens）', kind: 'number' },
@@ -32,6 +40,7 @@ window.__ModuleLoader__.load({
       { section: '摘要', key: 'summaryMode', label: '摘要模式', kind: 'select', options: [['curator', 'curator（证据检查点）'], ['augment', 'augment（基础摘要 + 证据）'], ['basic', 'basic（内置摘要）']] },
       { section: '摘要', key: 'summaryLanguage', label: '摘要语言', kind: 'select', options: [['auto', '自动'], ['zh', '中文'], ['en', 'English']] },
       { section: '摘要', key: 'evidenceMaxTokens', label: '证据预算（tokens）', kind: 'number' },
+      { section: '摘要', key: 'includeFileLedger', label: '证据包含文件清单', kind: 'boolean' },
       { section: '焦点卡', key: 'focusEnabled', label: '显示焦点卡', kind: 'boolean' },
       { section: '焦点卡', key: 'focusMaxChars', label: '焦点卡字符上限', kind: 'number' },
       { section: '焦点卡', key: 'includeGoal', label: '包含当前目标', kind: 'boolean' },
@@ -50,19 +59,34 @@ window.__ModuleLoader__.load({
       row: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, padding: '6px 0' },
       text: { display: 'grid', gap: 2, minWidth: 0 },
       label: { fontSize: 13, color: 'var(--dsw-alias-label-primary)' },
-      hint: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' },
+      hint: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
       input: {
         width: 160, boxSizing: 'border-box', padding: '4px 8px', fontSize: 13,
-        color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-base)',
-        border: '1px solid var(--dsw-alias-border-base)', borderRadius: 'var(--dsw-radius-sm)',
+        color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-1)',
+        border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 6,
       },
-      note: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' },
+      note: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
       error: { fontSize: 13, color: 'var(--dsw-alias-state-error-primary)' },
     }
 
     function NumberField({ value, disabled, step, onCommit }) {
       const [text, setText] = React.useState(String(value ?? ''))
       React.useEffect(() => { setText(String(value ?? '')) }, [value])
+      // An emptied field restores the current value instead of committing 0
+      // (`Number('') === 0`), which would silently mean "no ceiling" or a
+      // clamped minimum depending on the field.
+      const commit = () => {
+        if (text.trim().length === 0) {
+          setText(String(value ?? ''))
+          return
+        }
+        const number = Number(text)
+        if (!Number.isFinite(number)) {
+          setText(String(value ?? ''))
+          return
+        }
+        if (number !== value) onCommit(number)
+      }
       return h('input', {
         type: 'number',
         step: step ?? 1,
@@ -70,9 +94,9 @@ window.__ModuleLoader__.load({
         disabled,
         style: styles.input,
         onChange: (event) => setText(event.target.value),
-        onBlur: () => {
-          const number = Number(text)
-          if (Number.isFinite(number) && number !== value) onCommit(number)
+        onBlur: commit,
+        onKeyDown: (event) => {
+          if (event.key === 'Enter' && typeof event.currentTarget?.blur === 'function') event.currentTarget.blur()
         },
       })
     }
@@ -98,21 +122,33 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function SettingsPage(props) {
-      const form = props.configForm
+    /**
+     * One settings form over the shared Host entry form.
+     * @param props - the slot's owner props; `view` selects the summary line.
+     * @param form - `ctx.configForms.get('curator-settings')` controller.
+     */
+    function SettingsForm(props, form) {
       const [snapshot, setSnapshot] = React.useState(() => form.getSnapshot())
+      const [writeError, setWriteError] = React.useState(undefined)
       React.useEffect(() => form.subscribe(() => setSnapshot(form.getSnapshot())), [form])
 
       if (props.view === 'summary') return '触发阈值、保留量、清理、摘要与焦点卡的实时设置。'
 
       if (snapshot.status === 'loading') return h('p', { style: styles.note }, '正在读取设置…')
       if (snapshot.status === 'unavailable' || snapshot.value === undefined) {
-        return h('p', { style: styles.error }, '该设置页暂时不可用：Host 没有暴露 curator-settings 的设置表单。')
+        return h('p', { style: styles.error }, '该设置页暂时不可用：Host 没有提供 curator-settings 命名空间，或已存的值不符合当前 schema；可直接编辑 profile 的 cordis.patch.yml 修正。')
       }
 
       const value = snapshot.value
       const disabled = snapshot.writable === false
-      const write = (field, next) => { form.set(field, next).catch(() => {}) }
+      const write = (field, next) => {
+        setWriteError(undefined)
+        form.set(field, next).then((accepted) => {
+          if (!accepted) setWriteError(`“${field}”没有保存：Host 拒绝了这次修改。`)
+        }).catch((error) => {
+          setWriteError(`“${field}”没有保存：${error instanceof Error ? error.message : String(error)}`)
+        })
+      }
 
       const sections = []
       let current = null
@@ -132,7 +168,7 @@ window.__ModuleLoader__.load({
           : field.kind === 'select'
             ? h(TextField, { value: value[field.key], disabled, options: field.options, onCommit: (next) => write(field.key, next) })
             : h(NumberField, { value: value[field.key], disabled, step: field.step, onCommit: (next) => write(field.key, next) })
-        current.rows.push(h('div', { key: field.key, style: styles.row },
+        current.rows.push(h('div', { key: field.key, 'data-field': field.key, style: styles.row },
           h('div', { style: styles.text },
             h('span', { style: styles.label }, field.label),
             field.hint === undefined ? null : h('span', { style: styles.hint }, field.hint)),
@@ -140,39 +176,25 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { style: styles.wrap },
-        h('p', { style: styles.note }, '修改即时生效；整理模式会继承这些值，整理模式（测试）保持 65k 基准。'),
+        h('p', { style: styles.note }, '修改即时生效；压力压缩会继承这些值，模型切换与溢出恢复沿用预设基线，测试模式保持 65k 基准。'),
+        writeError === undefined ? null : h('p', { style: styles.error, role: 'status' }, writeError),
         sections.map((section) => h('section', { key: section.title, style: styles.section },
           h('h3', { style: styles.heading }, section.title),
           section.rows)))
     }
 
-    /** Pick the settings namespace the Host actually exposes for this row. */
-    function resolveNamespace(ctx) {
-      try {
-        const store = ctx.configForms.describe()
-        const snapshot = typeof store?.getSnapshot === 'function' ? store.getSnapshot() : store
-        const namespaces = snapshot?.view?.namespaces ?? snapshot?.namespaces ?? []
-        const exact = namespaces.find((entry) => entry?.ns === NAMESPACE)
-        if (exact !== undefined) return exact.ns
-        const partial = namespaces.find((entry) => typeof entry?.ns === 'string' && entry.ns.includes(NAMESPACE))
-        if (partial !== undefined) return partial.ns
-      } catch {
-        // Fall through to the conventional id.
-      }
-      return NAMESPACE
-    }
-
     return {
       inject: ['slots', 'configForms'],
       apply(ctx) {
-        const namespace = resolveNamespace(ctx)
-        const form = ctx.configForms.get(namespace)
-        ctx.effect(() => () => { void form.dispose?.() }, 'context-curator: settings form')
-        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+        const form = ctx.configForms.get(NAMESPACE)
+        const SettingsFormBound = (props) => SettingsForm(props, form)
+        // The page exists only while the Host serves the namespace, and only for
+        // the row key the bundle patch declares. The controller is owned by the
+        // config-forms service and shared, so this effect never disposes it.
+        ctx.effect(() => ctx.configForms.whileServed([NAMESPACE], () => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
           name: 'plugins.row.config',
           key: ROW_KEY,
-          inject: () => ({ configForm: form }),
-        }, SettingsPage))
+        }, SettingsFormBound))), 'context-curator: settings page')
       },
     }
   },

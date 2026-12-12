@@ -63,6 +63,20 @@ test('errors and rich results are skipped', () => {
   assert.equal(plan.length, 0)
 })
 
+test('outputs of different jobs are never treated as stale copies', () => {
+  const results = [
+    result(1, 'job_output', { job_id: 'job-a' }, 5000),
+    result(2, 'job_output', { job_id: 'job-b' }, 5000),
+    result(3, 'job_output', { job_id: 'job-a' }, 5000),
+  ]
+  const plan = planClear({ results, rules: RULES, currentTurn: 2 })
+  const bySeq = new Map(plan.map(item => [item.seq, item]))
+  assert.equal(bySeq.get(1)?.reason, 'stale-poll', 'the older output of job A is stale')
+  assert.match(bySeq.get(1).replacement, /latest at seq 3/)
+  assert.equal(bySeq.has(2), false, "job B's only output stays")
+  assert.equal(bySeq.has(3), false)
+})
+
 test('replacement count is capped', () => {
   const plan = planClear({ results: RESULTS, rules: { ...RULES, maxReplacementsPerPass: 2 }, currentTurn: 2 })
   assert.equal(plan.length, 2)

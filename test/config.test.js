@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULTS, resolveConfig, toBaseConfig } from '../config.js'
+import { DEFAULTS, applyModelPolicy, resolveConfig, toBaseConfig } from '../config.js'
 
 test('defaults resolve to the cache-first budgets', () => {
   const config = resolveConfig({})
@@ -30,6 +30,29 @@ test('invalid budgets fail loudly', () => {
   assert.throws(() => resolveConfig({ retainTokens: 0 }), /retainTokens/)
   assert.throws(() => resolveConfig({ retainTokens: 70000, targetTokens: 60000 }), /retainTokens must be below targetTokens/)
   assert.throws(() => resolveConfig({ summary: { mode: 'nope' } }), /summary.mode/)
+})
+
+test('a zero absolute ceiling disables the ceiling instead of failing', () => {
+  assert.equal(resolveConfig({ thresholdTokens: 0 }).thresholdTokens, null)
+  assert.equal(resolveConfig({ thresholdTokens: null }).thresholdTokens, null)
+})
+
+test('a zero evidence budget disables the evidence sheet in a preset too', () => {
+  assert.equal(resolveConfig({ summary: { evidenceMaxTokens: 0 } }).summary.evidenceMaxTokens, 0)
+})
+
+test('a matching model policy overrides only the keys the curator prices', () => {
+  const config = resolveConfig({
+    modelPolicies: [{ provider: 'p', model: 'm', thresholdRatio: 0.5, retainTokens: 30_000, maxTokens: 20_000 }],
+  })
+  const merged = applyModelPolicy(config, 'p', 'm')
+  assert.equal(merged.thresholdRatio, 0.5)
+  assert.equal(merged.retainTokens, 30_000)
+  assert.equal(merged.maxTokens, 20_000)
+  assert.equal(merged.targetTokens, config.targetTokens)
+  assert.equal(merged.minShadowTokens, config.minShadowTokens)
+  assert.equal(applyModelPolicy(config, 'other', 'm'), config)
+  assert.equal(applyModelPolicy(resolveConfig({}), 'p', 'm').thresholdRatio, 0.42)
 })
 
 test('the base projection contains only base engine keys', () => {

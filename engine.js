@@ -7,14 +7,15 @@
  * *what* the summary must contain:
  *
  *   1. below `clearAt`      — do nothing;
- *   2. above `clearAt`      — deterministic clearing of stale tool results;
+ *   2. above `clearAt`      — deterministic clearing of stale tool results,
+ *                             when `clear.enabled` turns the pass on;
  *   3. above `hard`         — one or more evidence-backed checkpoints.
  */
 
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
-import { POLL_TOOLS, READ_ONLY_TOOLS, resolveConfig, toBaseConfig } from './config.js'
+import { POLL_TOOLS, READ_ONLY_TOOLS, applyModelPolicy, resolveConfig, toBaseConfig } from './config.js'
 import { resolvePolicy, selectRange } from './policy.js'
 import { applyClear, currentTurnOf, locked } from './clear-apply.js'
 import { registerFocus } from './focus.js'
@@ -36,12 +37,14 @@ export class CuratorEngine extends BasicCompactionEngine {
     const resolved = resolveConfig(config)
     super(ctx, toBaseConfig(resolved))
     this.curator = resolved
-    if (resolved.focus.enabled) {
-      try {
-        registerFocus(ctx, () => this.effective())
-      } catch (error) {
-        this.log(`focus card unavailable: ${error instanceof Error ? error.message : String(error)}`)
-      }
+    this.policyWarning = undefined
+    // Always register the card; its own text provider returns '' while
+    // `focus.enabled` is false, so the settings toggle works in both directions
+    // without a restart.
+    try {
+      registerFocus(ctx, () => this.effective())
+    } catch (error) {
+      this.log(`focus card unavailable: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
@@ -59,6 +62,20 @@ export class CuratorEngine extends BasicCompactionEngine {
     } catch {
       // Logging is best-effort.
     }
+  }
+
+  /**
+   * Report an unusable pressure configuration once per distinct message.
+   *
+   * The step listener would otherwise log the same misconfiguration on every
+   * step of every turn, because a plain `Error` is not the base engine's
+   * rate-limited `TargetPressureConfigError`.
+   */
+  warnPolicy(error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (this.policyWarning === message) return
+    this.policyWarning = message
+    this.log(`pressure policy unavailable: ${message}`)
   }
 
   /** Exact provider/model durably routed for the latest request. */
@@ -139,15 +156,24 @@ export class CuratorEngine extends BasicCompactionEngine {
     if (target === null) return null
 
     const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
-    const config = this.effective()
-    const policy = resolvePolicy(config, info, header)
+    const config = applyModelPolicy(this.effective(), target.provider, target.model)
+    let policy
+    try {
+      policy = resolvePolicy(config, info, header)
+    } catch (error) {
+      this.warnPolicy(error)
+      return null
+    }
+    this.policyWarning = undefined
     let measurement = this.ctx.tokenMeter.measure(session, header)
     if (measurement.totalTokens < policy.clearAt) return null
 
     const before = measurement.totalTokens
     if (config.clear.enabled && config.clear.maxReplacementsPerPass > 0) {
+      let prunedResults = 0
       try {
-        this.ctx.get('toolResultPruner')?.pruneSession(session)
+        const pruned = this.ctx.get('toolResultPruner')?.pruneSession(session)
+        prunedResults = Array.isArray(pruned?.pruned) ? pruned.pruned.length : 0
       } catch (error) {
         this.log(`tool-result pruner failed: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -155,11 +181,13 @@ export class CuratorEngine extends BasicCompactionEngine {
         duplicateTools: READ_ONLY_TOOLS,
         pollTools: POLL_TOOLS,
       })
-      if (cleared.applied > 0) {
+      // The pruner may have shortened results even when the clearing plan was
+      // not worth applying, so remeasure whenever either pass wrote something.
+      if (cleared.applied > 0 || prunedResults > 0) {
         measurement = this.ctx.tokenMeter.measure(session, header)
         this.log(
-          `cleared ${cleared.applied} tool result(s) (~${cleared.estimatedTokens} tokens); `
-          + `pressure ${before} -> ${measurement.totalTokens}`,
+          `cleared ${cleared.applied} tool result(s), pruned ${prunedResults} long result(s) `
+          + `(~${cleared.estimatedTokens} tokens); pressure ${before} -> ${measurement.totalTokens}`,
         )
       }
     }
@@ -171,38 +199,53 @@ export class CuratorEngine extends BasicCompactionEngine {
       return null
     }
 
+    let last = null
     for (let round = 0; round < config.maxRounds; round += 1) {
       const surface = session.surface.nodes
-      const range = selectRange({
-        nodes: measurement.nodes,
-        surface,
-        systemHeadSeq: this.systemHeadSeq(session),
-        isBalancedBefore: (seq) => {
-          try {
-            return toolPairingBalancedBefore(session, seq)
-          } catch {
-            return false
-          }
-        },
-        retainTokens: policy.retain,
-        retainToolResults: config.retainToolResults,
-        isToolResult: (seq) => session.eventAt(seq)?.type === 'tool/result',
-        minShadowTokens: policy.minShadowTokens,
-        protectedIndex: this.protectedIndex(session, config),
-      })
+      let range
+      try {
+        range = selectRange({
+          nodes: measurement.nodes,
+          surface,
+          systemHeadSeq: this.systemHeadSeq(session),
+          isBalancedBefore: (seq) => {
+            try {
+              return toolPairingBalancedBefore(session, seq)
+            } catch {
+              return false
+            }
+          },
+          retainTokens: policy.retain,
+          retainToolResults: config.retainToolResults,
+          isToolResult: (seq) => session.eventAt(seq)?.type === 'tool/result',
+          minShadowTokens: policy.minShadowTokens,
+          protectedIndex: this.protectedIndex(session, config),
+        })
+      } catch (error) {
+        // The surface moved between measurement and selection; the next step
+        // measures again instead of pricing a stale range.
+        this.warnPolicy(error)
+        return last
+      }
       if (range === null) {
         this.log(`pressure ${measurement.totalTokens} but no useful compaction range`)
-        return null
+        return last
       }
-      const result = await this.compactRegion(surface[range.startIdx], surface[range.endIdx], agent, signal)
+      last = await this.compactRegion(surface[range.startIdx], surface[range.endIdx], agent, signal)
       measurement = this.ctx.tokenMeter.measure(session, header)
       this.log(
-        `checkpoint shadowed ${result.shadowedSeqs.length} node(s) (~${result.shadowedTokenCount} tokens); `
+        `checkpoint shadowed ${last.shadowedSeqs.length} node(s) (~${last.shadowedTokenCount} tokens); `
         + `pressure ${before} -> ${measurement.totalTokens} (target ${policy.target})`,
       )
-      if (measurement.totalTokens <= policy.target) return null
+      if (measurement.totalTokens <= policy.target) return last
     }
-    return null
+    if (last !== null) {
+      this.log(
+        `pressure ${measurement.totalTokens} still above target ${policy.target} `
+        + `after ${config.maxRounds} checkpoint(s); leaving the rest to the next step`,
+      )
+    }
+    return last
   }
 
   /**
@@ -215,7 +258,10 @@ export class CuratorEngine extends BasicCompactionEngine {
     if (mode === 'basic') return super.summarize(input, agent, signal)
     if (mode === 'augment') {
       const base = await super.summarize(input, agent, signal)
-      const evidence = buildEvidence(input.messages, { maxTokens: config.summary.evidenceMaxTokens })
+      const evidence = buildEvidence(input.messages, {
+        maxTokens: config.summary.evidenceMaxTokens,
+        includeFileLedger: config.summary.includeFileLedger,
+      })
       if (evidence.length === 0) return base
       return {
         summary: [{ type: 'text', text: evidence }, ...base.summary],

@@ -197,7 +197,7 @@
       config:
         id: curator-bench
         name: Curator bench
-        description: 'Test-only preset with a 90k trigger to force compaction during a realistic coding session.'
+        description: 'Test-only preset with a 65k trigger to force compaction during a realistic coding session.'
         order: 6
         plugins:
           - id: persona

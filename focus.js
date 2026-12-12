@@ -103,17 +103,22 @@ export function collectFocusState(ctx, agent, options) {
 /**
  * Register the focus card as runtime context for the lifetime of `ctx`.
  * @param ctx - plugin context with the `systemPrompt` service.
- * @param config - resolved curator configuration.
+ * @param configOrProvider - resolved config, or a function returning the
+ *   current config so the settings row can change the card live.
  */
-export function registerFocus(ctx, config) {
+export function registerFocus(ctx, configOrProvider) {
+  const read = typeof configOrProvider === 'function' ? configOrProvider : () => configOrProvider
+  const initial = read()
   ctx.systemPrompt.context({
     name: 'curator:focus',
-    order: config.focus.order,
+    order: initial.focus.order,
     text: (assembled) => {
       try {
         const agent = assembled?.agent
         if (!agent?.session) return ''
-        return renderFocus(collectFocusState(ctx, agent, config.focus), config.focus.maxChars)
+        const current = read()
+        if (!current.focus.enabled) return ''
+        return renderFocus(collectFocusState(ctx, agent, current.focus), current.focus.maxChars)
       } catch {
         return ''
       }

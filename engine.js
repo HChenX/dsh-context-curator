@@ -20,6 +20,7 @@ import { applyClear, currentTurnOf, locked } from './clear-apply.js'
 import { registerFocus } from './focus.js'
 import { buildEvidence } from './evidence.js'
 import { summarizeCurator } from './summarize.js'
+import { mergeSettings, readSettings } from './settings.js'
 
 /**
  * Curator compaction provider (`ctx.compaction`).
@@ -37,11 +38,18 @@ export class CuratorEngine extends BasicCompactionEngine {
     this.curator = resolved
     if (resolved.focus.enabled) {
       try {
-        registerFocus(ctx, resolved)
+        registerFocus(ctx, () => this.effective())
       } catch (error) {
         this.log(`focus card unavailable: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+  }
+
+  /** Preset configuration with the live settings row merged over it. */
+  effective() {
+    if (this.curator.inheritSettings === false) return this.curator
+    const settings = readSettings(this.ctx)
+    return settings === undefined ? this.curator : mergeSettings(this.curator, settings)
   }
 
   /** Emit one diagnostic line without letting logging fail the turn. */
@@ -69,10 +77,10 @@ export class CuratorEngine extends BasicCompactionEngine {
   }
 
   /** First surface index the range end must stay below, or null. */
-  protectedIndex(session) {
+  protectedIndex(session, config = this.curator) {
     const surface = session.surface.nodes
     let index = null
-    if (this.curator.protectLastUserMessage) {
+    if (config.protectLastUserMessage) {
       for (let cursor = surface.length - 1; cursor >= 0; cursor -= 1) {
         const event = session.eventAt(surface[cursor])
         if (event?.type === 'user/message' && event.data?.source?.kind === 'user') {
@@ -81,7 +89,7 @@ export class CuratorEngine extends BasicCompactionEngine {
         }
       }
     }
-    if (this.curator.keepCurrentTurn) {
+    if (config.keepCurrentTurn) {
       const turn = currentTurnOf(session)
       const turnIndex = turn === null ? null : this.currentTurnStartIndex(session, surface, turn)
       if (turnIndex !== null) index = index === null ? turnIndex : Math.min(index, turnIndex)
@@ -131,18 +139,19 @@ export class CuratorEngine extends BasicCompactionEngine {
     if (target === null) return null
 
     const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
-    const policy = resolvePolicy(this.curator, info, header)
+    const config = this.effective()
+    const policy = resolvePolicy(config, info, header)
     let measurement = this.ctx.tokenMeter.measure(session, header)
     if (measurement.totalTokens < policy.clearAt) return null
 
     const before = measurement.totalTokens
-    if (this.curator.clear.enabled && this.curator.clear.maxReplacementsPerPass > 0) {
+    if (config.clear.enabled && config.clear.maxReplacementsPerPass > 0) {
       try {
         this.ctx.get('toolResultPruner')?.pruneSession(session)
       } catch (error) {
         this.log(`tool-result pruner failed: ${error instanceof Error ? error.message : String(error)}`)
       }
-      const cleared = applyClear(this.ctx, session, this.curator, {
+      const cleared = applyClear(this.ctx, session, config, {
         duplicateTools: READ_ONLY_TOOLS,
         pollTools: POLL_TOOLS,
       })
@@ -162,7 +171,7 @@ export class CuratorEngine extends BasicCompactionEngine {
       return null
     }
 
-    for (let round = 0; round < this.curator.maxRounds; round += 1) {
+    for (let round = 0; round < config.maxRounds; round += 1) {
       const surface = session.surface.nodes
       const range = selectRange({
         nodes: measurement.nodes,
@@ -176,10 +185,10 @@ export class CuratorEngine extends BasicCompactionEngine {
           }
         },
         retainTokens: policy.retain,
-        retainToolResults: this.curator.retainToolResults,
+        retainToolResults: config.retainToolResults,
         isToolResult: (seq) => session.eventAt(seq)?.type === 'tool/result',
         minShadowTokens: policy.minShadowTokens,
-        protectedIndex: this.protectedIndex(session),
+        protectedIndex: this.protectedIndex(session, config),
       })
       if (range === null) {
         this.log(`pressure ${measurement.totalTokens} but no useful compaction range`)
@@ -201,11 +210,12 @@ export class CuratorEngine extends BasicCompactionEngine {
    * deterministic augmentation, or the shipped summary.
    */
   async summarize(input, agent, signal) {
-    const mode = this.curator.summary.mode
+    const config = this.effective()
+    const mode = config.summary.mode
     if (mode === 'basic') return super.summarize(input, agent, signal)
     if (mode === 'augment') {
       const base = await super.summarize(input, agent, signal)
-      const evidence = buildEvidence(input.messages, { maxTokens: this.curator.summary.evidenceMaxTokens })
+      const evidence = buildEvidence(input.messages, { maxTokens: config.summary.evidenceMaxTokens })
       if (evidence.length === 0) return base
       return {
         summary: [{ type: 'text', text: evidence }, ...base.summary],
@@ -213,7 +223,7 @@ export class CuratorEngine extends BasicCompactionEngine {
         model: base.model,
       }
     }
-    return summarizeCurator(this.ctx, this.curator, input, agent, signal)
+    return summarizeCurator(this.ctx, config, input, agent, signal)
   }
 }
 

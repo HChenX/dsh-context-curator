@@ -4,6 +4,13 @@
 # delegation, with the compaction backend replaced by this bundle's tiered
 # engine. The shipped presets stay untouched, so switching back is a settings
 # change, not a reinstall.
+# Settings row: the official Plugins page renders its configuration form from
+# the exported `Config`. Every field is volatile, so the engine sees edits live.
+- insert:
+    - id: curator-settings
+      name: '@local/dsh-context-curator/settings'
+      config: {}
+
 - insert:
     - id: preset-curator
       name: '@deepseek-ai/dsh-agent-preset'
@@ -264,6 +271,8 @@
                   protectLastUserMessage: true
                   keepCurrentTurn: false
                   maxTokens: 16384
+                  # The bench preset keeps its own trigger; ignore the settings row.
+                  inheritSettings: false
                   compactionRetries: 1
                   maxOverflowRetries: 1
                   clear:

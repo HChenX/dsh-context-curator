@@ -71,6 +71,10 @@ evidence, focus rendering) and config validation.
 - The `整理模式` preset is a copy of the shipped `ptc` preset with this
   bundle's compaction backend; after a DSH upgrade, compare the plugin list and
   reinstall if it changed.
+- **Plugins → Context Curator → `curator-settings` → Configure** opens the
+  live settings form (trigger, target, retention, clearing, summary, focus
+  card). Values apply without a DSH restart; the benchmark preset ignores them
+  (`inheritSettings: false`).
 - `curator-bench` is a test-only preset with a 65k trigger used to force
   compaction in a short session.
 

@@ -26,6 +26,8 @@ export const DEFAULTS = Object.freeze({
   keepCurrentTurn: false,
   protectLastUserMessage: true,
   maxTokens: 16_384,
+  // Read the profile-level `curator-settings` row on top of this config.
+  inheritSettings: true,
   compactionRetries: 1,
   maxOverflowRetries: 1,
   auto: true,
@@ -66,6 +68,7 @@ export const DEFAULTS = Object.freeze({
 
 const TOP_LEVEL_KEYS = new Set([
   'thresholdRatio', 'thresholdTokens', 'targetTokens', 'retainTokens', 'retainToolResults', 'headroomTokens',
+  'inheritSettings',
   'minShadowTokens', 'maxRounds', 'keepCurrentTurn', 'protectLastUserMessage',
   'maxTokens', 'compactionRetries', 'maxOverflowRetries', 'auto',
   'summarizationProvider', 'summarizationModel', 'modelPolicies',
@@ -157,6 +160,7 @@ export function resolveConfig(raw = {}) {
   const minShadowTokens = nonNegativeInt(get('minShadowTokens'), 'minShadowTokens')
   const maxRounds = positiveInt(get('maxRounds'), 'maxRounds')
   const maxTokens = positiveInt(get('maxTokens'), 'maxTokens')
+  const inheritSettings = boolean(get('inheritSettings'), 'inheritSettings')
   const compactionRetries = nonNegativeInt(get('compactionRetries'), 'compactionRetries')
   const maxOverflowRetries = nonNegativeInt(get('maxOverflowRetries'), 'maxOverflowRetries')
 
@@ -198,6 +202,7 @@ export function resolveConfig(raw = {}) {
     keepCurrentTurn: boolean(get('keepCurrentTurn'), 'keepCurrentTurn'),
     protectLastUserMessage: boolean(get('protectLastUserMessage'), 'protectLastUserMessage'),
     maxTokens,
+    inheritSettings,
     compactionRetries,
     maxOverflowRetries,
     auto: boolean(get('auto'), 'auto'),

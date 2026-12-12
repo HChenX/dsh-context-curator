@@ -63,6 +63,26 @@ When junk growth matters more than cache stability, enable clearing with
 `clear.enabled: true` and keep `clearAtTokens` close to the trigger (for
 example 350k) so at most one extra pass lands per cycle.
 
+## Settings menu
+
+The bundle declares a profile-level `curator-settings` row. Open **Plugins**,
+select the **Context Curator** bundle, open the `curator-settings` row and
+choose **Configure**: the official page renders the form from the row's
+`Config` schema. Every field is `.volatile()`, so saving a value updates the
+running service in place; the engine reads it on the next pressure check and
+the focus card reads it on the next render, with no DSH restart.
+
+The form covers the trigger (`thresholdRatio`, `thresholdTokens`), the
+post-checkpoint target and retention (`targetTokens`, `retainTokens`,
+`retainToolResults`), the summary (`maxTokens`, `summaryMode`,
+`summaryLanguage`, `evidenceMaxTokens`), clearing (`clearEnabled`,
+`clearAtTokens`, `minClearTokens`, `minResultChars`) and the focus card
+(`focusEnabled`, `focusMaxChars`, the `include*` switches).
+
+The `整理模式` preset inherits these settings. The `整理模式（测试）` preset sets
+`inheritSettings: false`, so the benchmark keeps its 65k trigger regardless of
+the menu.
+
 ## Surviving the compaction cliff
 
 A checkpoint is lossy by design, so the plugin makes recovery cheap instead of

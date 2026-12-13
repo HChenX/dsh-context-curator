@@ -2,7 +2,7 @@
 
 Cache-first, tiered context management for DeepSeek Harness. It replaces the
 shipped `compaction-basic` backend inside one agent preset (`curator`) and adds
-a tail focus card. This document is the behavior contract for version `0.2.4`.
+a tail focus card. This document is the behavior contract for version `0.2.5`.
 
 ## What it does
 
@@ -152,6 +152,23 @@ The settings schema rejects values outside each field's range; the page
 additionally mirrors those ranges on the number inputs and reports a rejected
 write instead of silently ignoring it. Every field has a reset control that
 removes the user-layer override.
+
+The page toolbar also provides **Reset all**, **Export JSON**, and **Import
+JSON**:
+
+- **Reset all** unsets every field in sequence. The form then shows the schema
+  defaults (window ratio `0.42`, absolute trigger `400000`); fields with no
+  explicit override continue to resolve from the preset row in the engine.
+- **Export JSON** downloads a document with `format:
+  "dsh-context-curator/settings"`, `version: 1`, the namespace, a timestamp,
+  and the current effective field values. The same JSON is placed in the
+  import box for copying when a download is not available.
+- **Import JSON** accepts that document or a bare `{ "values": { ... } }`
+  object, from a pasted textarea or a selected `.json` file. Known fields are
+  validated by type/range/option before any write and then applied with the
+  normal volatile settings writes, so changes are live. Unknown fields are
+  ignored; if no known field is present the import is rejected. Imports are
+  partial: fields absent from the JSON keep their current overrides.
 
 The page is locale-aware (English and Chinese) through the Client locale
 service. Unsafe combinations are surfaced before they reach the engine: a

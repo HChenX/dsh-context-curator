@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.5 — settings transfer and reset
+
+- The live settings page now has a **Reset all** action that clears every
+  user-layer override in one pass. The form returns to schema defaults (window
+  ratio `0.42`, absolute trigger `400000`); fields without an override still
+  resolve from the preset row in the engine.
+- Added **Export JSON** and **Import JSON**. Export downloads a versioned
+  document with the current effective values and also places the JSON in the
+  import box. Import accepts that document or a bare `values` object, from a
+  paste or a `.json` file; recognized fields are validated and applied live,
+  unknown fields are ignored, and invalid types/ranges/options are rejected
+  before any write.
+- Guardrail wording now tells the user to raise `clearAtTokens` above
+  `targetTokens` instead of only reporting the invalid pair.
+- Corrected the comprehensive acceptance guide: `clearAtTokens` is `30000`
+  against a `20000` target, so the settings page no longer warns.
+
 ## 0.2.4 — pressure correctness and release hardening
 
 - The pressure path now caches adapter capacity per routed target and evaluates

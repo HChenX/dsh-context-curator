@@ -12,6 +12,9 @@
  * Visible text goes through the Client locale service; the Host still owns
  * validation, but the form mirrors the schema ranges so a typo is caught before
  * a round trip and a rejected write is reported instead of silently ignored.
+ * The toolbar can clear every override, export the current effective values as
+ * versioned JSON, or import a JSON document from the clipboard or a file; the
+ * same form writes are used so imported values are live immediately.
  *
  * `dsh-client-modules` attaches this file to the Loader row whose specifier is
  * the bare package name, so the bundle patch must keep the `curator-settings`
@@ -98,6 +101,24 @@ window.__ModuleLoader__.load({
       'note': 'Changes apply immediately. Pressure compaction inherits these values; model-switch and overflow recovery keep the preset baseline, and the benchmark preset keeps its 65k baseline. The summary output cap applies to curator summary mode.',
       'reset': 'Reset',
       'resetField': 'Clear the {field} override',
+      'resetAll': 'Reset all',
+      'resetAllDone': 'All overrides cleared; schema defaults are in effect.',
+      'exportJson': 'Export JSON',
+      'exportDone': 'Settings exported as JSON.',
+      'exportFallback': 'JSON is in the import box; copy it from there.',
+      'importJson': 'Import JSON',
+      'importHint': 'Paste exported JSON or choose a .json file. Recognized fields apply immediately; unknown fields are ignored.',
+      'importPlaceholder': '{ "values": { "thresholdRatio": 0.42 } }',
+      'chooseFile': 'Choose file',
+      'applyImport': 'Apply import',
+      'importDone': 'Applied {count} setting(s); changes are live.',
+      'importJsonError': 'Import failed: invalid JSON.',
+      'importShapeError': 'Import failed: expected an object or an object with a "values" object.',
+      'importEmptyError': 'Import failed: no recognized curator settings fields.',
+      'importTypeError': 'Import failed: "{field}" has the wrong type.',
+      'importRangeError': 'Import failed: "{field}" must be between {min} and {max}.',
+      'importOptionError': 'Import failed: "{field}" is not an allowed option.',
+      'importFileError': 'Could not read the selected file.',
       'writeFailed': 'Could not save “{field}”: {reason}',
       'rejected': 'the Host rejected this value; check the allowed range',
       'outOfRange': 'Enter a value between {min} and {max}',
@@ -155,7 +176,7 @@ window.__ModuleLoader__.load({
       'warning.shadowAboveTarget': 'Minimum shadow {shadow} exceeds target {target}; checkpoints may never run.',
       'warning.retainToolResults': 'Keeping {count} tool results can retain the whole surface.',
       'warning.headroom': 'Headroom {headroom} may consume the pressure budget on a smaller window.',
-      'warning.clearAt': 'Clearing starts at {clearAt}, at or below target {target}.',
+      'warning.clearAt': 'Clearing starts at {clearAt}, at or below target {target}. Raise it above the target.',
       'warning.minClearZero': 'A zero clearing floor allows a cache-invalidating pass for any saving.',
     }
 
@@ -166,6 +187,24 @@ window.__ModuleLoader__.load({
       'note': '修改即时生效。压力压缩会继承这些值；模型切换与溢出恢复沿用预设基线，测试模式保持 65k 基准。摘要输出上限仅作用于 curator 摘要模式。',
       'reset': '重置',
       'resetField': '清除「{field}」的覆盖值',
+      'resetAll': '重置全部',
+      'resetAllDone': '已清除全部覆盖值，恢复 schema 默认值。',
+      'exportJson': '导出 JSON',
+      'exportDone': '设置已导出为 JSON。',
+      'exportFallback': 'JSON 已放入导入框，可从那里复制保存。',
+      'importJson': '导入 JSON',
+      'importHint': '粘贴导出的 JSON，或选择 .json 文件。识别到的字段立即生效；未知字段会被忽略。',
+      'importPlaceholder': '{ "values": { "thresholdRatio": 0.42 } }',
+      'chooseFile': '选择文件',
+      'applyImport': '应用导入',
+      'importDone': '已导入 {count} 项设置，立即生效。',
+      'importJsonError': '导入失败：不是有效的 JSON。',
+      'importShapeError': '导入失败：需要 JSON 对象，或包含 values 对象的 JSON 对象。',
+      'importEmptyError': '导入失败：没有识别到 curator 设置字段。',
+      'importTypeError': '导入失败：「{field}」的类型不正确。',
+      'importRangeError': '导入失败：「{field}」必须在 {min} 到 {max} 之间。',
+      'importOptionError': '导入失败：「{field}」不是允许的选项。',
+      'importFileError': '无法读取所选文件。',
       'writeFailed': '「{field}」没有保存：{reason}',
       'rejected': 'Host 拒绝了这次修改；请检查允许范围',
       'outOfRange': '请输入 {min} 到 {max} 之间的值',
@@ -223,7 +262,7 @@ window.__ModuleLoader__.load({
       'warning.shadowAboveTarget': '最小可压缩区间 {shadow} 大于目标 {target}，可能永远无法压缩。',
       'warning.retainToolResults': '保留 {count} 个工具结果可能吞掉整个可压缩区间。',
       'warning.headroom': '完成预留 {headroom} 在较小窗口上可能耗尽压力预算。',
-      'warning.clearAt': '清理起始压力 {clearAt} 不高于目标 {target}。',
+      'warning.clearAt': '清理起始压力 {clearAt} 不高于目标 {target}，请把它调到目标之上。',
       'warning.minClearZero': '最小清理量为 0 时，任何微小节省都会触发一次缓存失效。',
     }
 
@@ -261,6 +300,101 @@ window.__ModuleLoader__.load({
       return warnings
     }
 
+    /** @type {Map<string, object>} */
+    const FIELD_BY_KEY = new Map(FIELDS.map(item => [item.key, item]))
+
+    function importFailure(code, key, params = {}) {
+      return { ok: false, error: { code, key, params } }
+    }
+
+    function validateImportedField(def, value) {
+      if (def.kind === 'boolean') {
+        return typeof value === 'boolean' ? undefined : 'type'
+      }
+      if (def.kind === 'select') {
+        return def.options.some(([key]) => key === value) ? undefined : 'option'
+      }
+      if (typeof value !== 'number' || !Number.isFinite(value)) return 'type'
+      if ((def.min !== undefined && value < def.min) || (def.max !== undefined && value > def.max)) {
+        return 'range'
+      }
+      return undefined
+    }
+
+    /**
+     * Parse an export document (or a bare values object).
+     * @param {string} text
+     * @returns {{ ok: true, values: Record<string, unknown>, unknown: string[] } | { ok: false, error: object }}
+     */
+    function parseSettingsDocument(text) {
+      let parsed
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        return importFailure('json')
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return importFailure('shape')
+      }
+      const source = Object.prototype.hasOwnProperty.call(parsed, 'values') ? parsed.values : parsed
+      if (source === null || typeof source !== 'object' || Array.isArray(source)) {
+        return importFailure('shape')
+      }
+
+      const values = {}
+      const unknown = []
+      for (const [key, value] of Object.entries(source)) {
+        const def = FIELD_BY_KEY.get(key)
+        if (def === undefined) {
+          unknown.push(key)
+          continue
+        }
+        const problem = validateImportedField(def, value)
+        if (problem === 'type') return importFailure('type', key)
+        if (problem === 'range') return importFailure('range', key, { min: def.min ?? 0, max: def.max ?? 0 })
+        if (problem === 'option') return importFailure('option', key)
+        values[key] = value
+      }
+      if (Object.keys(values).length === 0) return importFailure('empty')
+      return { ok: true, values, unknown }
+    }
+
+    /** Build the portable export document from the current effective values. */
+    function serializeSettingsDocument(value) {
+      const values = {}
+      for (const def of FIELDS) {
+        if (value[def.key] !== undefined) values[def.key] = value[def.key]
+      }
+      return {
+        format: 'dsh-context-curator/settings',
+        version: 1,
+        namespace: NAMESPACE,
+        exportedAt: new Date().toISOString(),
+        values,
+      }
+    }
+
+    /** Trigger a browser download; returns false when the environment has no DOM. */
+    function downloadJson(text, filename) {
+      try {
+        if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+          return false
+        }
+        const blob = new Blob([text], { type: 'application/json' })
+        const url = URL.createObjectURL(blob)
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = filename
+        document.body?.appendChild(anchor)
+        anchor.click()
+        anchor.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+
     const styles = {
       wrap: { display: 'grid', gap: 18, padding: '4px 0 8px' },
       section: { display: 'grid', gap: 8 },
@@ -286,6 +420,49 @@ window.__ModuleLoader__.load({
         margin: 0, padding: '8px 12px', listStyle: 'disc', paddingLeft: 28,
         fontSize: 12, color: 'var(--dsw-alias-state-warn-primary)',
         background: 'var(--dsw-alias-bg-layer-1)', borderRadius: 6,
+      },
+      toolbar: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+      action: {
+        padding: '5px 10px', fontSize: 13, lineHeight: 1.4, cursor: 'pointer',
+        color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-1)',
+        border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 6,
+      },
+      resetAll: {
+        padding: '5px 10px', fontSize: 13, lineHeight: 1.4, cursor: 'pointer',
+        color: 'var(--dsw-alias-state-warn-primary)', background: 'transparent',
+        border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 6,
+      },
+      importBox: {
+        border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 6,
+        background: 'var(--dsw-alias-bg-layer-1)', padding: '8px 12px',
+      },
+      importSummary: {
+        cursor: 'pointer', fontSize: 13, color: 'var(--dsw-alias-label-primary)',
+      },
+      importPanel: { display: 'grid', gap: 8, paddingTop: 8 },
+      importActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+      textarea: {
+        width: '100%', minHeight: 120, boxSizing: 'border-box', padding: '8px 10px',
+        fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', fontSize: 12,
+        color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-1)',
+        border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 6, resize: 'vertical',
+      },
+      fileLabel: {
+        display: 'inline-flex', alignItems: 'center', padding: '5px 10px', cursor: 'pointer',
+        fontSize: 13, color: 'var(--dsw-alias-label-primary)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 6,
+      },
+      fileInput: { display: 'none' },
+      importMessage: {
+        margin: 0, padding: '6px 10px', fontSize: 12, borderRadius: 6,
+        color: 'var(--dsw-alias-state-success-primary)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+      },
+      importError: {
+        margin: 0, padding: '6px 10px', fontSize: 12, borderRadius: 6,
+        color: 'var(--dsw-alias-state-error-primary)',
+        background: 'var(--dsw-alias-bg-layer-1)',
       },
     }
 
@@ -349,6 +526,9 @@ window.__ModuleLoader__.load({
     function SettingsForm(props, form, t) {
       const [snapshot, setSnapshot] = React.useState(() => form.getSnapshot())
       const [writeError, setWriteError] = React.useState(undefined)
+      const [busy, setBusy] = React.useState(undefined)
+      const [importText, setImportText] = React.useState('')
+      const [importMessage, setImportMessage] = React.useState(undefined)
       React.useEffect(() => form.subscribe(() => setSnapshot(form.getSnapshot())), [form])
 
       if (props.view === 'summary') return t('summary')
@@ -359,7 +539,7 @@ window.__ModuleLoader__.load({
       }
 
       const value = snapshot.value
-      const disabled = snapshot.writable === false
+      const disabled = snapshot.writable === false || busy !== undefined
       const write = (field, next, label) => {
         setWriteError(undefined)
         form.set(field, next).then((accepted) => {
@@ -391,6 +571,96 @@ window.__ModuleLoader__.load({
             }),
           })
         })
+      }
+
+      const labelFor = key => {
+        const def = FIELD_BY_KEY.get(key)
+        return def === undefined ? key : t(def.labelKey)
+      }
+
+      const importErrorMessage = (error) => {
+        const field = error.key === undefined ? '' : labelFor(error.key)
+        if (error.code === 'json') return t('importJsonError')
+        if (error.code === 'shape') return t('importShapeError')
+        if (error.code === 'empty') return t('importEmptyError')
+        if (error.code === 'type') return t('importTypeError', { field })
+        if (error.code === 'range') {
+          return t('importRangeError', { field, min: error.params?.min, max: error.params?.max })
+        }
+        if (error.code === 'option') return t('importOptionError', { field })
+        return t('importShapeError')
+      }
+
+      const applyBatch = async (actions, successText) => {
+        setBusy('write')
+        setWriteError(undefined)
+        setImportMessage(undefined)
+        let currentAction
+        try {
+          for (const action of actions) {
+            currentAction = action
+            const accepted = action.op === 'unset'
+              ? await form.unset(action.field)
+              : await form.set(action.field, action.value)
+            if (!accepted) {
+              setImportMessage({ kind: 'error', text: t('writeFailed', { field: labelFor(action.field), reason: t('rejected') }) })
+              return false
+            }
+          }
+          setImportMessage({ kind: 'success', text: successText })
+          return true
+        } catch (error) {
+          const field = currentAction?.field
+          const message = t('writeFailed', {
+            field: labelFor(field),
+            reason: error instanceof Error ? error.message : String(error),
+          })
+          setImportMessage({ kind: 'error', text: message })
+          return false
+        } finally {
+          setBusy(undefined)
+        }
+      }
+
+      const resetAll = () => applyBatch(
+        FIELDS.map(item => ({ op: 'unset', field: item.key })),
+        t('resetAllDone'),
+      )
+
+      const applyImportText = async (text) => {
+        setWriteError(undefined)
+        const parsed = parseSettingsDocument(text)
+        if (!parsed.ok) {
+          setImportMessage({ kind: 'error', text: importErrorMessage(parsed.error) })
+          return false
+        }
+        const actions = Object.entries(parsed.values).map(([field, next]) => ({ op: 'set', field, value: next }))
+        const applied = await applyBatch(actions, t('importDone', { count: actions.length }))
+        if (applied) setImportText('')
+        return applied
+      }
+
+      const importFile = async (event) => {
+        const file = event?.target?.files?.[0]
+        if (file === undefined) return
+        try {
+          const text = await file.text()
+          setImportText(text)
+          await applyImportText(text)
+        } catch {
+          setImportMessage({ kind: 'error', text: t('importFileError') })
+        } finally {
+          if (event?.target !== undefined) event.target.value = ''
+        }
+      }
+
+      const exportSettings = () => {
+        setWriteError(undefined)
+        const text = JSON.stringify(serializeSettingsDocument(value), null, 2)
+        const filename = `curator-settings-${new Date().toISOString().slice(0, 10)}.json`
+        setImportText(text)
+        const downloaded = downloadJson(text, filename)
+        setImportMessage({ kind: 'success', text: downloaded ? t('exportDone') : t('exportFallback') })
       }
 
       const sections = []
@@ -462,8 +732,61 @@ window.__ModuleLoader__.load({
       }
 
       const warnings = warningsFor(value, t)
+      const importMessageStyle = importMessage?.kind === 'error' ? styles.importError : styles.importMessage
       return h('div', { style: styles.wrap },
+        h('div', { style: styles.toolbar },
+          h('button', {
+            type: 'button',
+            disabled,
+            style: styles.resetAll,
+            title: t('resetAll'),
+            'aria-label': t('resetAll'),
+            onClick: () => resetAll(),
+          }, t('resetAll')),
+          h('button', {
+            type: 'button',
+            disabled,
+            style: styles.action,
+            'aria-label': t('exportJson'),
+            onClick: exportSettings,
+          }, t('exportJson'))),
+        importMessage === undefined
+          ? null
+          : h('p', {
+            role: importMessage.kind === 'error' ? 'alert' : 'status',
+            'aria-live': importMessage.kind === 'error' ? 'assertive' : 'polite',
+            style: importMessageStyle,
+          }, importMessage.text),
         h('p', { style: styles.note }, t('note')),
+        h('details', { style: styles.importBox },
+          h('summary', { style: styles.importSummary }, t('importJson')),
+          h('div', { style: styles.importPanel },
+            h('p', { style: styles.note }, t('importHint')),
+            h('textarea', {
+              value: importText,
+              disabled,
+              placeholder: t('importPlaceholder'),
+              'aria-label': t('importJson'),
+              style: styles.textarea,
+              onChange: (event) => setImportText(event.target.value),
+            }),
+            h('div', { style: styles.importActions },
+              h('label', { style: styles.fileLabel },
+                t('chooseFile'),
+                h('input', {
+                  type: 'file',
+                  accept: 'application/json,.json',
+                  disabled,
+                  style: styles.fileInput,
+                  onChange: importFile,
+                })),
+              h('button', {
+                type: 'button',
+                disabled: disabled || importText.trim().length === 0,
+                style: styles.action,
+                'aria-label': t('applyImport'),
+                onClick: () => applyImportText(importText),
+              }, t('applyImport'))))),
         writeError === undefined ? null : h('p', { role: 'alert', 'aria-live': 'assertive', style: styles.error }, writeError.message),
         warnings.length === 0 ? null : h('ul', { 'aria-live': 'polite', style: styles.warnings },
           warnings.map((warning, index) => h('li', { key: index }, warning))),
@@ -474,6 +797,11 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots', 'configForms', 'locale'],
+      /** Parsing/serialization is exposed for the client contract tests. */
+      settingsTransfer: {
+        parse: parseSettingsDocument,
+        serialize: serializeSettingsDocument,
+      },
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(LOCALE_NS, { en: EN, zh: ZH }), 'context-curator: locale')
         const t = ctx.locale.bind(LOCALE_NS)

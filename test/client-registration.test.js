@@ -252,6 +252,85 @@ test('each field exposes a reset control that clears the user override', () => {
   assert.deepEqual(writes[0], ['thresholdRatio', undefined])
 })
 
+test('reset all clears every field override', async () => {
+  const plugin = loadPlugin()
+  const writes = []
+  const registrations = []
+  mount(plugin, fakeForm(writes), registrations)
+  const tree = registrations[0].component({ view: 'page' })
+  const button = [...walk(tree)].find(node => (
+    node?.type === 'button' && node.props?.['aria-label'] === 'resetAll'
+  ))
+  assert.notEqual(button, undefined)
+  await button.props.onClick()
+  assert.equal(writes.length, Object.keys(FIELDS).length)
+  assert.deepEqual(
+    new Set(writes.map(([field, value]) => `${field}:${value === undefined ? 'unset' : 'set'}`)),
+    new Set(Object.keys(FIELDS).map(field => `${field}:unset`)),
+  )
+})
+
+test('import applies recognized fields and rejects invalid documents', async () => {
+  const plugin = loadPlugin()
+  assert.equal(typeof plugin.settingsTransfer.parse, 'function')
+  assert.equal(typeof plugin.settingsTransfer.serialize, 'function')
+
+  const writes = []
+  const registrations = []
+  mount(plugin, fakeForm(writes), registrations)
+  const tree = registrations[0].component({ view: 'page' })
+  const file = [...walk(tree)].find(node => node?.type === 'input' && node.props?.type === 'file')
+  assert.notEqual(file, undefined)
+  await file.props.onChange({
+    target: {
+      files: [{ text: async () => JSON.stringify({ values: { thresholdRatio: 0.3, clearEnabled: true } }) }],
+      value: 'selected.json',
+    },
+  })
+  assert.deepEqual(writes, [['thresholdRatio', 0.3], ['clearEnabled', true]])
+
+  const invalidType = plugin.settingsTransfer.parse('{"values":{"thresholdRatio":"0.3"}}')
+  assert.equal(invalidType.ok, false)
+  assert.equal(invalidType.error.code, 'type')
+  const outOfRange = plugin.settingsTransfer.parse('{"values":{"thresholdRatio":2}}')
+  assert.equal(outOfRange.ok, false)
+  assert.equal(outOfRange.error.code, 'range')
+  const empty = plugin.settingsTransfer.parse('{"format":"x","values":{"unknown":1}}')
+  assert.equal(empty.ok, false)
+  assert.equal(empty.error.code, 'empty')
+})
+
+test('export document carries the current values and a stable envelope', () => {
+  const plugin = loadPlugin()
+  const document = plugin.settingsTransfer.serialize(FIELDS)
+  assert.equal(document.format, 'dsh-context-curator/settings')
+  assert.equal(document.version, 1)
+  assert.equal(document.namespace, 'curator-settings')
+  assert.deepEqual({ ...document.values }, FIELDS)
+})
+
+test('the page exposes reset-all, export, and import controls', () => {
+  const plugin = loadPlugin()
+  const registrations = []
+  mount(plugin, fakeForm([]), registrations)
+  const tree = registrations[0].component({ view: 'page' })
+  const nodes = [...walk(tree)]
+  const labels = nodes.map(node => node?.props?.['aria-label']).filter(Boolean)
+  assert.ok(labels.includes('resetAll'))
+  assert.ok(labels.includes('exportJson'))
+  assert.ok(labels.includes('applyImport'))
+  assert.notEqual(nodes.find(node => node?.type === 'textarea'), undefined)
+  assert.notEqual(nodes.find(node => node?.type === 'input' && node.props?.type === 'file'), undefined)
+})
+
+test('clear-at-at-or-below-target renders the guardrail warning', () => {
+  const plugin = loadPlugin()
+  const registrations = []
+  mount(plugin, fakeForm([], { targetTokens: 20000, clearAtTokens: 20000, clearEnabled: true }), registrations)
+  const tree = registrations[0].component({ view: 'page' })
+  assert.match(texts(tree).join('\n'), /warning\.clearAt/)
+})
+
 test('the page registers and binds its own locale namespace with both dictionaries', () => {
   const plugin = loadPlugin()
   const localeCalls = []

@@ -5,11 +5,12 @@ It replaces the shipped `compaction-basic` backend inside one agent preset and
 adds a tail focus card, so long coding sessions keep their instructions,
 decisions, and recent work without rewriting history on every few turns.
 
-Version `0.2.4` fixes the pressure prefilter so a route whose effective
-trigger is below the absolute ceiling still compacts on time, makes the
-standard and PTC clearing floors independent, keeps preset values until a user
-actually overrides a setting, isolates PTC evidence per session, and makes the
-pack/install path reproducible.
+Version `0.2.5` adds one-click reset and JSON import/export to the live settings
+page, and corrects the settings guide's clearing pressure example. It keeps the
+0.2.4 pressure and packaging fixes: a route whose effective trigger is below the
+absolute ceiling compacts on time, standard and PTC clearing floors are
+independent, preset values remain until a user overrides a field, PTC evidence
+is isolated per session, and the pack/install path is reproducible.
 
 ## What it does
 
@@ -76,8 +77,15 @@ and 2M windows, and troubleshooting live in
 
 The full contract lives in [`docs/DETAIL.md`](docs/DETAIL.md). Settings values
 are sanitized with visible warnings for unsafe combinations (low trigger,
-shadow minimum above target, suspicious headroom/retention/clearing values);
-the engine logs the same guardrail notes once per changed combination.
+trigger at/below target, retention shadow larger than target, high tool-result
+retention, high headroom, clearing pressure at/below target, and a zero clearing
+floor); the engine logs the same guardrail notes once per changed combination.
+The page also provides **Reset all**, **Export JSON**, and **Import JSON**
+(paste or file). Import applies recognized fields immediately, ignores unknown
+fields, and reports type/range/option errors before writing anything. `Reset all`
+clears every user override and restores the schema defaults: window ratio
+`0.42` and absolute trigger `400000` tokens. Those are display defaults; fields
+still without an override continue to use the preset values.
 
 Settings are **explicit user overrides** layered over the preset row. A field
 the user never edited keeps the preset value; the schema defaults only describe
@@ -149,7 +157,7 @@ packages **inside the installed copy**:
 ```powershell
 npm run pack
 npm run verify:pack
-dsh plugin --profile web add "file:$((Get-Location).Path)\dist\local-dsh-context-curator-0.2.4.tgz"
+dsh plugin --profile web add "file:$((Get-Location).Path)\dist\local-dsh-context-curator-0.2.5.tgz"
 node "$env:USERPROFILE\.dsh\profiles\web\node_modules\@local\dsh-context-curator\scripts\link-host.mjs"
 npm run verify:install
 ```
@@ -208,8 +216,10 @@ loaded the new module generation; `plugin_manager` reports that as
   card). Values apply without a DSH restart and drive the pressure path; the
   base engine's model-switch and overflow recovery keep the preset baseline.
   The benchmark preset ignores them (`inheritSettings: false`). The page is
-  available in English and Chinese and includes per-field reset and range
-  validation.
+  available in English and Chinese and includes per-field reset, reset-all,
+  JSON import/export (paste or file), and range validation. Imported values
+  apply immediately; unknown keys are ignored and invalid values are rejected
+  before any write.
 - `modelPolicies` entries can override `thresholdRatio`, `headroomTokens`,
   `retainTokens`, `maxTokens`, and the summarization pair for one exact
   provider/model on the pressure path. The pair is applied before the

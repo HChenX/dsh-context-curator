@@ -237,6 +237,10 @@ pretending nothing is lost:
   Standard and PTC clearing floors are independent; a qualifying standard pass
   never authorizes PTC tombstones and vice versa. A result without `turn`
   metadata is not cleared while a turn is open.
+- Both presets raise the shipped tool-result-pruner budget to `1000000`
+  characters. The base pruner therefore only truncates exceptionally large
+  results and cannot preempt curator clearing, the current-turn rule, or a
+  checkpoint at a low trigger.
 - PTC evidence spans are tracked per session. Two concurrent compactions in one
   process cannot read the other session's dispatch facts.
 - Summary text and evidence neutralize `<compacted-summary>` framing tags, so an

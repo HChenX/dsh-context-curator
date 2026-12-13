@@ -16,7 +16,7 @@ import { CuratorEngine } from '../engine.js'
 
 const code = 'const a = await tools.read({ file_path: "a.js" })'
 
-function buildSession() {
+function buildSession({ closeTurn = true } = {}) {
   const session = Session.create('integration-ptc-clearing')
   session.append('turn/start', { turn: 1 })
   for (const [callId, step] of [['r1', 1], ['r2', 2]]) {
@@ -54,10 +54,23 @@ function buildSession() {
       }),
     }, { surfaceOp: 'append' })
   }
-  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  session.append('turn/start', { turn: 2 })
+  if (closeTurn) {
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    session.append('turn/start', { turn: 2 })
+  }
   return session
 }
+
+test('duplicate PTC results from the open turn are never cleared', () => {
+  const session = buildSession({ closeTurn: false })
+  const ctx = { tokenMeter: { estimateMessage: message => message.content[0].text.length } }
+  const config = resolveConfig({
+    clear: { enabled: true, minClearTokens: 1, ptcMinClearTokens: 1, minResultChars: 10 },
+  })
+  const cleared = applyClear(ctx, session, config, { duplicateTools: ['read'], pollTools: [] })
+  assert.equal(cleared.applied, 0)
+  assert.equal(session.snapshotEvents().filter(event => event.type === 'compaction/prune').length, 0)
+})
 
 test('the pressure path clears a duplicate read-only PTC program without a checkpoint', async () => {
   const session = buildSession()

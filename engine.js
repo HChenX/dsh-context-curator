@@ -67,7 +67,11 @@ export class CuratorEngine extends BasicCompactionEngine {
     this.curator = resolved
     this.policyWarning = undefined
     this.settingsWarningKey = ''
-    this.summarizeSpan = null
+    // Model capacity and the PTC evidence span are per target/session state.
+    // The engine is mounted once per preset, so instance fields must not carry
+    // state across sessions or concurrent compactions.
+    this.modelInfo = new Map()
+    this.summarizeSpans = new Map()
     // Always register the card; its own text provider returns '' while
     // `focus.enabled` is false, so the settings toggle works in both directions
     // without a restart.
@@ -122,6 +126,15 @@ export class CuratorEngine extends BasicCompactionEngine {
     if (this.policyWarning === message) return
     this.policyWarning = message
     this.log(`pressure policy unavailable: ${message}`)
+  }
+
+  /** Cache the adapter capacity for one exact routed target. */
+  async modelInfoFor(target, signal) {
+    const key = `${target.provider}\u0000${target.model}`
+    if (this.modelInfo.has(key)) return this.modelInfo.get(key)
+    const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    this.modelInfo.set(key, info)
+    return info
   }
 
   /** Exact provider/model durably routed for the latest request. */
@@ -198,27 +211,35 @@ export class CuratorEngine extends BasicCompactionEngine {
     if (target === null) return null
     const config = applyModelPolicy(this.effective(), target.provider, target.model)
 
-    // Cheap absolute prefilter: below the earliest configured action point
-    // nothing can happen, so avoid a model-info call and a full-log lock scan
-    // on every ordinary step.
+    const modelKey = `${target.provider}\u0000${target.model}`
+    const cachedInfo = this.modelInfo.has(modelKey) ? this.modelInfo.get(modelKey) : undefined
     let measurement = this.ctx.tokenMeter.measure(session, header)
-    const absoluteFloor = Math.min(
-      config.thresholdTokens ?? Number.POSITIVE_INFINITY,
-      config.clear.enabled ? config.clear.clearAtTokens : Number.POSITIVE_INFINITY,
-    )
-    if (measurement.totalTokens < absoluteFloor) return null
-    if (locked(session)) {
-      this.log('skipped: another compaction transaction holds the lock')
-      return null
+
+    // A model-info call is only needed once per exact target. When it is not
+    // cached, stop early if another transaction owns the session; otherwise
+    // resolve the capacity and re-measure after the await.
+    if (cachedInfo === undefined) {
+      if (locked(session)) {
+        this.log('skipped: another compaction transaction holds the lock')
+        return null
+      }
+      const info = await this.modelInfoFor(target, signal)
+      const after = this.routedTarget(session)
+      if (after === null || after.provider !== target.provider || after.model !== target.model) return null
+      measurement = this.ctx.tokenMeter.measure(session, header)
+      if (locked(session)) {
+        this.log('skipped: another compaction transaction holds the lock')
+        return null
+      }
+      return this.curateWithPolicy(agent, config, info, header, measurement, signal)
     }
 
-    const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
-    // A manual or model-switch transaction may have started while the adapter
-    // metadata was loading; recheck the durable lock before any write.
-    if (locked(session)) {
-      this.log('skipped: another compaction transaction holds the lock')
-      return null
-    }
+    return this.curateWithPolicy(agent, config, cachedInfo, header, measurement, signal)
+  }
+
+  /** Apply one pressure decision with an already resolved model capacity. */
+  async curateWithPolicy(agent, config, info, header, measurement, signal) {
+    const session = agent.session
     let policy
     try {
       policy = resolvePolicy(config, info, header)
@@ -227,8 +248,14 @@ export class CuratorEngine extends BasicCompactionEngine {
       return null
     }
     this.policyWarning = undefined
-    measurement = this.ctx.tokenMeter.measure(session, header)
+    // The configured action point is already clamped below the hard trigger.
+    // Comparing against it here avoids a full-log lock scan on ordinary steps.
     if (measurement.totalTokens < policy.clearAt) return null
+
+    if (locked(session)) {
+      this.log('skipped: another compaction transaction holds the lock')
+      return null
+    }
 
     const before = measurement.totalTokens
     if (config.clear.enabled && config.clear.maxReplacementsPerPass > 0) {
@@ -319,20 +346,24 @@ export class CuratorEngine extends BasicCompactionEngine {
    * The base method owns the transaction; this wrapper only brackets it.
    */
   async compactRegion(start, end, agent, signal) {
-    const previous = this.summarizeSpan
-    this.summarizeSpan = { start: Number(start), end: Number(end) }
+    const session = agent?.session
+    if (session === undefined) return super.compactRegion(start, end, agent, signal)
+    const hadPrevious = this.summarizeSpans.has(session)
+    const previous = this.summarizeSpans.get(session)
+    this.summarizeSpans.set(session, { start: Number(start), end: Number(end) })
     try {
       return await super.compactRegion(start, end, agent, signal)
     } finally {
-      this.summarizeSpan = previous
+      if (hadPrevious) this.summarizeSpans.set(session, previous)
+      else this.summarizeSpans.delete(session)
     }
   }
 
   /** PTC evidence for the checkpoint span, or an empty string. */
   ptcEvidenceFor(agent, config) {
     if (config.summary.includePtcEvidence === false) return ''
-    const span = this.summarizeSpan
-    if (span === null || span === undefined || !agent?.session) return ''
+    const span = agent?.session === undefined ? undefined : this.summarizeSpans.get(agent.session)
+    if (span === undefined || !agent?.session) return ''
     try {
       const facts = collectPtcFacts(agent.session, {
         startSeq: span.start,

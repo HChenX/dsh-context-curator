@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Parse every runtime module
+        run: |
+          for file in *.js scripts/*.mjs; do
+            node --check "$file"
+          done
+
+  test:
+    # The host installation and the junction layout are Windows-specific in
+    # the supported deployment; the package itself is platform-neutral.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the pinned Harness version
+        run: npm install --global @deepseek-ai/dsh@0.2.2-rc.5
+      - name: Check preset drift against the shipped ptc preset
+        run: npm run check:preset
+      - name: Run the test suite
+        run: npm test
+      - name: Verify the packed artifact and host link
+        run: npm run verify:pack

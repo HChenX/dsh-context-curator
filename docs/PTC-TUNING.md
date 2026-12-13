@@ -91,7 +91,7 @@ latest run_code result retained.
 - 唯一的 `run_code` 结果；
 - 不同代码的程序。
 
-PTC 清理有独立的节省门槛 `clear.ptcMinClearTokens`（默认 2000），因为 `run_code` 结果通常只有几 KB，不能沿用标准模式的 40k 门槛。
+PTC 清理有独立的节省门槛 `clear.ptcMinClearTokens`（默认 2000），因为 `run_code` 结果通常只有几 KB，不能沿用标准模式的 40k 门槛。两个门槛是**独立**的：标准清理达到 `minClearTokens` 不会授权 PTC 清理，PTC 清理达到 `ptcMinClearTokens` 也不会授权标准清理。没有 `turn` 元数据的结果在回合开放时不会被清理。
 
 ### 2.4 Compaction / pressure
 
@@ -100,7 +100,8 @@ PTC 下 token meter 仍然只测量模型真正看到的 surface；内部 dispat
 - 不要因为“读了很多文件”而调低压缩阈值；
 - 压力来自 `run_code` 结果、助手代码、用户消息和工具摘要；
 - `retainToolResults` 保留最近 N 个外层结果，PTC 下通常保持 3；
-- `clear.enabled` 默认仍为 false：每次清理都会让前缀缓存失效一次。
+- `clear.enabled` 默认仍为 false：每次清理都会让前缀缓存失效一次；
+- 设置页只提交显式用户覆盖；未修改的字段继续使用 preset 值，schema 默认值只用于表单显示。
 
 ## 3. 参数
 
@@ -179,21 +180,26 @@ PTC 清理门槛 = 2000
 | `focus.js` | PTC todo/file/resume/error |
 | `engine.js` | checkpoint range、PTC evidence 注入 |
 | `summarize.js` | evidence 合并与预算 |
-| `clear-apply.js` | PTC run_code 快照、双阈值 |
+| `clear-apply.js` | PTC run_code 快照、独立双阈值、原子替换 |
 | `plan-clear.js` | `duplicate-ptc-program` 规则 |
-| `config.js` / `settings.js` / `client.js` | 参数与设置页 |
+| `config.js` / `settings.js` / `client.js` | 参数、显式用户覆盖与设置页 |
 | `test/ptc*.test.js` | 事件形状与行为回归 |
 
 ## 5. 验证
 
 ```bash
-cd E:\Project\dsh-context-curator\dsh-context-curator
+cd dsh-context-curator
 npm test
 npm run check:preset
+npm run verify:pack
 npm run verify:install
 ```
 
-PTC live 验证：
+仓库内的 `test/integration-ptc-clearing.test.js` 已覆盖真实 `Session` 的 PTC
+duplicate clearing 和压力路径；PTC evidence 的 span 由 `test/engine.test.js`
+覆盖。真实 GUI/PTC 会话仍需在发布前人工验收一次，步骤见下。
+
+### 5.1 Live 验收
 
 PTC clearing 的收益通常较小（`run_code` 结果会被 pruner 截断，且中间 read 不进入上下文），所以**测试时要用低预算**，不要用生产 400k：
 
@@ -227,7 +233,7 @@ PTC clearing 的收益通常较小（`run_code` 结果会被 pruner 截断，且
 以及测试用阈值是否足够低。生产默认预算下两个小结果不会触发 prune，这是预期行为。
 
 ```powershell
-node ..\curator-eval\inspect-session.mjs --latest --workspace curator-testbed
+npm run inspect:session -- --latest --workspace <workspace> --preset curator
 ```
 
 期望：
@@ -243,6 +249,8 @@ node ..\curator-eval\inspect-session.mjs --latest --workspace curator-testbed
 - 不为了 clearing 暴露直连工具：这会改变 PTC 的执行模型。
 - 不静态执行任意 JS 判定副作用；只根据 PTC dispatch 的实际子调用判定。
 - `run_code` 结果通常较小，PTC clearing 的 token 收益低于标准模式；它是“重复探索”的清理，不是大文件读取的救命稻草。
+- 手动 `/compact` 走 shipped transaction，不包含 PTC dispatch evidence；自动压力 checkpoint 才包含。
+- evidence 可能包含命令、路径、错误文本和用户指令；默认走当前请求路由，若显式配置了其他 `summarizationProvider`/`summarizationModel`，这些内容会发送到该 provider。
 - 依赖 DSH `0.2.2-rc.5` 的 `tool/ptc-dispatch(-start)` 事件；升级 DSH 后必须重跑 PTC 合同测试。
 
 ## 7. 与标准模式的差异

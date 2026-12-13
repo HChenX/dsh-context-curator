@@ -64,8 +64,19 @@ const shipped = new Set([
   'package.json',
   'README.md',
   'LICENSE',
-  'CHANGELOG.md',
 ])
+
+const profileManifestPath = join(profile, 'package.json')
+if (existsSync(profileManifestPath)) {
+  const dependency = readJson(profileManifestPath).dependencies?.[sourceManifest.name]
+  if (typeof dependency === 'string' && (dependency.startsWith('file:') || dependency.startsWith('link:'))) {
+    const raw = dependency.slice(5)
+    const dependencyPath = isAbsolute(raw) ? raw : resolve(profile, raw)
+    if (!existsSync(dependencyPath)) {
+      problems.push(`profile dependency source is missing: ${dependency}`)
+    }
+  }
+}
 const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
 for (const relativePath of [...shipped].sort()) {
   const sourcePath = join(root, relativePath)

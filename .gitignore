@@ -1,9 +1,6 @@
 # Runtime dependencies are linked to the host installation, never committed.
 node_modules/
 
-# Development-only scripts with machine-specific paths.
-verify-engine.mjs
-
 # Logs and OS noise.
 *.log
 *.zstd

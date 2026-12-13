@@ -33,13 +33,13 @@ function currentTurnStartSeq(session) {
 }
 
 /**
- * Latest direct user instruction, scanning the whole open turn (falling back
- * to the recent window when no turn boundary is available).
+ * Latest direct user instruction in one inclusive seq range, or null.
+ * @param session - live session.
+ * @param from - newest seq to inspect.
+ * @param to - oldest seq to inspect.
  */
-function lastUserInstruction(session) {
-  const floor = currentTurnStartSeq(session)
-    ?? Math.max(0, Number(session.seq) - 600)
-  for (let seq = Number(session.seq) - 1; seq >= floor; seq -= 1) {
+function findUserInstruction(session, from, to) {
+  for (let seq = from; seq >= to; seq -= 1) {
     const event = session.eventAt(SessionSeq(seq))
     if (event?.type !== 'user/message' || event.data?.source?.kind !== 'user') continue
     const text = Array.isArray(event.data.content)
@@ -48,6 +48,22 @@ function lastUserInstruction(session) {
     if (text.trim().length > 0) return clipInstruction(text)
   }
   return null
+}
+
+/**
+ * Latest direct user instruction, scanning the whole open turn (falling back
+ * to the previous turn when a continuation turn starts without a user message,
+ * and to the recent window when no turn boundary is available).
+ */
+function lastUserInstruction(session) {
+  const end = Number(session.seq) - 1
+  const turnStart = currentTurnStartSeq(session)
+  const floor = turnStart ?? Math.max(0, end - 600)
+  const inTurn = findUserInstruction(session, end, floor)
+  if (inTurn !== null || turnStart === null || turnStart === 0) return inTurn
+  // Goal rounds and scheduled continuations can open a turn without a new user
+  // message; the last user instruction then belongs to a previous turn.
+  return findUserInstruction(session, turnStart - 1, 0)
 }
 
 /**

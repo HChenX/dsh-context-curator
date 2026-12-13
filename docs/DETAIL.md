@@ -2,7 +2,7 @@
 
 Cache-first, tiered context management for DeepSeek Harness. It replaces the
 shipped `compaction-basic` backend inside one agent preset (`curator`) and adds
-a tail focus card. This document is the behavior contract for version `0.2.3`.
+a tail focus card. This document is the behavior contract for version `0.2.4`.
 
 ## What it does
 
@@ -24,19 +24,28 @@ a tail focus card. This document is the behavior contract for version `0.2.3`.
 | Knob | Default | Meaning |
 |---|---|---|
 | `thresholdRatio` | `0.42` | Window fraction ceiling for the trigger. |
-| `thresholdTokens` | `400000` | Absolute working-set ceiling; the effective trigger is the smaller of the two. Set `null` in a preset or `0` from the settings page for pure ratio behavior. The settings page raises a non-zero trigger below `10000`, and a trigger at or below the target above the target, and reports the adjustment. |
+| `thresholdTokens` | `400000` | Absolute working-set ceiling; the effective trigger is the smaller of the ratio, the pressure budget, and this ceiling. Set `null` in a preset or `0` from the settings page for pure ratio behavior. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above the target, and reports the adjustment. |
 | `targetTokens` | `120000` | Post-checkpoint pressure target (also capped at half the trigger). The checkpoint loop stops once pressure is below the trigger, so reaching this target is not mandatory when one cut is enough. |
 | `retainTokens` | `24000` | Recent tail kept verbatim; clamped to a third of the resolved trigger on small windows. |
 | `retainToolResults` | `3` | The last N tool results are kept whole, even when the token tail is smaller. |
 | `minShadowTokens` | `40000` | Never rewrite the surface for less than this; clamped to half the resolved trigger on small windows. |
 | `clear.enabled` | `false` | Deterministic stale-result clearing between checkpoints. |
-| `clear.minClearTokens` | `40000` | Estimated token saving a clearing pass must reach before it writes anything, because every rewrite costs one cache invalidation. |
+| `clear.minClearTokens` | `40000` | Estimated token saving a standard clearing pass must reach before it writes anything. |
 | `clear.clearAtTokens` | `300000` | Pressure at which clearing starts, when enabled. This is also the earliest pressure at which the pressure path acts at all; checkpoints still wait for the trigger. |
 | `summary.mode` | `curator` | `curator`, `augment` (base summary + evidence), or `basic`. |
 | `summary.language` | `auto` | Follow the dominant language of the user's messages. |
 | `protectLastUserMessage` | `true` | Keep the latest user message out of a replaced span when that still leaves a useful span; otherwise the summary carries it verbatim. |
 | `focus.includeResume` | `true` | Emit the resume block in the first runtime-context snapshot after a checkpoint, listing the last three tool calls made before it. |
 | `keepCurrentTurn` | `false` | Set `true` to forbid compacting the open turn. |
+
+The standard and PTC clearing floors are independent. A standard pass is applied
+only when its own saving reaches `clear.minClearTokens`; a PTC duplicate pass
+only when it reaches `clear.ptcMinClearTokens`. One category meeting its floor
+never authorizes a write in the other category.
+
+Settings edits are explicit user overrides layered over the preset row. A field
+the user never edited keeps the preset value; the schema defaults only describe
+the form. The engine reads the override layer, not the resolved form value.
 
 ## Why these numbers (cache-first)
 
@@ -49,8 +58,10 @@ route before tuning.
 
 The tuned policy therefore:
 
-- writes nothing below `min(0.42 × window, 400k)`; on a 1M window that is one
-  checkpoint per ~280k tokens of growth instead of every ~120k;
+- writes nothing on the checkpoint path below `min(0.42 × window, pressure
+  budget, 400k)`; on a 1M window that is one checkpoint per ~280k tokens of
+  growth instead of every ~120k (clearing, when enabled, may act earlier at
+  `clearAtTokens`);
 - never runs a prune-only pass on the pressure path by default, so between
   checkpoints every request keeps its cached prefix (a model switch or an
   overflow recovery still runs the shipped pruner);
@@ -61,8 +72,9 @@ The tuned policy therefore:
 
 Two derived floors keep the same policy usable below a 1M window: the verbatim
 tail is clamped to a third of the resolved trigger and the minimum shadow span
-to half of it. Without those clamps a 128k route would need 64k before its first
-possible checkpoint and a 64k route would never qualify at all.
+to half of it. The adapter capacity is cached per provider/model, so the cheap
+pressure check and the range selection use the same effective trigger; the
+absolute ceiling never substitutes for a smaller ratio or pressure budget.
 
 On the measured route, the summarizer call reused most of its input from cache
 because the evidence sheet is appended after the replayed conversation prefix.
@@ -125,6 +137,8 @@ Every field is `.volatile()`, so an accepted write updates the running service
 in place; the engine reads it on the next pressure check and the focus card
 reads it on the next render, with no DSH restart. The form writes each edit
 immediately through the shared Host form, so there is no separate save step.
+The service exposes only the explicit user-layer overrides to the engine; a field
+the user has not edited keeps the preset row's value.
 
 The form covers the trigger (`thresholdRatio`, `thresholdTokens`,
 `headroomTokens`), the post-checkpoint target and retention (`targetTokens`,
@@ -204,6 +218,11 @@ pretending nothing is lost:
 - A failed or non-text later call never causes an earlier successful tool result
   to be tombstoned, and a partial `read` never supersedes a whole-file read.
   Each clearing replacement is one atomic batch with its shadow-price marker.
+  Standard and PTC clearing floors are independent; a qualifying standard pass
+  never authorizes PTC tombstones and vice versa. A result without `turn`
+  metadata is not cleared while a turn is open.
+- PTC evidence spans are tracked per session. Two concurrent compactions in one
+  process cannot read the other session's dispatch facts.
 - Summary text and evidence neutralize `<compacted-summary>` framing tags, so an
   untrusted quote cannot forge a checkpoint boundary. Tool error text is
   labelled as data in the evidence sheet.
@@ -219,13 +238,17 @@ pretending nothing is lost:
 3. Start a new session. Existing sessions keep the preset they started with.
 
 `/compact` keeps working and is the way to force a checkpoint below the trigger.
+It uses the shipped transaction directly, so its summary does not get the PTC
+dispatch evidence block; automatic pressure checkpoints do.
 
 ## Deployment notes for this installation
 
 - Out-of-tree bundle code imports the shipped `@deepseek-ai/*` packages, so the
-  bundle carries a `node_modules/@deepseek-ai` junction to the installation.
-  Create it with `node scripts/link-host.mjs` (or `npm test`, whose `pretest`
-  does it). Keep that junction inside the bundle only. Do **not** add a second
+  installed bundle carries a `node_modules/@deepseek-ai` junction to the
+  installation. Create it in the **installed profile copy** with
+  `node <profile>/node_modules/@local/dsh-context-curator/scripts/link-host.mjs`
+  (or use `npm run verify:pack` before install, and `npm run verify:install`
+  after). Keep that junction inside the bundle only. Do **not** add a second
   one under `<profile>/node_modules`: it makes the host load its own packages
   through the profile path, so their sibling dependencies (`koffi`, `zod`, …)
   can no longer be resolved and every subprocess tool fails with
@@ -255,6 +278,13 @@ pretending nothing is lost:
   model-switch and overflow attempts; `maxRounds` bounds the curator's pressure
   checkpoints, and the loop stops once pressure is below the trigger.
 - Cross-session memory is out of scope for this version.
+- The evidence sheet may contain exact commands, error strings, file paths, and
+  user directives. The default summarization route is the current request route;
+  if `summarizationProvider`/`summarizationModel` names another provider, that
+  content is sent there.
+- Use `npm run inspect:session -- --latest [--workspace <text>] [--preset <id>]`
+  to inspect a durable session log for checkpoints, prunes, focus snapshots, and
+  PTC dispatch counts.
 - The focus card is optional runtime context. If the deployment suppresses
   optional runtime context, the card and its resume block are omitted; the
   checkpoint and evidence behavior are unaffected.

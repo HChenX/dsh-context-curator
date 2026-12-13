@@ -113,8 +113,6 @@ export function applyClear(ctx, session, config, options) {
   if (candidates.length === 0) return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
 
   const planned = []
-  let estimatedTokens = 0
-  let ptcEstimatedTokens = 0
   for (const candidate of candidates) {
     const event = session.eventAt(SessionSeq(candidate.seq))
     if (event?.type !== 'tool/result') continue
@@ -128,30 +126,33 @@ export function applyClear(ctx, session, config, options) {
     const tokensBefore = ctx.tokenMeter.estimateMessage(original)
     const tokensAfter = ctx.tokenMeter.estimateMessage(replacementMessage)
     if (tokensAfter >= tokensBefore) continue
-    const saving = tokensBefore - tokensAfter
     planned.push({
       event,
       replacementMessage,
       tokensBefore,
       tokensAfter,
+      saving: tokensBefore - tokensAfter,
       charsBefore: candidate.charsBefore,
       replacementLength: replacedText.length,
       ptc: candidate.reason === 'duplicate-ptc-program',
     })
-    estimatedTokens += saving
-    if (candidate.reason === 'duplicate-ptc-program') ptcEstimatedTokens += saving
   }
-  const normalTokens = estimatedTokens - ptcEstimatedTokens
-  const worthIt = clearIsWorthIt(normalTokens, config.clear.minClearTokens)
-    || (ptcEstimatedTokens >= config.clear.ptcMinClearTokens)
-  if (!worthIt) {
+  // The standard and PTC floors are independent: a pass over one category must
+  // never spend the cache invalidation budget reserved by the other category's
+  // floor.
+  const normalTokens = planned.filter(entry => !entry.ptc).reduce((sum, entry) => sum + entry.saving, 0)
+  const ptcTokens = planned.filter(entry => entry.ptc).reduce((sum, entry) => sum + entry.saving, 0)
+  const applyNormal = clearIsWorthIt(normalTokens, config.clear.minClearTokens)
+  const applyPtc = ptcTokens >= config.clear.ptcMinClearTokens
+  if (!applyNormal && !applyPtc) {
     return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
   }
+  const selected = planned.filter(entry => (entry.ptc ? applyPtc : applyNormal))
 
   let applied = 0
   let appliedChars = 0
   let appliedTokens = 0
-  for (const entry of planned) {
+  for (const entry of selected) {
     // The shadow-price marker and its replacement are one atomic batch: the
     // session validates every event before committing, so a rejected
     // replacement cannot leave a prune marker that prices a node still on the

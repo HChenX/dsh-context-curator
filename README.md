@@ -5,10 +5,11 @@ It replaces the shipped `compaction-basic` backend inside one agent preset and
 adds a tail focus card, so long coding sessions keep their instructions,
 decisions, and recent work without rewriting history on every few turns.
 
-Version `0.2.3` adds PTC-specific tuning: dispatch-aware focus/evidence and
-safe duplicate read-only `run_code` clearing. It keeps the 0.2.2 hardening:
-clearing correctness, settings guardrails, locale-aware UI, and compatibility
-pinning.
+Version `0.2.4` fixes the pressure prefilter so a route whose effective
+trigger is below the absolute ceiling still compacts on time, makes the
+standard and PTC clearing floors independent, keeps preset values until a user
+actually overrides a setting, isolates PTC evidence per session, and makes the
+pack/install path reproducible.
 
 ## What it does
 
@@ -58,12 +59,12 @@ and 2M windows, and troubleshooting live in
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `thresholdRatio` / `thresholdTokens` | `0.42` / `400000` | Effective trigger is the smaller of the ratio and the absolute ceiling; `0` (or `null`) means the ratio alone. The settings page raises a trigger below `10000`, and a trigger at or below the target above that target, to avoid a checkpoint storm. |
+| `thresholdRatio` / `thresholdTokens` | `0.42` / `400000` | Effective trigger is the smaller of the ratio, the pressure budget, and the absolute ceiling; `0` (or `null`) means the ratio alone. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above that target, to avoid a checkpoint storm; the settings page reports both adjustments. |
 | `targetTokens` | `120000` | Desired post-checkpoint working set (also capped at half the trigger). |
 | `retainTokens` | `24000` | Recent tail kept verbatim, scaled down to a third of the trigger on small windows. |
 | `minShadowTokens` | `40000` | Never rewrite the surface for less, scaled down to half the trigger on small windows. |
 | `retainToolResults` | `3` | Last N tool results kept whole, with a balanced cut. |
-| `clear.enabled` | `false` | Deterministic clearing between checkpoints; `clear.minClearTokens` floors the pass. |
+| `clear.enabled` | `false` | Deterministic clearing between checkpoints; `clear.minClearTokens` floors standard clearing. |
 | `clear.ptcDuplicatePrograms` | `true` | PTC: clear older duplicate results of identical, successful read-only `run_code` programs. |
 | `clear.ptcMinClearTokens` | `2000` | PTC: separate saving floor for duplicate `run_code` results. |
 | `summary.includePtcEvidence` | `true` | Include PTC dispatch files/commands/errors in checkpoint evidence. |
@@ -78,6 +79,12 @@ are sanitized with visible warnings for unsafe combinations (low trigger,
 shadow minimum above target, suspicious headroom/retention/clearing values);
 the engine logs the same guardrail notes once per changed combination.
 
+Settings are **explicit user overrides** layered over the preset row. A field
+the user never edited keeps the preset value; the schema defaults only describe
+the display form. The standard `clear.minClearTokens` and PTC
+`clear.ptcMinClearTokens` floors are independent: one category meeting its floor
+does not authorize clearing the other category.
+
 ## Why these numbers (cache-first)
 
 The policy was tuned after observing that rewriting too often is expensive:
@@ -86,8 +93,10 @@ below describe one local measurement on a 1M-window route; they are **historical
 and environment-specific**, not a guarantee, and this repository does not ship
 the original benchmark harness.
 
-- Below `min(0.42 × window, 400k)` the plugin writes nothing; on a 1M window
-  that is roughly one checkpoint per 280k tokens of growth.
+- Below the checkpoint trigger `min(0.42 × window, pressure budget, 400k)` the
+  checkpoint path writes nothing; when clearing is enabled it may act earlier at
+  `clearAtTokens`. On a 1M window this is roughly one checkpoint per 280k tokens
+  of growth.
 - It never runs a prune-only pass on the pressure path by default, so between
   checkpoints every request keeps its cached prefix (a model switch or an
   overflow recovery still runs the shipped pruner).
@@ -102,7 +111,7 @@ to half of it.
 
 The summarization instruction is appended after the replayed conversation
 prefix, so the provider can reuse the warm prefix up to that instruction; the
-evidence sheet is the only novel input.
+instruction and evidence sheet are the only novel input.
 
 When junk growth matters more than cache stability, enable clearing with
 `clear.enabled: true` and keep `clearAtTokens` close to the trigger (for
@@ -126,7 +135,7 @@ summarize.js        evidence-backed summarization (with a MAX_TOKENS retry)
 focus.js            runtime focus card and post-checkpoint resume card
 focus-render.js     pure focus-card rendering
 cordis.patch.yml    preset declarations (curator, curator-bench)
-scripts/            host-package linker and pack helper
+scripts/            host-package linker, session inspector, pack and verification helpers
 locale/ icon.svg docs/
 
 `docs/PTC-TUNING.md` is the PTC-specific behavior and parameter guide.
@@ -134,25 +143,25 @@ locale/ icon.svg docs/
 
 ## Install
 
-Build the package and install it as a local bundle in a profile:
+Build and verify the package, install it into a profile, then link the host
+packages **inside the installed copy**:
 
 ```powershell
 npm run pack
-dsh plugin --profile <name> add dist/local-dsh-context-curator-0.2.3.tgz
+npm run verify:pack
+dsh plugin --profile web add "file:$((Get-Location).Path)\dist\local-dsh-context-curator-0.2.4.tgz"
+node "$env:USERPROFILE\.dsh\profiles\web\node_modules\@local\dsh-context-curator\scripts\link-host.mjs"
+npm run verify:install
 ```
 
-The bundle imports the shipped `@deepseek-ai/*` packages at runtime. Create the
-required host-package link **inside the bundle** with:
-
-```powershell
-node scripts/link-host.mjs
-```
-
-It finds the installation (or respects `DSH_HOST_PACKAGES` / `DSH_ROOT`) and
-creates `node_modules/@deepseek-ai` as a junction. Do **not** add one under the
-profile: it makes the host load its own packages through the profile path, so
-their sibling dependencies (`koffi`, `zod`, …) can no longer be resolved and
-every subprocess tool fails with `Cannot find module 'koffi'`.
+The bundle imports the shipped `@deepseek-ai/*` packages at runtime. The link
+script finds the installation (or respects `DSH_HOST_PACKAGES` / `DSH_ROOT`) and
+creates `node_modules/@deepseek-ai` as a junction inside the installed bundle.
+Running it in the checkout only helps local tests; it does not travel inside the
+tarball. Do **not** add a host-package junction under the profile: it makes the
+host load its own packages through the profile path, so their sibling
+dependencies (`koffi`, `zod`, …) can no longer be resolved and every subprocess
+tool fails with `Cannot find module 'koffi'`.
 
 Then select the **整理模式** preset in Settings → General → Agent preset and
 start a new session. The benchmark preset appears as **整理模式（测试）**.
@@ -163,23 +172,34 @@ an automatic range upgrade.
 
 ## Local development
 
-The test suite, review notes and changelog are kept in the local checkout and
-are not part of the published repository. In that checkout:
+The test suite and changelog are part of this checkout; only runtime files,
+locale/icon assets, docs, scripts, and the changelog are packed. In the checkout:
 
 ```powershell
 npm test
+npm run test:coverage
+npm run check:preset
+npm run verify:pack
 ```
 
 `pretest` runs `scripts/link-host.mjs`; no manual junction knowledge is needed.
-`npm run verify:install` checks an installed profile's version, shipped-file
-hashes, host-package junction, and pinned Harness version. It does not prove the
-running Host loaded the new module generation; `plugin_manager` reports that as
+`verify:pack` packs the tarball, installs it into a temporary prefix, links the
+host packages, and imports both package roots. `npm run verify:install` checks an
+installed profile's version, shipped-file hashes, host-package junction, profile
+dependency source, and pinned Harness version. Neither proves the running Host
+loaded the new module generation; `plugin_manager` reports that as
 `restart-required`.
 
 ## Notes
 
 - Every checkpoint invalidates the prefix cache once; the hit rate recovers on
   the next request. Between checkpoints the plugin writes nothing.
+- Settings edits are explicit user overrides. A field never edited keeps the
+  preset value; schema defaults are only the form's display defaults.
+- The evidence sheet can include exact commands, error strings, file paths, and
+  user directives. If `summarizationProvider`/`summarizationModel` names a
+  different provider, that content is sent to that provider; keep the default
+  route or review the data flow before switching.
 - The `整理模式` preset is a copy of the shipped `ptc` preset with this
   bundle's compaction backend. After a DSH upgrade, compare the plugin list and
   reinstall if it changed.
@@ -200,6 +220,10 @@ running Host loaded the new module generation; `plugin_manager` reports that as
   The engine the presets mount is the `./engine` subpath.
 - `curator-bench` is a test-only preset with a 65k trigger used to force
   compaction in a short session.
+- Manual `/compact` uses the shipped transaction directly, so its summary does
+  not get the PTC dispatch evidence block; automatic pressure checkpoints do.
+- `npm run inspect:session -- --latest [--workspace <text>] [--preset <id>]`
+  prints compaction, prune, focus, and PTC counts for a durable session log.
 
 Private package, not published. See [`LICENSE`](LICENSE) for the MIT terms and
 the upstream preset attribution.

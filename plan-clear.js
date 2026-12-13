@@ -81,7 +81,9 @@ export function planClear(input) {
     successful(result)
     && result.chars >= rules.minResultChars
     && !excluded.has(result.name)
-    && (currentTurn === null || result.turn === null || result.turn < currentTurn)
+    // A result without turn metadata cannot be proven older than the open
+    // turn. Clearing is destructive, so keep it unless no turn is open at all.
+    && (currentTurn === null || (result.turn !== null && result.turn < currentTurn))
   )
 
   const add = (result, reason, text) => {

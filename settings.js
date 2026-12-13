@@ -9,6 +9,11 @@
  * updates the running service in place without restarting DSH. The engine reads
  * `curatorSettings.snapshot()` on every pressure check and on every focus-card
  * render, so the menu is live.
+ *
+ * The snapshot exposes only the profile's explicit user overrides, not the
+ * schema defaults. The preset row remains the base configuration until the user
+ * edits that field, so a preset's trigger/retention/clearing values are not
+ * silently replaced by this schema's defaults.
  */
 
 import { Service } from '@deepseek-ai/cordis'
@@ -94,46 +99,50 @@ export class CuratorSettings extends Service {
       .description('Never compact the current turn.').volatile(),
   })
 
-  constructor(ctx, config) {
+  constructor(ctx) {
     super(ctx, 'curatorSettings')
-    this.config = config
+    this.overridesLoaded = false
+    this.overrides = undefined
+    try {
+      ctx.on('settings/document-updated', () => {
+        this.overridesLoaded = false
+        this.overrides = undefined
+      })
+    } catch {
+      // A profile without the settings service still exposes the preset row.
+    }
   }
 
-  /** Current values, as plain numbers and booleans. */
+  /**
+   * Explicit user-layer values, or undefined when the user has not overridden
+   * any field. Schema defaults intentionally do not appear here: they are
+   * display defaults, not edits, and must not replace a preset's own values.
+   * @returns a plain override object, or undefined.
+   */
   snapshot() {
-    const config = this.config
-    return {
-      thresholdRatio: config.thresholdRatio.get(),
-      thresholdTokens: config.thresholdTokens.get(),
-      targetTokens: config.targetTokens.get(),
-      retainTokens: config.retainTokens.get(),
-      retainToolResults: config.retainToolResults.get(),
-      headroomTokens: config.headroomTokens.get(),
-      maxTokens: config.maxTokens.get(),
-      minShadowTokens: config.minShadowTokens.get(),
-      clearEnabled: config.clearEnabled.get(),
-      clearAtTokens: config.clearAtTokens.get(),
-      minClearTokens: config.minClearTokens.get(),
-      ptcDuplicatePrograms: config.ptcDuplicatePrograms.get(),
-      ptcMinClearTokens: config.ptcMinClearTokens.get(),
-      minResultChars: config.minResultChars.get(),
-      summaryMode: config.summaryMode.get(),
-      summaryLanguage: config.summaryLanguage.get(),
-      evidenceMaxTokens: config.evidenceMaxTokens.get(),
-      includeFileLedger: config.includeFileLedger.get(),
-      includePtcEvidence: config.includePtcEvidence.get(),
-      focusEnabled: config.focusEnabled.get(),
-      focusMaxChars: config.focusMaxChars.get(),
-      includeGoal: config.includeGoal.get(),
-      includeTodos: config.includeTodos.get(),
-      includeRecentFiles: config.includeRecentFiles.get(),
-      includeLastInstruction: config.includeLastInstruction.get(),
-      includeResume: config.includeResume.get(),
-      includePtcDispatch: config.includePtcDispatch.get(),
-      ptcWindowEvents: config.ptcWindowEvents.get(),
-      protectLastUserMessage: config.protectLastUserMessage.get(),
-      keepCurrentTurn: config.keepCurrentTurn.get(),
+    if (this.overridesLoaded) return this.overrides
+    let overrides
+    let loaded = false
+    try {
+      const settings = this.ctx.get?.('settings')
+      const entries = typeof settings?.describe === 'function' ? settings.describe() : undefined
+      if (Array.isArray(entries)) {
+        loaded = true
+        const entry = entries.find(candidate => (
+          candidate?.ns === 'curator-settings' || candidate?.ns === 'include:curator-settings'
+        ))
+        if (entry !== null && typeof entry?.user === 'object' && !Array.isArray(entry.user)) {
+          overrides = { ...entry.user }
+        }
+      }
+    } catch {
+      // The settings service may not be active yet; retry on the next read.
     }
+    if (loaded) {
+      this.overridesLoaded = true
+      this.overrides = overrides !== undefined && Object.keys(overrides).length > 0 ? overrides : undefined
+    }
+    return this.overrides
   }
 }
 

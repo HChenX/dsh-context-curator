@@ -13,8 +13,9 @@ const destination = join(root, 'dist')
 mkdirSync(destination, { recursive: true })
 
 /** Run npm's CLI through Node, avoiding the Windows .cmd spawn boundary. */
-const npmCli = process.env.npm_execpath
-  ?? join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+const npmCli = process.env.npm_execpath?.endsWith('npm-cli.js') === true
+  ? process.env.npm_execpath
+  : join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
 if (!existsSync(npmCli)) {
   console.error(`[context-curator] cannot find npm-cli.js at ${npmCli}`)
   process.exit(1)

@@ -20,8 +20,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: curator
-        name: 整理模式
-        description: '在 PTC 模式基础上加入分层上下文管理：清理过时的工具输出、生成带证据的检查点，并在尾部保留焦点卡。'
+        name: 整理模式 / Curator
+        description: '在 PTC 模式基础上加入分层上下文管理：清理过时的工具输出、生成带证据的检查点，并在尾部保留焦点卡。Tiered context management with evidence-backed checkpoints and a tail focus card.'
         order: 5
         plugins:
           - id: persona
@@ -109,6 +109,8 @@
                     clearAtTokens: 300000
                     minClearTokens: 40000
                     minResultChars: 200
+                    ptcDuplicatePrograms: true
+                    ptcMinClearTokens: 2000
                   summary:
                     mode: curator
                     language: auto
@@ -193,8 +195,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: curator-bench
-        name: 整理模式（测试）
-        description: '仅供测试：PTC 模式的 65k 触发变体，用于在真实编码会话中强制压缩。'
+        name: 整理模式（测试） / Curator (bench)
+        description: '仅供测试：PTC 模式的 65k 触发变体，用于在真实编码会话中强制压缩。Test-only 65k trigger variant for forcing compaction in a short session.'
         order: 6
         plugins:
           - id: persona
@@ -284,6 +286,8 @@
                     clearAtTokens: 60000
                     minClearTokens: 40000
                     minResultChars: 200
+                    ptcDuplicatePrograms: true
+                    ptcMinClearTokens: 2000
                   summary:
                     mode: curator
                     language: auto

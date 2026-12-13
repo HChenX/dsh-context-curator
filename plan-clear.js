@@ -59,9 +59,26 @@ export function planClear(input) {
   const pollTools = new Set(rules.pollTools ?? [])
   const candidates = new Map()
 
+  /**
+   * A result can only supersede an earlier one when it is itself usable: a
+   * failed or non-text call did not replace the earlier information, so
+   * tombstoning the earlier result would lose the only usable copy.
+   */
+  const successful = (result) => result.isError !== true && result.hasNonText !== true
+
+  /**
+   * A read with an explicit offset or limit covers only part of the file.
+   * It cannot supersede an earlier (possibly whole-file) read because it does
+   * not contain the same information. A later WHOLE read still can.
+   */
+  const partialRead = (result) => {
+    const args = result.args
+    return args !== null && typeof args === 'object'
+      && (args.offset !== undefined || args.limit !== undefined)
+  }
+
   const eligible = (result) => (
-    !result.isError
-    && !result.hasNonText
+    successful(result)
     && result.chars >= rules.minResultChars
     && !excluded.has(result.name)
     && (currentTurn === null || result.turn === null || result.turn < currentTurn)
@@ -82,10 +99,13 @@ export function planClear(input) {
     })
   }
 
-  // 1. An older read of a path is superseded by any later read/edit/write of it.
+  // 1. An older read of a path is superseded by a later edit/write of it, or
+  // by a later WHOLE read. A partial read (explicit offset/limit) does not
+  // contain the earlier read's information and must not supersede it.
   if (rules.staleRead) {
     const byPath = new Map()
     for (const result of results) {
+      if (!successful(result)) continue
       const path = result.args !== null && typeof result.args.file_path === 'string'
         ? result.args.file_path
         : null
@@ -101,7 +121,10 @@ export function planClear(input) {
       for (let index = 0; index < operations.length - 1; index += 1) {
         const { result, kind } = operations[index]
         if (kind !== 'read') continue
-        const next = operations[index + 1]
+        const next = operations
+          .slice(index + 1)
+          .find(operation => operation.kind !== 'read' || !partialRead(operation.result))
+        if (next === undefined) continue
         add(
           result,
           'superseded-read',
@@ -112,10 +135,12 @@ export function planClear(input) {
     }
   }
 
-  // 2. Identical read-only calls: keep the latest result, collapse the rest.
+  // 2. Identical read-only calls: keep the latest successful result, collapse
+  // the rest. A later failed duplicate did not produce a replacement value.
   if (rules.duplicateCalls) {
     const groups = new Map()
     for (const result of results) {
+      if (!successful(result)) continue
       if (!duplicateTools.has(result.name) || result.args === null) continue
       const key = `${result.name}\u0000${stableKey(result.args)}`
       if (!groups.has(key)) groups.set(key, [])
@@ -135,12 +160,46 @@ export function planClear(input) {
     }
   }
 
-  // 3. Polling tools: only the newest output of the same target can still be
-  // current. Grouping by name alone would tombstone a different job's only
-  // output and cite that other job as "latest".
+  // 3. PTC exposes only run_code; its inner reads are log-only and never enter
+  // context. The clearable unit is an older outer run_code result whose program
+  // is an identical, fully successful read-only program. Keep the newest
+  // result; a mixed, failed, pure-computation, or single program is never
+  // touched.
+  if (rules.ptcDuplicatePrograms) {
+    const groups = new Map()
+    for (const result of results) {
+      if (!successful(result)) continue
+      if (result.name !== 'run_code' || result.ptc?.readOnly !== true) continue
+      const code = typeof result.ptc.code === 'string' && result.ptc.code.length > 0
+        ? result.ptc.code
+        : null
+      if (code === null) continue
+      if (!groups.has(code)) groups.set(code, [])
+      groups.get(code).push(result)
+    }
+    for (const group of groups.values()) {
+      for (let index = 0; index < group.length - 1; index += 1) {
+        const result = group[index]
+        const latest = group[group.length - 1]
+        add(
+          result,
+          'duplicate-ptc-program',
+          `[context-curator] earlier read-only PTC program (seq ${result.seq}) `
+          + `repeated at seq ${latest.seq}; latest run_code result retained.`,
+        )
+      }
+    }
+  }
+
+  // 4. Polling tools: only the newest successful output of the same target can
+  // still be current. A failed poll did not produce a new value, so it must not
+  // supersede an earlier successful one. Grouping by name alone would
+  // tombstone a different job's only output and cite that other job as
+  // "latest".
   if (rules.stalePolls) {
     const groups = new Map()
     for (const result of results) {
+      if (!successful(result)) continue
       if (!pollTools.has(result.name)) continue
       const key = `${result.name}\u0000${pollTarget(result)}`
       if (!groups.has(key)) groups.set(key, [])

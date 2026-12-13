@@ -1,8 +1,9 @@
 {
   "name": "@local/dsh-context-curator",
-  "version": "0.1.9",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
+  "license": "MIT",
   "description": "Tiered context curation for DeepSeek Harness: deterministic tool-result clearing, evidence-backed checkpoints, and a tail focus card.",
   "exports": {
     ".": "./index.js",
@@ -26,13 +27,23 @@
     "summarize.js",
     "focus.js",
     "focus-render.js",
+    "ptc.js",
     "cordis.patch.yml",
     "locale",
     "docs",
+    "scripts",
     "icon.svg"
   ],
+  "scripts": {
+    "setup": "node scripts/link-host.mjs",
+    "pretest": "node scripts/link-host.mjs",
+    "test": "node --test --experimental-test-isolation=none",
+    "check:preset": "node scripts/check-preset-drift.mjs",
+    "verify:install": "node scripts/verify-install.mjs",
+    "pack": "node scripts/pack.mjs"
+  },
   "engines": {
-    "dsh": "^0.2.2-rc.5"
+    "dsh": "=0.2.2-rc.5"
   },
   "dsh": {
     "bundle": {
@@ -40,7 +51,11 @@
     },
     "client": {
       "platform": "web",
-      "immediately": true
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   }
 }

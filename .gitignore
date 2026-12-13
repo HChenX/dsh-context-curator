@@ -10,6 +10,7 @@ verify-engine.mjs
 .DS_Store
 Thumbs.db
 
-# Test/coverage artifacts.
+# Test/coverage/package artifacts.
 coverage/
 .tmp/
+dist/

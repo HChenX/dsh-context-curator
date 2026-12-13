@@ -14,7 +14,10 @@
 import { BlockAssembler, LlmError, contentHasImage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { applyModelPolicy, deepFreeze } from './config.js'
-import { buildEvidence, detectLanguage, textOf } from './evidence.js'
+import { buildEvidence, detectLanguage, escapeCheckpointTags, textOf } from './evidence.js'
+
+/** Hard ceiling for the one retry after a truncated checkpoint. */
+const MAX_SUMMARY_TOKENS = 100_000
 
 /** Human-readable language name used inside the instruction. */
 function languageName(code) {
@@ -28,6 +31,23 @@ function hasPriorCheckpoint(messages) {
     if (textOf(message.content).includes('<compacted-summary>')) return true
   }
   return false
+}
+
+/**
+ * Merge deterministic evidence and log-only PTC facts under one budget.
+ * The emitted text is escaped again because PTC error text is untrusted.
+ */
+export function mergeEvidence(evidence, ptcEvidence, maxTokens) {
+  const merged = [evidence, typeof ptcEvidence === 'string' ? ptcEvidence : '']
+    .filter(part => part.length > 0)
+    .join('\n\n')
+  if (merged.length === 0) return ''
+  const maxChars = Math.max(400, (maxTokens ?? 1500) * 4)
+  const capped = merged.length <= maxChars
+    ? merged
+    : `${[...merged].slice(0, maxChars - 1).join('')}…`
+  const safe = escapeCheckpointTags(capped)
+  return safe.length <= maxChars ? safe : `${[...safe].slice(0, maxChars - 1).join('')}…`
 }
 
 /** Render the curator instruction appended after the replayed conversation. */
@@ -144,6 +164,26 @@ export function resolveSummaryTarget(config, header, options = {}) {
 }
 
 /**
+ * Resolve the summarization route after applying the routed target's
+ * `modelPolicies` entry. The pair is a per-route override, so it must be
+ * merged before choosing the route; applying it afterwards would only affect
+ * the output cap and silently ignore the configured provider/model.
+ * @param config - resolved curator configuration.
+ * @param header - latest durable request config, when one exists.
+ * @param options - agent-level route fallback (`provider`/`model`).
+ * @returns the selected target.
+ */
+export function resolveCuratorTarget(config, header, options = {}) {
+  const routed = header !== undefined
+    && typeof header.provider === 'string' && header.provider.length > 0
+    && typeof header.model === 'string' && header.model.length > 0
+    ? { provider: header.provider, model: header.model }
+    : undefined
+  const effective = routed === undefined ? config : applyModelPolicy(config, routed.provider, routed.model)
+  return resolveSummaryTarget(effective, header, options)
+}
+
+/**
  * Synthesize the session's own user messages for the language fallback.
  *
  * The compacted span may hold no direct prompt: a checkpoint is a user message
@@ -173,17 +213,22 @@ function sessionUserMessages(session) {
  * @returns the text-only summary with the exact call envelope.
  */
 export async function summarizeCurator(ctx, config, input, agent, signal) {
-  const target = resolveSummaryTarget(config, agent.session.requestHeader()?.config, agent.options)
-  // Per-model overrides apply to the curator's own cap as well as the routing.
+  const header = agent.session.requestHeader()?.config
+  const target = resolveCuratorTarget(config, header, agent.options)
+  // Per-target overrides apply to the curator's own cap as well as the routing.
   const effective = applyModelPolicy(config, target.provider, target.model)
   const cap = effective.maxTokens
   const language = detectLanguage(input.messages, config.summary.language)
     ?? detectLanguage(sessionUserMessages(agent.session), 'auto')
     ?? 'en'
-  const evidence = buildEvidence(input.messages, {
-    maxTokens: config.summary.evidenceMaxTokens,
-    includeFileLedger: config.summary.includeFileLedger,
-  })
+  const evidence = mergeEvidence(
+    buildEvidence(input.messages, {
+      maxTokens: config.summary.evidenceMaxTokens,
+      includeFileLedger: config.summary.includeFileLedger,
+    }),
+    input.ptcEvidence,
+    config.summary.evidenceMaxTokens,
+  )
   const instruction = renderInstruction({
     evidence,
     language,
@@ -235,8 +280,8 @@ export async function summarizeCurator(ctx, config, input, agent, signal) {
   } catch (error) {
     // Reasoning tokens count toward the cap; one retry at double the budget
     // avoids failing the transaction for a checkpoint that was nearly done.
-    if (error?.code === 'MAX_TOKENS' && cap < 65536) {
-      return attempt(Math.min(cap * 2, 65536))
+    if (error?.code === 'MAX_TOKENS' && cap < MAX_SUMMARY_TOKENS) {
+      return attempt(Math.min(cap * 2, MAX_SUMMARY_TOKENS))
     }
     throw error
   }

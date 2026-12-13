@@ -53,8 +53,12 @@ export function renderFocus(state, maxChars) {
     lines.push(`Current goal: ${state.goal.objective}${phase}`)
   }
   if (Array.isArray(state.todos) && state.todos.length > 0) {
-    lines.push('Open todos:')
-    for (const todo of state.todos.slice(0, 8)) lines.push(todoLine(todo))
+    // "Open todos" must not be crowded out by completed items.
+    const open = state.todos.filter(todo => todo?.status !== 'completed')
+    if (open.length > 0) {
+      lines.push('Open todos:')
+      for (const todo of open.slice(0, 8)) lines.push(todoLine(todo))
+    }
   }
   if (Array.isArray(state.resume) && state.resume.length > 0) {
     lines.push('Resume after checkpoint:')

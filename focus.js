@@ -10,6 +10,45 @@
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { parseArgs } from './evidence.js'
 import { actionTarget, clipInstruction, renderFocus } from './focus-render.js'
+import { isPtcSession } from './ptc.js'
+
+/** Dispatch arguments are objects; direct tool-call arguments are JSON strings. */
+function objectArgs(value) {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value
+  return parseArgs(value)
+}
+
+/**
+ * Start seq of the currently open turn, or null when no turn is open.
+ * A user instruction may sit thousands of events behind the tail in a long
+ * tool-heavy turn, so the focus card must not use a fixed small window for it.
+ */
+function currentTurnStartSeq(session) {
+  for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
+    const event = session.eventAt(SessionSeq(seq))
+    if (event?.type === 'turn/end') return null
+    if (event?.type === 'turn/start') return Number(event.seq)
+  }
+  return null
+}
+
+/**
+ * Latest direct user instruction, scanning the whole open turn (falling back
+ * to the recent window when no turn boundary is available).
+ */
+function lastUserInstruction(session) {
+  const floor = currentTurnStartSeq(session)
+    ?? Math.max(0, Number(session.seq) - 600)
+  for (let seq = Number(session.seq) - 1; seq >= floor; seq -= 1) {
+    const event = session.eventAt(SessionSeq(seq))
+    if (event?.type !== 'user/message' || event.data?.source?.kind !== 'user') continue
+    const text = Array.isArray(event.data.content)
+      ? event.data.content.filter(block => block?.type === 'text').map(block => block.text).join('')
+      : ''
+    if (text.trim().length > 0) return clipInstruction(text)
+  }
+  return null
+}
 
 /**
  * Collect focus state from the live session. The scan is bounded and
@@ -36,7 +75,6 @@ export function collectFocusState(ctx, agent, options) {
   const session = agent?.session
   if (!session) return state
 
-  let lastInstruction = null
   let todos = null
   let lastCompactionSeq = -1
   let lastFocusSeq = -1
@@ -44,7 +82,9 @@ export function collectFocusState(ctx, agent, options) {
   const seenPaths = new Set()
   const resultErrors = new Map()
   const recentActions = []
-  const floor = Math.max(0, Number(session.seq) - 600)
+  const ptc = options.includePtcDispatch !== false && isPtcSession(session)
+  const windowEvents = ptc ? (options.ptcWindowEvents ?? 1200) : 600
+  const floor = Math.max(0, Number(session.seq) - windowEvents)
 
   for (let seq = Number(session.seq) - 1; seq >= floor; seq -= 1) {
     const event = session.eventAt(SessionSeq(seq))
@@ -55,12 +95,27 @@ export function collectFocusState(ctx, agent, options) {
       && (event.data.source.sections ?? []).some(section => section.name === 'curator:focus')) {
       lastFocusSeq = Number(event.seq)
     }
-    if (lastInstruction === null && event.type === 'user/message'
-      && event.data?.source?.kind === 'user') {
-      const text = Array.isArray(event.data.content)
-        ? event.data.content.filter(block => block?.type === 'text').map(block => block.text).join('')
-        : ''
-      if (text.trim().length > 0) lastInstruction = clipInstruction(text)
+    if (event.type === 'tool/ptc-dispatch') {
+      const subCallId = event.data?.subCallId
+      if (subCallId !== undefined) resultErrors.set(subCallId, event.data?.isError === true)
+      continue
+    }
+    if (ptc && event.type === 'tool/ptc-dispatch-start') {
+      const name = event.data?.name
+      const args = objectArgs(event.data?.arguments)
+      if (recentActions.length < 3 && name !== 'todo_write') {
+        recentActions.push({ callId: event.data?.subCallId, name, args, seq: Number(event.seq) })
+      }
+      if (todos === null && name === 'todo_write' && Array.isArray(args?.todos)) {
+        todos = args.todos
+      }
+      if ((name === 'read' || name === 'edit' || name === 'write') && files.length < 6) {
+        const path = args !== null && typeof args.file_path === 'string' ? args.file_path : null
+        if (path !== null && !seenPaths.has(path)) {
+          seenPaths.add(path)
+          files.push({ path, op: name })
+        }
+      }
     }
     if (event.type === 'tool/result') {
       const callId = event.data?.message?.toolCallId ?? event.data?.message?.source?.callId
@@ -68,6 +123,9 @@ export function collectFocusState(ctx, agent, options) {
     }
     if (event.type === 'tool/call') {
       const name = event.data?.name
+      // Under PTC the only direct call is run_code; its inner calls are the
+      // useful focus material. Do not let the wrapper crowd out those calls.
+      if (ptc && name === 'run_code') continue
       if (recentActions.length < 3 && name !== 'todo_write') {
         recentActions.push({ callId: event.data.callId, name, args: parseArgs(event.data.arguments), seq: Number(event.seq) })
       }
@@ -101,7 +159,7 @@ export function collectFocusState(ctx, agent, options) {
       })
   }
 
-  if (options.includeLastInstruction) state.lastInstruction = lastInstruction
+  if (options.includeLastInstruction) state.lastInstruction = lastUserInstruction(session)
   if (options.includeTodos && todos !== null) state.todos = todos
   if (options.includeRecentFiles) state.files = files
   return state

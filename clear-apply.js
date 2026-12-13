@@ -12,12 +12,14 @@ import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import { parseArgs } from './evidence.js'
 import { planClear } from './plan-clear.js'
 import { clearIsWorthIt } from './policy.js'
+import { collectPtcRuns } from './ptc.js'
 
 /** Read the open turn number from the log, or null when no turn is open. */
 export function currentTurnOf(session) {
   for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
     const event = session.eventAt(SessionSeq(seq))
     if (event === undefined) continue
+    if (event.type === 'turn/end') return null
     if (event.type === 'turn/start') return event.data.turn
   }
   return null
@@ -49,6 +51,7 @@ function snapshotResults(session) {
       calls.set(event.data.callId, { name: event.data.name, arguments: event.data.arguments })
     }
   }
+  const ptcRuns = collectPtcRuns(session)
 
   const results = []
   for (const seq of session.surface.nodes) {
@@ -62,6 +65,7 @@ function snapshotResults(session) {
     let chars = 0
     for (const block of textBlocks) chars += [...String(block.text)].length
     const call = calls.get(message.toolCallId)
+    const ptcRun = ptcRuns.get(message.toolCallId)
     results.push({
       seq,
       callId: message.toolCallId,
@@ -71,6 +75,9 @@ function snapshotResults(session) {
       isError: message.isError === true,
       hasNonText,
       turn: event.data?.turn ?? null,
+      ptc: ptcRun === undefined
+        ? null
+        : { readOnly: ptcRun.readOnly === true, code: ptcRun.code },
     })
   }
   return results
@@ -107,6 +114,7 @@ export function applyClear(ctx, session, config, options) {
 
   const planned = []
   let estimatedTokens = 0
+  let ptcEstimatedTokens = 0
   for (const candidate of candidates) {
     const event = session.eventAt(SessionSeq(candidate.seq))
     if (event?.type !== 'tool/result') continue
@@ -120,42 +128,52 @@ export function applyClear(ctx, session, config, options) {
     const tokensBefore = ctx.tokenMeter.estimateMessage(original)
     const tokensAfter = ctx.tokenMeter.estimateMessage(replacementMessage)
     if (tokensAfter >= tokensBefore) continue
+    const saving = tokensBefore - tokensAfter
     planned.push({
       event,
       replacementMessage,
       tokensBefore,
+      tokensAfter,
       charsBefore: candidate.charsBefore,
       replacementLength: replacedText.length,
+      ptc: candidate.reason === 'duplicate-ptc-program',
     })
-    estimatedTokens += tokensBefore - tokensAfter
+    estimatedTokens += saving
+    if (candidate.reason === 'duplicate-ptc-program') ptcEstimatedTokens += saving
   }
-  if (!clearIsWorthIt(estimatedTokens, config.clear.minClearTokens)) {
+  const normalTokens = estimatedTokens - ptcEstimatedTokens
+  const worthIt = clearIsWorthIt(normalTokens, config.clear.minClearTokens)
+    || (ptcEstimatedTokens >= config.clear.ptcMinClearTokens)
+  if (!worthIt) {
     return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
   }
 
   let applied = 0
   let appliedChars = 0
+  let appliedTokens = 0
   for (const entry of planned) {
-    let pruned = false
+    // The shadow-price marker and its replacement are one atomic batch: the
+    // session validates every event before committing, so a rejected
+    // replacement cannot leave a prune marker that prices a node still on the
+    // surface.
     try {
-      session.append('compaction/prune', {
-        shadowedRange: { start: entry.event.seq, end: entry.event.seq },
-        shadowedSeqs: [entry.event.seq],
-        shadowedTokenCount: entry.tokensBefore,
-      })
-      pruned = true
-      session.append('tool/result', { ...entry.event.data, message: entry.replacementMessage }, {
-        surfaceOp: { op: 'replace', startSeq: entry.event.seq, endSeq: entry.event.seq },
-        sourceEventSeqs: [entry.event.seq],
-      })
+      session.append([
+        ['compaction/prune', {
+          shadowedRange: { start: entry.event.seq, end: entry.event.seq },
+          shadowedSeqs: [entry.event.seq],
+          shadowedTokenCount: entry.tokensBefore,
+        }],
+        ['tool/result', { ...entry.event.data, message: entry.replacementMessage }, {
+          surfaceOp: { op: 'replace', startSeq: entry.event.seq, endSeq: entry.event.seq },
+          sourceEventSeqs: [entry.event.seq],
+        }],
+      ])
     } catch (error) {
-      // A rejected replacement keeps earlier durable edits; stop the pass. If
-      // the shadow-price event already landed without its replacement, say so:
-      // the append-only log cannot retract it.
+      // A rejected batch commits neither event; earlier batches remain
+      // durable. Stop the pass so the next pressure check re-measures.
       try {
         ctx.logger?.warn?.(
-          `[context-curator] clearing stopped at seq ${entry.event.seq}`
-          + `${pruned ? ' after its shadow-price event landed' : ''}: `
+          `[context-curator] clearing stopped at seq ${entry.event.seq}: `
           + `${error instanceof Error ? error.message : String(error)}`,
         )
       } catch {
@@ -165,6 +183,7 @@ export function applyClear(ctx, session, config, options) {
     }
     applied += 1
     appliedChars += entry.charsBefore - entry.replacementLength
+    appliedTokens += entry.tokensBefore - entry.tokensAfter
   }
-  return { applied, charsRemoved: appliedChars, estimatedTokens }
+  return { applied, charsRemoved: appliedChars, estimatedTokens: appliedTokens }
 }

@@ -17,6 +17,18 @@ import z from '@deepseek-ai/schemastery'
 const SUMMARY_MODES = new Set(['curator', 'augment', 'basic'])
 const LANGUAGES = new Set(['auto', 'zh', 'en'])
 
+/**
+ * A trigger below this is almost never useful: each checkpoint costs one
+ * summary call and one prefix-cache invalidation, so a very small trigger
+ * produces a checkpoint storm. The value stays below the smallest realistic
+ * window budget so small-window routes can still be configured.
+ */
+const MIN_TRIGGER_TOKENS = 10_000
+/** Above this, a headroom value is likely a typo for a larger window. */
+const SUSPICIOUS_HEADROOM_TOKENS = 131_072
+/** A tail this large usually swallows the whole surface. */
+const SUSPICIOUS_RETAINED_TOOL_RESULTS = 10
+
 /** Live settings provider (`ctx.curatorSettings`). */
 export class CuratorSettings extends Service {
   static Config = z.object({
@@ -42,6 +54,10 @@ export class CuratorSettings extends Service {
       .description('Pressure at which clearing starts, when enabled.').volatile(),
     minClearTokens: z.number().min(0).max(10_000_000).default(40000)
       .description('Smallest estimated token saving worth a clearing pass.').volatile(),
+    ptcDuplicatePrograms: z.boolean().default(true)
+      .description('Clear older duplicate results of read-only PTC run_code programs.').volatile(),
+    ptcMinClearTokens: z.number().min(0).max(10_000_000).default(2000)
+      .description('Separate clearing saving floor for PTC duplicate programs.').volatile(),
     minResultChars: z.number().min(0).max(10_000_000).default(200)
       .description('Shortest tool result clearing may tombstone, in characters.').volatile(),
     summaryMode: z.union(['curator', 'augment', 'basic']).default('curator')
@@ -52,6 +68,8 @@ export class CuratorSettings extends Service {
       .description('Budget for the evidence sheet in the summary prompt.').volatile(),
     includeFileLedger: z.boolean().default(true)
       .description('Include the touched-file ledger in the evidence sheet.').volatile(),
+    includePtcEvidence: z.boolean().default(true)
+      .description('Include PTC dispatch facts in the evidence sheet.').volatile(),
     focusEnabled: z.boolean().default(true)
       .description('Append the tail focus card.').volatile(),
     focusMaxChars: z.number().min(200).max(20_000).default(1600)
@@ -66,6 +84,10 @@ export class CuratorSettings extends Service {
       .description('Show the latest user instruction in the focus card.').volatile(),
     includeResume: z.boolean().default(true)
       .description('Show the one-shot resume card after a checkpoint.').volatile(),
+    includePtcDispatch: z.boolean().default(true)
+      .description('Use PTC dispatch events for focus-card todos, files and actions.').volatile(),
+    ptcWindowEvents: z.number().min(100).max(10_000).default(1200)
+      .description('Recent event window scanned for PTC focus facts.').volatile(),
     protectLastUserMessage: z.boolean().default(true)
       .description('Keep the latest user message out of a replaced span when possible.').volatile(),
     keepCurrentTurn: z.boolean().default(false)
@@ -92,11 +114,14 @@ export class CuratorSettings extends Service {
       clearEnabled: config.clearEnabled.get(),
       clearAtTokens: config.clearAtTokens.get(),
       minClearTokens: config.minClearTokens.get(),
+      ptcDuplicatePrograms: config.ptcDuplicatePrograms.get(),
+      ptcMinClearTokens: config.ptcMinClearTokens.get(),
       minResultChars: config.minResultChars.get(),
       summaryMode: config.summaryMode.get(),
       summaryLanguage: config.summaryLanguage.get(),
       evidenceMaxTokens: config.evidenceMaxTokens.get(),
       includeFileLedger: config.includeFileLedger.get(),
+      includePtcEvidence: config.includePtcEvidence.get(),
       focusEnabled: config.focusEnabled.get(),
       focusMaxChars: config.focusMaxChars.get(),
       includeGoal: config.includeGoal.get(),
@@ -104,6 +129,8 @@ export class CuratorSettings extends Service {
       includeRecentFiles: config.includeRecentFiles.get(),
       includeLastInstruction: config.includeLastInstruction.get(),
       includeResume: config.includeResume.get(),
+      includePtcDispatch: config.includePtcDispatch.get(),
+      ptcWindowEvents: config.ptcWindowEvents.get(),
       protectLastUserMessage: config.protectLastUserMessage.get(),
       keepCurrentTurn: config.keepCurrentTurn.get(),
     }
@@ -133,14 +160,30 @@ function booleanOr(value, fallback) {
  * Missing or malformed values keep the preset value.
  * @param base - resolved preset config.
  * @param settings - `CuratorSettings.snapshot()`, or undefined.
+ * @param warnings - optional array receiving human-readable sanitization notes.
  * @returns the effective config.
  */
-export function mergeSettings(base, settings) {
+export function mergeSettings(base, settings, warnings = []) {
   if (settings === null || settings === undefined) return base
   const summaryMode = SUMMARY_MODES.has(settings.summaryMode) ? settings.summaryMode : base.summary.mode
   const language = LANGUAGES.has(settings.summaryLanguage) ? settings.summaryLanguage : base.summary.language
-  const thresholdTokens = integerOr(settings.thresholdTokens, base.thresholdTokens ?? 0, 0, 10_000_000) || null
+  let thresholdTokens = integerOr(settings.thresholdTokens, base.thresholdTokens ?? 0, 0, 10_000_000) || null
+  if (thresholdTokens !== null && thresholdTokens < MIN_TRIGGER_TOKENS) {
+    warnings.push(
+      `thresholdTokens ${thresholdTokens} is below the safe minimum ${MIN_TRIGGER_TOKENS}; `
+      + `using ${MIN_TRIGGER_TOKENS} to avoid a checkpoint storm`,
+    )
+    thresholdTokens = MIN_TRIGGER_TOKENS
+  }
   const targetTokens = integerOr(settings.targetTokens, base.targetTokens, 2000, 10_000_000)
+  if (thresholdTokens !== null && thresholdTokens <= targetTokens) {
+    const raised = Math.min(10_000_000, targetTokens + 1000)
+    warnings.push(
+      `thresholdTokens ${thresholdTokens} is not above targetTokens ${targetTokens}; `
+      + `using ${raised} so a checkpoint can actually reduce pressure`,
+    )
+    thresholdTokens = raised
+  }
   // Keep the retention below the requested target and below an absolute
   // trigger: the policy also scales for small windows, but a snapshot that
   // claims "retain 200k, target 120k" must not silently mean a 200k tail.
@@ -152,21 +195,59 @@ export function mergeSettings(base, settings) {
     integerOr(settings.retainTokens, base.retainTokens, 1000, 10_000_000),
     retentionCeiling,
   ))
+  const retainToolResults = integerOr(settings.retainToolResults, base.retainToolResults, 0, 50)
+  if (retainToolResults > SUSPICIOUS_RETAINED_TOOL_RESULTS) {
+    warnings.push(
+      `retainToolResults ${retainToolResults} is unusually large; it can retain the whole surface `
+      + 'and prevent any checkpoint',
+    )
+  }
+  const headroomTokens = integerOr(settings.headroomTokens, base.headroomTokens, 0, 10_000_000)
+  if (headroomTokens > SUSPICIOUS_HEADROOM_TOKENS) {
+    warnings.push(
+      `headroomTokens ${headroomTokens} is unusually large; on a smaller window it can consume the `
+      + 'whole pressure budget and prevent compaction',
+    )
+  }
+  let minShadowTokens = integerOr(settings.minShadowTokens, base.minShadowTokens, 0, 10_000_000)
+  if (minShadowTokens > targetTokens) {
+    warnings.push(
+      `minShadowTokens ${minShadowTokens} exceeds targetTokens ${targetTokens}; `
+      + `using ${targetTokens} so a checkpoint can still reach the target`,
+    )
+    minShadowTokens = targetTokens
+  }
+  const clearEnabled = booleanOr(settings.clearEnabled, base.clear.enabled)
+  const clearAtTokens = integerOr(settings.clearAtTokens, base.clear.clearAtTokens, 0, 10_000_000)
+  const minClearTokens = integerOr(settings.minClearTokens, base.clear.minClearTokens, 0, 10_000_000)
+  const ptcDuplicatePrograms = booleanOr(settings.ptcDuplicatePrograms, base.clear.ptcDuplicatePrograms)
+  const ptcMinClearTokens = integerOr(settings.ptcMinClearTokens, base.clear.ptcMinClearTokens, 0, 10_000_000)
+  if (clearEnabled && clearAtTokens <= targetTokens) {
+    warnings.push(
+      `clearAtTokens ${clearAtTokens} is at or below targetTokens ${targetTokens}; clearing will `
+      + 'run immediately after most checkpoints',
+    )
+  }
+  if (clearEnabled && minClearTokens === 0) {
+    warnings.push('minClearTokens 0 allows a cache-invalidating clearing pass for any saving at all')
+  }
   return {
     ...base,
     thresholdRatio: numberOr(settings.thresholdRatio, base.thresholdRatio, 0.1, 0.95),
     thresholdTokens,
     targetTokens,
     retainTokens,
-    retainToolResults: integerOr(settings.retainToolResults, base.retainToolResults, 0, 50),
-    headroomTokens: integerOr(settings.headroomTokens, base.headroomTokens, 0, 10_000_000),
+    retainToolResults,
+    headroomTokens,
     maxTokens: integerOr(settings.maxTokens, base.maxTokens, 1024, 100_000),
-    minShadowTokens: integerOr(settings.minShadowTokens, base.minShadowTokens, 0, 10_000_000),
+    minShadowTokens,
     clear: {
       ...base.clear,
-      enabled: booleanOr(settings.clearEnabled, base.clear.enabled),
-      clearAtTokens: integerOr(settings.clearAtTokens, base.clear.clearAtTokens, 0, 10_000_000),
-      minClearTokens: integerOr(settings.minClearTokens, base.clear.minClearTokens, 0, 10_000_000),
+      enabled: clearEnabled,
+      clearAtTokens,
+      minClearTokens,
+      ptcDuplicatePrograms,
+      ptcMinClearTokens,
       minResultChars: integerOr(settings.minResultChars, base.clear.minResultChars, 0, 10_000_000),
     },
     summary: {
@@ -175,6 +256,7 @@ export function mergeSettings(base, settings) {
       language,
       evidenceMaxTokens: integerOr(settings.evidenceMaxTokens, base.summary.evidenceMaxTokens, 0, 100_000),
       includeFileLedger: booleanOr(settings.includeFileLedger, base.summary.includeFileLedger),
+      includePtcEvidence: booleanOr(settings.includePtcEvidence, base.summary.includePtcEvidence),
     },
     focus: {
       ...base.focus,
@@ -185,6 +267,8 @@ export function mergeSettings(base, settings) {
       includeRecentFiles: booleanOr(settings.includeRecentFiles, base.focus.includeRecentFiles),
       includeLastInstruction: booleanOr(settings.includeLastInstruction, base.focus.includeLastInstruction),
       includeResume: booleanOr(settings.includeResume, base.focus.includeResume),
+      includePtcDispatch: booleanOr(settings.includePtcDispatch, base.focus.includePtcDispatch),
+      ptcWindowEvents: integerOr(settings.ptcWindowEvents, base.focus.ptcWindowEvents, 100, 10_000),
     },
     protectLastUserMessage: booleanOr(settings.protectLastUserMessage, base.protectLastUserMessage),
     keepCurrentTurn: booleanOr(settings.keepCurrentTurn, base.keepCurrentTurn),

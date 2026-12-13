@@ -46,12 +46,18 @@ export const DEFAULTS = Object.freeze({
     staleRead: true,
     duplicateCalls: true,
     stalePolls: true,
+    // PTC exposes only run_code; its inner read/grep results are log-only and
+    // never enter context. The only repeatable, safely clearable output is an
+    // older read-only run_code result with an identical program.
+    ptcDuplicatePrograms: true,
+    ptcMinClearTokens: 2000,
     excludeTools: Object.freeze(['read_image']),
   }),
   summary: Object.freeze({
     mode: 'curator',
     language: 'auto',
     includeFileLedger: true,
+    includePtcEvidence: true,
     evidenceMaxTokens: 1500,
   }),
   focus: Object.freeze({
@@ -63,6 +69,8 @@ export const DEFAULTS = Object.freeze({
     includeRecentFiles: true,
     includeLastInstruction: true,
     includeResume: true,
+    includePtcDispatch: true,
+    ptcWindowEvents: 1200,
   }),
 })
 
@@ -77,14 +85,14 @@ const TOP_LEVEL_KEYS = new Set([
 
 const CLEAR_KEYS = new Set([
   'enabled', 'clearAtTokens', 'minClearTokens', 'minResultChars', 'maxReplacementsPerPass',
-  'staleRead', 'duplicateCalls', 'stalePolls', 'excludeTools',
+  'staleRead', 'duplicateCalls', 'stalePolls', 'ptcDuplicatePrograms', 'ptcMinClearTokens', 'excludeTools',
 ])
 
-const SUMMARY_KEYS = new Set(['mode', 'language', 'includeFileLedger', 'evidenceMaxTokens'])
+const SUMMARY_KEYS = new Set(['mode', 'language', 'includeFileLedger', 'includePtcEvidence', 'evidenceMaxTokens'])
 
 const FOCUS_KEYS = new Set([
   'enabled', 'order', 'maxChars', 'includeGoal', 'includeTodos',
-  'includeRecentFiles', 'includeLastInstruction', 'includeResume',
+  'includeRecentFiles', 'includeLastInstruction', 'includeResume', 'includePtcDispatch', 'ptcWindowEvents',
 ])
 
 const SUMMARY_MODES = new Set(['curator', 'augment', 'basic'])
@@ -173,6 +181,8 @@ export function resolveConfig(raw = {}) {
   const minResultChars = positiveInt(clear.minResultChars, 'clear.minResultChars')
   const maxReplacementsPerPass = nonNegativeInt(clear.maxReplacementsPerPass, 'clear.maxReplacementsPerPass')
   for (const key of ['staleRead', 'duplicateCalls', 'stalePolls']) boolean(clear[key], `clear.${key}`)
+  const ptcDuplicatePrograms = boolean(clear.ptcDuplicatePrograms, 'clear.ptcDuplicatePrograms')
+  const ptcMinClearTokens = nonNegativeInt(clear.ptcMinClearTokens, 'clear.ptcMinClearTokens')
   if (!Array.isArray(clear.excludeTools) || clear.excludeTools.some(tool => typeof tool !== 'string')) {
     throw new Error('context-curator: clear.excludeTools must be an array of tool names')
   }
@@ -183,12 +193,15 @@ export function resolveConfig(raw = {}) {
     throw new Error(`context-curator: summary.language must be one of ${[...LANGUAGES].join(', ')}`)
   }
   boolean(summary.includeFileLedger, 'summary.includeFileLedger')
+  const includePtcEvidence = boolean(summary.includePtcEvidence, 'summary.includePtcEvidence')
   const evidenceMaxTokens = nonNegativeInt(summary.evidenceMaxTokens, 'summary.evidenceMaxTokens')
 
   const focusEnabled = boolean(focus.enabled, 'focus.enabled')
   const focusOrder = nonNegativeInt(focus.order, 'focus.order')
   const focusMaxChars = positiveInt(focus.maxChars, 'focus.maxChars')
   const includeResume = boolean(focus.includeResume, 'focus.includeResume')
+  const includePtcDispatch = boolean(focus.includePtcDispatch, 'focus.includePtcDispatch')
+  const ptcWindowEvents = positiveInt(focus.ptcWindowEvents, 'focus.ptcWindowEvents')
   for (const key of ['includeGoal', 'includeTodos', 'includeRecentFiles', 'includeLastInstruction']) {
     boolean(focus[key], `focus.${key}`)
   }
@@ -222,11 +235,14 @@ export function resolveConfig(raw = {}) {
       minClearTokens,
       minResultChars,
       maxReplacementsPerPass,
+      ptcDuplicatePrograms,
+      ptcMinClearTokens,
     },
     summary: {
       mode: summary.mode,
       language: summary.language,
       includeFileLedger: summary.includeFileLedger,
+      includePtcEvidence,
       evidenceMaxTokens,
     },
     focus: {
@@ -238,6 +254,8 @@ export function resolveConfig(raw = {}) {
       includeRecentFiles: focus.includeRecentFiles,
       includeLastInstruction: focus.includeLastInstruction,
       includeResume,
+      includePtcDispatch,
+      ptcWindowEvents,
     },
   }
   if (resolved.thresholdTokens !== null && resolved.retainTokens >= resolved.thresholdTokens) {

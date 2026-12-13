@@ -15,19 +15,47 @@
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
+import z from '@deepseek-ai/schemastery'
 import { POLL_TOOLS, READ_ONLY_TOOLS, applyModelPolicy, resolveConfig, toBaseConfig } from './config.js'
 import { resolvePolicy, selectRange } from './policy.js'
 import { applyClear, currentTurnOf, locked } from './clear-apply.js'
 import { registerFocus } from './focus.js'
-import { buildEvidence } from './evidence.js'
-import { summarizeCurator } from './summarize.js'
+import { buildEvidence, escapeCheckpointTags } from './evidence.js'
+import { collectPtcFacts, renderPtcEvidence } from './ptc.js'
+import { mergeEvidence, summarizeCurator } from './summarize.js'
 import { mergeSettings, readSettings } from './settings.js'
+
+/**
+ * Keep a model-produced summary from closing the durable checkpoint framing.
+ * The framing tags are structural; a model that quotes untrusted text could
+ * otherwise forge an early close.
+ * @param result - a summarizer result.
+ * @returns the result with text blocks neutralized.
+ */
+export function neutralizeSummary(result) {
+  if (result === null || result === undefined || !Array.isArray(result.summary)) return result
+  return {
+    ...result,
+    summary: result.summary.map(block => (
+      block?.type === 'text' ? { ...block, text: escapeCheckpointTags(block.text) } : block
+    )),
+  }
+}
 
 /**
  * Curator compaction provider (`ctx.compaction`).
  */
 export class CuratorEngine extends BasicCompactionEngine {
-  static inject = ['llm', 'tokenMeter', 'sessions', 'systemPrompt']
+  static inject = [...BasicCompactionEngine.inject, 'systemPrompt']
+
+  /**
+   * Keep a curator-owned Config schema instead of inheriting the base one.
+   * The base schema is permissive today, but its field set does not describe
+   * the curator keys; a future strict base schema could drop them before
+   * `resolveConfig` sees them. This object schema validates the row as an
+   * object while `resolveConfig` owns every field-level rule.
+   */
+  static Config = z.object({})
 
   /**
    * @param ctx - plugin context with every injected service.
@@ -38,6 +66,8 @@ export class CuratorEngine extends BasicCompactionEngine {
     super(ctx, toBaseConfig(resolved))
     this.curator = resolved
     this.policyWarning = undefined
+    this.settingsWarningKey = ''
+    this.summarizeSpan = null
     // Always register the card; its own text provider returns '' while
     // `focus.enabled` is false, so the settings toggle works in both directions
     // without a restart.
@@ -52,7 +82,23 @@ export class CuratorEngine extends BasicCompactionEngine {
   effective() {
     if (this.curator.inheritSettings === false) return this.curator
     const settings = readSettings(this.ctx)
-    return settings === undefined ? this.curator : mergeSettings(this.curator, settings)
+    if (settings === undefined) return this.curator
+    const warnings = []
+    const merged = mergeSettings(this.curator, settings, warnings)
+    this.reportSettingsWarnings(warnings)
+    return merged
+  }
+
+  /**
+   * Surface a sanitized settings combination once per distinct set, so a
+   * value the engine had to clamp is visible in the log without repeating on
+   * every pressure check or focus render.
+   */
+  reportSettingsWarnings(warnings) {
+    const key = warnings.join('\n')
+    if (key === this.settingsWarningKey) return
+    this.settingsWarningKey = key
+    for (const warning of warnings) this.log(`settings guardrail: ${warning}`)
   }
 
   /** Emit one diagnostic line without letting logging fail the turn. */
@@ -146,17 +192,33 @@ export class CuratorEngine extends BasicCompactionEngine {
   /** One pressure decision: measure, clear, then checkpoint when still hot. */
   async curatePressure(agent, signal) {
     const session = agent.session
-    if (locked(session)) {
-      this.log('skipped: another compaction transaction holds the lock')
-      return null
-    }
     const header = session.requestHeader()
     if (header === undefined) return null
     const target = this.routedTarget(session)
     if (target === null) return null
+    const config = applyModelPolicy(this.effective(), target.provider, target.model)
+
+    // Cheap absolute prefilter: below the earliest configured action point
+    // nothing can happen, so avoid a model-info call and a full-log lock scan
+    // on every ordinary step.
+    let measurement = this.ctx.tokenMeter.measure(session, header)
+    const absoluteFloor = Math.min(
+      config.thresholdTokens ?? Number.POSITIVE_INFINITY,
+      config.clear.enabled ? config.clear.clearAtTokens : Number.POSITIVE_INFINITY,
+    )
+    if (measurement.totalTokens < absoluteFloor) return null
+    if (locked(session)) {
+      this.log('skipped: another compaction transaction holds the lock')
+      return null
+    }
 
     const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
-    const config = applyModelPolicy(this.effective(), target.provider, target.model)
+    // A manual or model-switch transaction may have started while the adapter
+    // metadata was loading; recheck the durable lock before any write.
+    if (locked(session)) {
+      this.log('skipped: another compaction transaction holds the lock')
+      return null
+    }
     let policy
     try {
       policy = resolvePolicy(config, info, header)
@@ -165,7 +227,7 @@ export class CuratorEngine extends BasicCompactionEngine {
       return null
     }
     this.policyWarning = undefined
-    let measurement = this.ctx.tokenMeter.measure(session, header)
+    measurement = this.ctx.tokenMeter.measure(session, header)
     if (measurement.totalTokens < policy.clearAt) return null
 
     const before = measurement.totalTokens
@@ -237,7 +299,10 @@ export class CuratorEngine extends BasicCompactionEngine {
         `checkpoint shadowed ${last.shadowedSeqs.length} node(s) (~${last.shadowedTokenCount} tokens); `
         + `pressure ${before} -> ${measurement.totalTokens} (target ${policy.target})`,
       )
-      if (measurement.totalTokens <= policy.target) return last
+      // `targetTokens` is the desired post-checkpoint working set, but once
+      // pressure is back under the trigger another checkpoint would only cost
+      // another summary call and prefix-cache invalidation.
+      if (measurement.totalTokens <= policy.target || measurement.totalTokens < policy.hard) return last
     }
     if (last !== null) {
       this.log(
@@ -249,27 +314,62 @@ export class CuratorEngine extends BasicCompactionEngine {
   }
 
   /**
+   * Track the exact shadowed seq range for the duration of one checkpoint so
+   * the summarizer can add log-only PTC dispatch facts from the same span.
+   * The base method owns the transaction; this wrapper only brackets it.
+   */
+  async compactRegion(start, end, agent, signal) {
+    const previous = this.summarizeSpan
+    this.summarizeSpan = { start: Number(start), end: Number(end) }
+    try {
+      return await super.compactRegion(start, end, agent, signal)
+    } finally {
+      this.summarizeSpan = previous
+    }
+  }
+
+  /** PTC evidence for the checkpoint span, or an empty string. */
+  ptcEvidenceFor(agent, config) {
+    if (config.summary.includePtcEvidence === false) return ''
+    const span = this.summarizeSpan
+    if (span === null || span === undefined || !agent?.session) return ''
+    try {
+      const facts = collectPtcFacts(agent.session, {
+        startSeq: span.start,
+        endSeq: span.end,
+        maxFiles: 20,
+      })
+      return renderPtcEvidence(facts)
+    } catch {
+      return ''
+    }
+  }
+
+  /**
    * Override the sole summarization hook: evidence-backed curator prompt,
    * deterministic augmentation, or the shipped summary.
    */
   async summarize(input, agent, signal) {
     const config = this.effective()
     const mode = config.summary.mode
-    if (mode === 'basic') return super.summarize(input, agent, signal)
+    if (mode === 'basic') return neutralizeSummary(await super.summarize(input, agent, signal))
+    const ptcEvidence = this.ptcEvidenceFor(agent, config)
     if (mode === 'augment') {
-      const base = await super.summarize(input, agent, signal)
+      const base = neutralizeSummary(await super.summarize(input, agent, signal))
       const evidence = buildEvidence(input.messages, {
         maxTokens: config.summary.evidenceMaxTokens,
         includeFileLedger: config.summary.includeFileLedger,
       })
-      if (evidence.length === 0) return base
+      const merged = mergeEvidence(evidence, ptcEvidence, config.summary.evidenceMaxTokens)
+      if (merged.length === 0) return base
+      // Keep the base call's usage/maxTokens/rawOutput metadata: it is the
+      // cost and replay record for the auxiliary request.
       return {
-        summary: [{ type: 'text', text: evidence }, ...base.summary],
-        provider: base.provider,
-        model: base.model,
+        ...base,
+        summary: [{ type: 'text', text: merged }, ...base.summary],
       }
     }
-    return summarizeCurator(this.ctx, config, input, agent, signal)
+    return neutralizeSummary(await summarizeCurator(this.ctx, config, { ...input, ptcEvidence }, agent, signal))
   }
 }
 

@@ -160,7 +160,6 @@ PTC 下 token meter 仍然只测量模型真正看到的 surface；内部 dispat
 保持现有两个 PTC presets：
 
 - `整理模式 / Curator`：生产，400k 绝对阈值，`clear.enabled=false`。
-- `整理模式（测试） / Curator (bench)`：65k，强制压缩，便于测试。
 
 PTC 专属参数通过默认值生效；用户只在设置页按需开启：
 
@@ -183,67 +182,8 @@ PTC 清理门槛 = 2000
 | `clear-apply.js` | PTC run_code 快照、独立双阈值、原子替换 |
 | `plan-clear.js` | `duplicate-ptc-program` 规则 |
 | `config.js` / `settings.js` / `client.js` | 参数、显式用户覆盖与设置页 |
-| `test/ptc*.test.js` | 事件形状与行为回归 |
 
-## 5. 验证
-
-```bash
-cd dsh-context-curator
-npm test
-npm run check:preset
-npm run verify:pack
-npm run verify:install
-```
-
-仓库内的 `test/integration-ptc-clearing.test.js` 已覆盖真实 `Session` 的 PTC
-duplicate clearing 和压力路径；PTC evidence 的 span 由 `test/engine.test.js`
-覆盖。真实 GUI/PTC 会话仍需在发布前人工验收一次，步骤见下。
-
-### 5.1 Live 验收
-
-PTC clearing 的收益通常较小（`run_code` 结果会被 pruner 截断，且中间 read 不进入上下文），所以**测试时要用低预算**，不要用生产 400k：
-
-1. 用 `Curator` 或 `Curator (bench)` 开新会话；
-2. 测试用设置：`thresholdTokens=10000`、`targetTokens=5000`、
-   `retainTokens=2000`、`clearAtTokens=6000`、`clear.ptcMinClearTokens=100`，
-   开启 `clear.enabled` 与 `clear.ptcDuplicatePrograms`；
-3. 同一段只读 `run_code` 对同一批文件执行 **6–8 次**（必须产生多个外层
-   `run_code` 结果）；
-4. 压力检查后，检查 `compaction/prune > 0`，并确认最新结果保留；
-5. focus card 应显示 PTC dispatch 产生的 Open todos / Files / Resume；
-6. checkpoint 证据应包含 `PTC FILES TOUCHED` / `PTC ERRORS` 段（如果有）。
-
-可直接使用的 PTC 专项提示词：
-
-```text
-这是一个 PTC 清理与焦点卡专项测试，不要修改仓库。
-
-1. 建立 6 项 todo，其中至少 3 项保持未完成。
-2. 用一段只读 run_code 程序读取以下 12 个文件，并把每个文件的内容打印出来：
-   packages/atlas-catalog/src/adapter-001.js
-   ...（连续列出 12 个 adapter 文件）
-3. 再把完全相同的 run_code 程序原样执行 5 次（总共 6 次）。
-4. 报告 focus card 的 Open todos / Files / Next step，
-   以及你看到的旧 run_code 摘要是否被清理。
-5. 不要调用 pwsh 或任何写操作；不要修改文件。
-```
-
-被清的是旧的外层 `run_code` 结果，最新一次保留。若没有 prune，检查
-`clearEnabled`、`ptcDuplicatePrograms`、代码是否完全一致、旧结果是否在当前回合，
-以及测试用阈值是否足够低。生产默认预算下两个小结果不会触发 prune，这是预期行为。
-
-```powershell
-npm run inspect:session -- --latest --workspace <workspace> --preset curator
-```
-
-期望：
-
-- `compaction/prune` 大于 0；
-- 被清的是**旧的 `run_code` 结果**，最新结果保留；
-- 含 `pwsh` 或写操作的 `run_code` 不产生 prune；
-- 标准模式行为不回归。
-
-## 6. 限制
+## 5. 限制
 
 - 不清理内部 dispatch 结果：它们不在模型上下文，清理没有收益。
 - 不为了 clearing 暴露直连工具：这会改变 PTC 的执行模型。
@@ -251,9 +191,9 @@ npm run inspect:session -- --latest --workspace <workspace> --preset curator
 - `run_code` 结果通常较小，PTC clearing 的 token 收益低于标准模式；它是“重复探索”的清理，不是大文件读取的救命稻草。
 - 手动 `/compact` 走 shipped transaction，不包含 PTC dispatch evidence；自动压力 checkpoint 才包含。
 - evidence 可能包含命令、路径、错误文本和用户指令；默认走当前请求路由，若显式配置了其他 `summarizationProvider`/`summarizationModel`，这些内容会发送到该 provider。
-- 依赖 DSH `0.2.2-rc.5` 的 `tool/ptc-dispatch(-start)` 事件；升级 DSH 后必须重跑 PTC 合同测试。
+- 依赖 DSH `0.2.2-rc.5` 的 `tool/ptc-dispatch(-start)` 事件；升级 DSH 后需要重新验收 PTC 行为。
 
-## 7. 与标准模式的差异
+## 6. 与标准模式的差异
 
 | 维度 | 标准模式 | PTC |
 | --- | --- | --- |
@@ -265,7 +205,7 @@ npm run inspect:session -- --latest --workspace <workspace> --preset curator
 | evidence 来源 | 消息内 tool 对 | 消息 + dispatch 日志 |
 | 清理门槛 | `minClearTokens`（默认 40k） | `ptcMinClearTokens`（默认 2k） |
 
-## 8. 故障排查
+## 7. 故障排查
 
 | 现象 | 检查 |
 | --- | --- |

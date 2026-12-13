@@ -49,12 +49,11 @@ the form. The engine reads the override layer, not the resolved form value.
 
 ## Why these numbers (cache-first)
 
-An earlier local test observed the cost of rewriting too often: repeated prune
+Earlier measurements observed the cost of rewriting too often: repeated prune
 passes sharply reduced the provider cache hit rate. Those observations motivated
-the policy below, but the exact numbers were environment-specific and the
-original benchmark harness is not part of this repository. Treat the figures as
-historical guidance, not as a reproducible guarantee; measure on the actual
-route before tuning.
+the policy below, but the exact numbers were environment-specific. Treat the
+figures as historical guidance, not as a reproducible guarantee; measure on the
+actual route before tuning.
 
 The tuned policy therefore:
 
@@ -179,7 +178,7 @@ same sanitization and logs the guardrail once per changed combination.
 
 These values drive the pressure path. The base engine's model-switch compaction
 and overflow recovery keep the preset baseline captured when the engine was
-constructed, and the benchmark preset ignores the menu entirely.
+constructed.
 
 `modelPolicies` may override `thresholdRatio`, `headroomTokens`, `retainTokens`,
 `maxTokens`, and `summarizationProvider`/`summarizationModel` for one exact
@@ -249,8 +248,7 @@ pretending nothing is lost:
 ## How to use
 
 1. The bundle is installed in the `web` profile and adds the **整理模式**
-   agent preset (based on the shipped `ptc` preset) plus the **整理模式（测试）**
-   test preset.
+   agent preset (based on the shipped `ptc` preset).
 2. Open **Settings → General → Agent preset** and select **整理模式**.
 3. Start a new session. Existing sessions keep the preset they started with.
 
@@ -263,9 +261,8 @@ dispatch evidence block; automatic pressure checkpoints do.
 - Out-of-tree bundle code imports the shipped `@deepseek-ai/*` packages, so the
   installed bundle carries a `node_modules/@deepseek-ai` junction to the
   installation. Create it in the **installed profile copy** with
-  `node <profile>/node_modules/@local/dsh-context-curator/scripts/link-host.mjs`
-  (or use `npm run verify:pack` before install, and `npm run verify:install`
-  after). Keep that junction inside the bundle only. Do **not** add a second
+  `node <profile>/node_modules/@local/dsh-context-curator/scripts/link-host.mjs`.
+  Keep that junction inside the bundle only. Do **not** add a second
   one under `<profile>/node_modules`: it makes the host load its own packages
   through the profile path, so their sibling dependencies (`koffi`, `zod`, …)
   can no longer be resolved and every subprocess tool fails with
@@ -275,19 +272,16 @@ dispatch evidence block; automatic pressure checkpoints do.
   pin.
 - The `整理模式` preset is a copy of the shipped `ptc` preset with this
   bundle's compaction backend. After a DSH upgrade, compare it with the shipped
-  preset and re-install if the plugin list changed. The local test suite keeps the
-  drift check as a development check.
-- `curator-bench` is a test-only preset with a 65k trigger, used to force
-  compaction inside a short realistic coding session. Do not use it for daily
-  work.
+  preset and re-install if the plugin list changed. Preset-drift checks are kept
+  outside the published tree.
 
 ## Limits
 
 - Each checkpoint invalidates the prefix cache once; the hit rate recovers as
   the conversation continues, so longer cycles mean higher average hit rates.
 - The evidence sheet is deterministic and heuristic; the model still writes the
-  actual checkpoint. The historical cache/size measurements are not reproduced
-  by a shipped benchmark harness.
+  actual checkpoint. Historical cache/size measurements are guidance, not a
+  reproducible guarantee.
 - Clearing never tombstones a failed candidate, a result with non-text blocks,
   or a result shorter than `minResultChars`: error text stays available as
   evidence. It also does not let a failed/non-text later call supersede an
@@ -299,9 +293,6 @@ dispatch evidence block; automatic pressure checkpoints do.
   user directives. The default summarization route is the current request route;
   if `summarizationProvider`/`summarizationModel` names another provider, that
   content is sent there.
-- Use `npm run inspect:session -- --latest [--workspace <text>] [--preset <id>]`
-  to inspect a durable session log for checkpoints, prunes, focus snapshots, and
-  PTC dispatch counts.
 - The focus card is optional runtime context. If the deployment suppresses
   optional runtime context, the card and its resume block are omitted; the
   checkpoint and evidence behavior are unaffected.

@@ -5,13 +5,6 @@ It replaces the shipped `compaction-basic` backend inside one agent preset and
 adds a tail focus card, so long coding sessions keep their instructions,
 decisions, and recent work without rewriting history on every few turns.
 
-Version `0.2.5` adds one-click reset and JSON import/export to the live settings
-page, and corrects the settings guide's clearing pressure example. It keeps the
-0.2.4 pressure and packaging fixes: a route whose effective trigger is below the
-absolute ceiling compacts on time, standard and PTC clearing floors are
-independent, preset values remain until a user overrides a field, PTC evidence
-is isolated per session, and the pack/install path is reproducible.
-
 ## What it does
 
 1. **Measures** request pressure with `ctx.tokenMeter` before every step. Below
@@ -98,8 +91,7 @@ does not authorize clearing the other category.
 The policy was tuned after observing that rewriting too often is expensive:
 repeated prune passes dropped the provider cache-hit rate sharply. The numbers
 below describe one local measurement on a 1M-window route; they are **historical
-and environment-specific**, not a guarantee, and this repository does not ship
-the original benchmark harness.
+and environment-specific**, not a guarantee.
 
 - Below the checkpoint trigger `min(0.42 × window, pressure budget, 400k)` the
   checkpoint path writes nothing; when clearing is enabled it may act earlier at
@@ -142,8 +134,8 @@ evidence.js         evidence sheet for the summarizer (pure)
 summarize.js        evidence-backed summarization (with a MAX_TOKENS retry)
 focus.js            runtime focus card and post-checkpoint resume card
 focus-render.js     pure focus-card rendering
-cordis.patch.yml    preset declarations (curator, curator-bench)
-scripts/            host-package linker, session inspector, pack and verification helpers
+cordis.patch.yml    preset declaration (curator)
+scripts/           host-package linker and pack helper
 locale/ icon.svg docs/
 
 `docs/PTC-TUNING.md` is the PTC-specific behavior and parameter guide.
@@ -151,52 +143,30 @@ locale/ icon.svg docs/
 
 ## Install
 
-Build and verify the package, install it into a profile, then link the host
-packages **inside the installed copy**:
+Build the package, install it into a profile, then link the host packages
+**inside the installed copy**:
 
 ```powershell
 npm run pack
-npm run verify:pack
 dsh plugin --profile web add "file:$((Get-Location).Path)\dist\local-dsh-context-curator-0.2.5.tgz"
 node "$env:USERPROFILE\.dsh\profiles\web\node_modules\@local\dsh-context-curator\scripts\link-host.mjs"
-npm run verify:install
 ```
 
 The bundle imports the shipped `@deepseek-ai/*` packages at runtime. The link
 script finds the installation (or respects `DSH_HOST_PACKAGES` / `DSH_ROOT`) and
 creates `node_modules/@deepseek-ai` as a junction inside the installed bundle.
-Running it in the checkout only helps local tests; it does not travel inside the
-tarball. Do **not** add a host-package junction under the profile: it makes the
+Running it in the checkout only affects the checkout; it does not travel inside
+the tarball. Do **not** add a host-package junction under the profile: it makes the
 host load its own packages through the profile path, so their sibling
 dependencies (`koffi`, `zod`, …) can no longer be resolved and every subprocess
 tool fails with `Cannot find module 'koffi'`.
 
 Then select the **整理模式** preset in Settings → General → Agent preset and
-start a new session. The benchmark preset appears as **整理模式（测试）**.
+start a new session.
 
 The package pins `engines.dsh` to the verified `0.2.2-rc.5`. It uses private
 Harness contracts, so a Harness upgrade is an explicit re-validation step, not
 an automatic range upgrade.
-
-## Local development
-
-The test suite and changelog are part of this checkout; only runtime files,
-locale/icon assets, docs, scripts, and the changelog are packed. In the checkout:
-
-```powershell
-npm test
-npm run test:coverage
-npm run check:preset
-npm run verify:pack
-```
-
-`pretest` runs `scripts/link-host.mjs`; no manual junction knowledge is needed.
-`verify:pack` packs the tarball, installs it into a temporary prefix, links the
-host packages, and imports both package roots. `npm run verify:install` checks an
-installed profile's version, shipped-file hashes, host-package junction, profile
-dependency source, and pinned Harness version. Neither proves the running Host
-loaded the new module generation; `plugin_manager` reports that as
-`restart-required`.
 
 ## Notes
 
@@ -215,11 +185,10 @@ loaded the new module generation; `plugin_manager` reports that as
   the live settings form (trigger, target, retention, clearing, summary, focus
   card). Values apply without a DSH restart and drive the pressure path; the
   base engine's model-switch and overflow recovery keep the preset baseline.
-  The benchmark preset ignores them (`inheritSettings: false`). The page is
-  available in English and Chinese and includes per-field reset, reset-all,
-  JSON import/export (paste or file), and range validation. Imported values
-  apply immediately; unknown keys are ignored and invalid values are rejected
-  before any write.
+  The page is available in English and Chinese and includes per-field reset,
+  reset-all, JSON import/export (paste or file), and range validation. Imported
+  values apply immediately; unknown keys are ignored and invalid values are
+  rejected before any write.
 - `modelPolicies` entries can override `thresholdRatio`, `headroomTokens`,
   `retainTokens`, `maxTokens`, and the summarization pair for one exact
   provider/model on the pressure path. The pair is applied before the
@@ -228,12 +197,8 @@ loaded the new module generation; `plugin_manager` reports that as
   `@local/dsh-context-curator`: `dsh-client-modules` composes a package's browser
   half only for that specifier, so a subpath row would hide the settings page.
   The engine the presets mount is the `./engine` subpath.
-- `curator-bench` is a test-only preset with a 65k trigger used to force
-  compaction in a short session.
 - Manual `/compact` uses the shipped transaction directly, so its summary does
   not get the PTC dispatch evidence block; automatic pressure checkpoints do.
-- `npm run inspect:session -- --latest [--workspace <text>] [--preset <id>]`
-  prints compaction, prune, focus, and PTC counts for a durable session log.
 
 Private package, not published. See [`LICENSE`](LICENSE) for the MIT terms and
 the upstream preset attribution.

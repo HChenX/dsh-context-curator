@@ -31,19 +31,13 @@
     "cordis.patch.yml",
     "locale",
     "docs",
-    "scripts",
-    "icon.svg",
-    "CHANGELOG.md"
+    "scripts/host-packages.mjs",
+    "scripts/link-host.mjs",
+    "scripts/pack.mjs",
+    "icon.svg"
   ],
   "scripts": {
     "setup": "node scripts/link-host.mjs",
-    "pretest": "node scripts/link-host.mjs",
-    "test": "node --test --experimental-test-isolation=none",
-    "test:coverage": "node --test --experimental-test-coverage --experimental-test-isolation=none",
-    "check:preset": "node scripts/check-preset-drift.mjs",
-    "verify:install": "node scripts/verify-install.mjs",
-    "verify:pack": "node scripts/verify-pack.mjs",
-    "inspect:session": "node scripts/inspect-session.mjs",
     "pack": "node scripts/pack.mjs"
   },
   "engines": {

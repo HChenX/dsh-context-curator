@@ -53,10 +53,10 @@ and 2M windows, and troubleshooting live in
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `thresholdRatio` / `thresholdTokens` | `0.42` / `400000` | Effective trigger is the smaller of the ratio, the pressure budget, and the absolute ceiling; `0` (or `null`) means the ratio alone. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above that target, to avoid a checkpoint storm; the settings page reports both adjustments. |
+| `thresholdRatio` / `thresholdTokens` | `0.42` / `300000` | Effective trigger is the smaller of the ratio, the pressure budget, and the absolute ceiling; `0` (or `null`) means the ratio alone. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above that target, to avoid a checkpoint storm; the settings page reports both adjustments. |
 | `targetTokens` | `120000` | Desired post-checkpoint working set (also capped at half the trigger). |
 | `retainTokens` | `24000` | Recent tail kept verbatim, scaled down to a third of the trigger on small windows. |
-| `minShadowTokens` | `40000` | Never rewrite the surface for less, scaled down to half the trigger on small windows. |
+| `minShadowTokens` | `60000` | Never rewrite the surface for less, scaled down to half the trigger on small windows. A summary whose input is about as large as the tokens it frees is not worth its call, so a shallow candidate waits for a deeper cut. |
 | `retainToolResults` | `3` | Last N tool results kept whole, with a balanced cut. |
 | `clear.enabled` | `false` | Deterministic clearing between checkpoints; `clear.minClearTokens` floors standard clearing. |
 | `clear.ptcDuplicatePrograms` | `true` | PTC: clear older duplicate results of identical, successful read-only `run_code` programs. |
@@ -77,7 +77,7 @@ The page also provides **Reset all**, **Export JSON**, and **Import JSON**
 (paste or file). Import applies recognized fields immediately, ignores unknown
 fields, and reports type/range/option errors before writing anything. `Reset all`
 clears every user override and restores the schema defaults: window ratio
-`0.42` and absolute trigger `400000` tokens. Those are display defaults; fields
+`0.42` and absolute trigger `300000` tokens. Those are display defaults; fields
 still without an override continue to use the preset values.
 
 Settings are **explicit user overrides** layered over the preset row. A field
@@ -93,13 +93,22 @@ repeated prune passes dropped the provider cache-hit rate sharply. The numbers
 below describe one local measurement on a 1M-window route; they are **historical
 and environment-specific**, not a guarantee.
 
-- Below the checkpoint trigger `min(0.42 × window, pressure budget, 400k)` the
+- Below the checkpoint trigger `min(0.42 × window, pressure budget, 300k)` the
   checkpoint path writes nothing; when clearing is enabled it may act earlier at
-  `clearAtTokens`. On a 1M window this is roughly one checkpoint per 280k tokens
+  `clearAtTokens`. On a 1M window this is roughly one checkpoint per 240k tokens
   of growth.
 - It never runs a prune-only pass on the pressure path by default, so between
   checkpoints every request keeps its cached prefix (a model switch or an
   overflow recovery still runs the shipped pruner).
+- The trigger is an **absolute token ceiling, not a window fraction**: the ratio
+  only caps smaller windows. Anthropic's 1M guidance compacts near 400k tokens
+  and fires at about 367k to lower long-session cost, DeepSeek's cache-hit price
+  is about 2% of a miss, and the measured cost curve is flat between roughly 250k
+  and 400k. 300k sits inside that flat region, trades about three percent of cost
+  for a noticeably shorter context, and stays above the 250k floor where quality
+  evidence stops supporting further cuts. There is no published quality-optimal
+  percentage; degradation is continuous (Chroma *context rot*, RULER, *Lost in
+  the Middle*), so treat this as a cost/quality setting, not a cliff.
 - The target is 120k so the post-checkpoint context is small enough that the
   one re-prefill is cheap.
 - The last 24k tokens stay verbatim and the latest user message is never
@@ -115,7 +124,7 @@ instruction and evidence sheet are the only novel input.
 
 When junk growth matters more than cache stability, enable clearing with
 `clear.enabled: true` and keep `clearAtTokens` close to the trigger (for
-example 350k) so at most one extra pass lands per cycle.
+example 220k) so at most one extra pass lands per cycle.
 
 ## Layout
 

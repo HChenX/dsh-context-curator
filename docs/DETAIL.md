@@ -24,14 +24,14 @@ a tail focus card. This document is the behavior contract for version `0.3.0`.
 | Knob | Default | Meaning |
 |---|---|---|
 | `thresholdRatio` | `0.42` | Window fraction ceiling for the trigger. |
-| `thresholdTokens` | `400000` | Absolute working-set ceiling; the effective trigger is the smaller of the ratio, the pressure budget, and this ceiling. Set `null` in a preset or `0` from the settings page for pure ratio behavior. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above the target, and reports the adjustment. |
+| `thresholdTokens` | `300000` | Absolute working-set ceiling; the effective trigger is the smaller of the ratio, the pressure budget, and this ceiling. Set `null` in a preset or `0` from the settings page for pure ratio behavior. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above the target, and reports the adjustment. |
 | `targetTokens` | `120000` | Post-checkpoint pressure target (also capped at half the trigger). The checkpoint loop stops once pressure is below the trigger, so reaching this target is not mandatory when one cut is enough. |
 | `retainTokens` | `24000` | Recent tail kept verbatim; clamped to a third of the resolved trigger on small windows. |
 | `retainToolResults` | `3` | The last N tool results are kept whole, even when the token tail is smaller. |
-| `minShadowTokens` | `40000` | Never rewrite the surface for less than this; clamped to half the resolved trigger on small windows. |
+| `minShadowTokens` | `60000` | Never rewrite the surface for less than this; clamped to half the resolved trigger on small windows. A summary whose input is about as large as the tokens it frees is not worth its call. |
 | `clear.enabled` | `false` | Deterministic stale-result clearing between checkpoints. |
 | `clear.minClearTokens` | `40000` | Estimated token saving a standard clearing pass must reach before it writes anything. |
-| `clear.clearAtTokens` | `300000` | Pressure at which clearing starts, when enabled. This is also the earliest pressure at which the pressure path acts at all; checkpoints still wait for the trigger. |
+| `clear.clearAtTokens` | `220000` | Pressure at which clearing starts, when enabled. This is also the earliest pressure at which the pressure path acts at all; checkpoints still wait for the trigger. |
 | `summary.mode` | `curator` | `curator`, `augment` (base summary + evidence), or `basic`. |
 | `summary.language` | `auto` | Follow the dominant language of the user's messages. |
 | `protectLastUserMessage` | `true` | Keep the latest user message out of a replaced span when that still leaves a useful span; otherwise the summary carries it verbatim. |
@@ -58,7 +58,7 @@ actual route before tuning.
 The tuned policy therefore:
 
 - writes nothing on the checkpoint path below `min(0.42 × window, pressure
-  budget, 400k)`; on a 1M window that is one checkpoint per ~280k tokens of
+  budget, 300k)`; on a 1M window that is one checkpoint per ~240k tokens of
   growth instead of every ~120k (clearing, when enabled, may act earlier at
   `clearAtTokens`);
 - never runs a prune-only pass on the pressure path by default, so between
@@ -207,8 +207,8 @@ pretending nothing is lost:
 - The summary's evidence sheet already carries verbatim user directives, the
   file ledger, commands, and error strings, so the contract survives even when
   file bodies do not.
-- In the production preset the trigger is 400k and the post-checkpoint target
-  is 120k, leaving ~280k of headroom: a re-read after a checkpoint cannot
+- In the production preset the trigger is 300k and the post-checkpoint target
+  is 120k, leaving ~180k of headroom: a re-read after a checkpoint cannot
   immediately trigger another one.
 - Manual `/compact` keeps the shipped behaviour (a deep cut that keeps only the
   last unit); `retainToolResults` and `protectLastUserMessage` apply to the

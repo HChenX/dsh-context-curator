@@ -122,12 +122,12 @@ PTC 下 token meter 仍然只测量模型真正看到的 surface；内部 dispat
 | 参数 | 建议 |
 | --- | --- |
 | `thresholdRatio` | `0.42` |
-| `thresholdTokens` | `400000` |
+| `thresholdTokens` | `300000` |
 | `targetTokens` | `120000` |
 | `retainTokens` | `24000` |
 | `retainToolResults` | `3` |
 | `headroomTokens` | `32768` |
-| `minShadowTokens` | `40000` |
+| `minShadowTokens` | `60000` |
 | `maxTokens` | `16384` |
 | `maxRounds` | `3` |
 | `clear.enabled` | `false`（按需开启） |
@@ -152,6 +152,7 @@ PTC 下 token meter 仍然只测量模型真正看到的 surface；内部 dispat
 - 触发阈值不要超过窗口的 60%；
 - `targetTokens` 约为 `thresholdTokens` 的 25%–30%；
 - `retainTokens` 必须低于 `targetTokens`；
+- `minShadowTokens` 约为 `thresholdTokens` 的 15%–20%：一次检查点的摘要输入如果和它释放的 token 差不多，就不值得这次调用；
 - PTC 的 `run_code` 结果通常较小，不要为了“读文件多”而频繁 checkpoint；
 - 只有重复探索明显、`run_code` 结果开始堆积时才开 clearing。
 
@@ -159,7 +160,7 @@ PTC 下 token meter 仍然只测量模型真正看到的 surface；内部 dispat
 
 保持现有两个 PTC presets：
 
-- `整理模式 / Curator`：生产，400k 绝对阈值，`clear.enabled=false`。
+- `整理模式 / Curator`：生产，300k 绝对阈值，`clear.enabled=false`。
 
 PTC 专属参数通过默认值生效；用户只在设置页按需开启：
 

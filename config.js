@@ -15,13 +15,16 @@ export const POLL_TOOLS = Object.freeze(['job_output', 'job_list', 'schedule_lis
 /** Absolute defaults; the preset may override any of them. */
 export const DEFAULTS = Object.freeze({
   thresholdRatio: 0.42,
-  thresholdTokens: 400_000,
+  thresholdTokens: 300_000,
   targetTokens: 120_000,
   retainTokens: 24_000,
   // Keep the last N tool results whole, even when the token tail is smaller.
   retainToolResults: 3,
   headroomTokens: 32_768,
-  minShadowTokens: 40_000,
+  // A checkpoint must reclaim a real share of the trigger. Below this, the
+  // summary call costs about as much as the tokens it frees (measured on a
+  // shallow 41k reclaim), so the range is left for the next, deeper cut.
+  minShadowTokens: 60_000,
   maxRounds: 3,
   keepCurrentTurn: false,
   protectLastUserMessage: true,
@@ -39,7 +42,7 @@ export const DEFAULTS = Object.freeze({
     // and a 5-pass prune cycle measured 99% -> 70% cache hits. Enable it only
     // when junk growth matters more than cache stability.
     enabled: false,
-    clearAtTokens: 300_000,
+    clearAtTokens: 220_000,
     minClearTokens: 40_000,
     minResultChars: 200,
     maxReplacementsPerPass: 40,

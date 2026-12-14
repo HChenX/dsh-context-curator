@@ -39,7 +39,7 @@ export class CuratorSettings extends Service {
   static Config = z.object({
     thresholdRatio: z.number().min(0.1).max(0.95).default(0.42)
       .description('Fraction of the model window that triggers compaction (0.1–0.95).').volatile(),
-    thresholdTokens: z.number().min(0).max(10_000_000).default(400000)
+    thresholdTokens: z.number().min(0).max(10_000_000).default(300000)
       .description('Absolute trigger ceiling in tokens; 0 disables the ceiling.').volatile(),
     targetTokens: z.number().min(2000).max(10_000_000).default(120000)
       .description('Working set to compact down to, in tokens.').volatile(),
@@ -51,11 +51,11 @@ export class CuratorSettings extends Service {
       .description('Completion reserve subtracted before compaction.').volatile(),
     maxTokens: z.number().min(1024).max(100_000).default(16384)
       .description('Summary output cap in tokens.').volatile(),
-    minShadowTokens: z.number().min(0).max(10_000_000).default(40000)
+    minShadowTokens: z.number().min(0).max(10_000_000).default(60000)
       .description('Smallest span worth rewriting, in tokens; scaled down on small windows.').volatile(),
     clearEnabled: z.boolean().default(false)
       .description('Deterministically clear stale tool results before checkpointing.').volatile(),
-    clearAtTokens: z.number().min(0).max(10_000_000).default(300000)
+    clearAtTokens: z.number().min(0).max(10_000_000).default(220000)
       .description('Pressure at which clearing starts, when enabled.').volatile(),
     minClearTokens: z.number().min(0).max(10_000_000).default(40000)
       .description('Smallest estimated token saving worth a clearing pass.').volatile(),

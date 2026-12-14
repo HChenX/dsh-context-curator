@@ -101,12 +101,12 @@
                 name: '@local/dsh-context-curator/engine'
                 config:
                   thresholdRatio: 0.42
-                  thresholdTokens: 400000
+                  thresholdTokens: 300000
                   targetTokens: 120000
                   retainTokens: 24000
                   retainToolResults: 3
                   headroomTokens: 32768
-                  minShadowTokens: 40000
+                  minShadowTokens: 60000
                   maxRounds: 3
                   protectLastUserMessage: true
                   keepCurrentTurn: false
@@ -115,7 +115,7 @@
                   maxOverflowRetries: 1
                   clear:
                     enabled: false
-                    clearAtTokens: 300000
+                    clearAtTokens: 220000
                     minClearTokens: 40000
                     minResultChars: 200
                     ptcDuplicatePrograms: true

@@ -12,14 +12,6 @@ export const READ_ONLY_TOOLS = Object.freeze(['read', 'grep', 'glob'])
 /** Tool names whose later output supersedes every earlier output. */
 export const POLL_TOOLS = Object.freeze(['job_output', 'job_list', 'schedule_list', 'schedule_view'])
 
-/**
- * Window fraction the shipped backend uses for its own model-switch and
- * overflow-recovery paths. The curator's pressure trigger is the absolute
- * `thresholdTokens`; this ratio only prices history for a switch to another
- * window, so it is not a second, competing trigger.
- */
-export const MODEL_SWITCH_RATIO = 0.42
-
 /** Absolute defaults; the preset may override any of them. */
 export const DEFAULTS = Object.freeze({
   thresholdTokens: 300_000,
@@ -321,13 +313,15 @@ export function deepFreeze(value) {
 /**
  * Project the resolved configuration onto the base engine's accepted keys.
  * The base validates unknown keys and rejects retainRatio together with
- * retainTokens, so only the absolute retention form is passed.
+ * retainTokens, so only the absolute retention form is passed. No
+ * `thresholdRatio` is passed either: the curator's trigger is the absolute
+ * `thresholdTokens`, and the base's own model-switch recovery keeps the
+ * shipped default rather than a second policy number.
  * @param config - resolved curator configuration.
  * @returns the exact `BasicCompactionConfig` subset.
  */
 export function toBaseConfig(config) {
   return {
-    thresholdRatio: MODEL_SWITCH_RATIO,
     headroomTokens: config.headroomTokens,
     retainTokens: config.retainTokens,
     maxTokens: config.maxTokens,

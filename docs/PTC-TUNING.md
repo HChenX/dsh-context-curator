@@ -191,7 +191,7 @@ PTC 清理门槛 = 2000
 - `run_code` 结果通常较小，PTC clearing 的 token 收益低于标准模式；它是“重复探索”的清理，不是大文件读取的救命稻草。
 - 手动 `/compact` 走 shipped transaction，不包含 PTC dispatch evidence；自动压力 checkpoint 才包含。
 - evidence 可能包含命令、路径、错误文本和用户指令；默认走当前请求路由，若显式配置了其他 `summarizationProvider`/`summarizationModel`，这些内容会发送到该 provider。
-- 依赖 DSH `0.2.2-rc.5` 的 `tool/ptc-dispatch(-start)` 事件；升级 DSH 后需要重新验收 PTC 行为。
+- 依赖 DSH `0.3.0-rc.1` 的 `tool/ptc-dispatch(-start)` 事件；升级 DSH 后需要重新验收 PTC 行为。
 
 ## 6. 与标准模式的差异
 

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-context-curator",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -31,17 +31,14 @@
     "cordis.patch.yml",
     "locale",
     "docs",
-    "scripts/host-packages.mjs",
-    "scripts/link-host.mjs",
     "scripts/pack.mjs",
     "icon.svg"
   ],
   "scripts": {
-    "setup": "node scripts/link-host.mjs",
     "pack": "node scripts/pack.mjs"
   },
   "engines": {
-    "dsh": "=0.2.2-rc.5"
+    "dsh": "^0.3.0-rc.1"
   },
   "dsh": {
     "bundle": {

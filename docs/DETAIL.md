@@ -2,7 +2,7 @@
 
 Cache-first, tiered context management for DeepSeek Harness. It replaces the
 shipped `compaction-basic` backend inside one agent preset (`curator`) and adds
-a tail focus card. This document is the behavior contract for version `0.2.5`.
+a tail focus card. This document is the behavior contract for version `0.3.0`.
 
 ## What it does
 
@@ -262,22 +262,27 @@ dispatch evidence block; automatic pressure checkpoints do.
 
 ## Deployment notes for this installation
 
-- Out-of-tree bundle code imports the shipped `@deepseek-ai/*` packages, so the
-  installed bundle carries a `node_modules/@deepseek-ai` junction to the
-  installation. Create it in the **installed profile copy** with
-  `node <profile>/node_modules/@local/dsh-context-curator/scripts/link-host.mjs`.
-  Keep that junction inside the bundle only. Do **not** add a second
-  one under `<profile>/node_modules`: it makes the host load its own packages
-  through the profile path, so their sibling dependencies (`koffi`, `zod`, …)
-  can no longer be resolved and every subprocess tool fails with
-  `Cannot find module 'koffi'`.
-- `engines.dsh` is pinned to the reviewed `0.2.2-rc.5`. The plugin uses private
-  Harness contracts; validate a Harness upgrade explicitly before widening the
-  pin.
+- Out-of-tree bundle code imports the shipped `@deepseek-ai/*` packages at
+  runtime. Since DSH 0.3 the profile module resolver answers those bare imports
+  from the dsh installation for every profile-installed package, so the bundle
+  needs no `node_modules/@deepseek-ai` junction. Do **not** add one inside the
+  installed copy (or under `<profile>/node_modules`): a physical copy shadows the
+  resolver's mapping, the host then loads its own packages through the profile
+  path, and their sibling dependencies (`koffi`, `zod`, …) can no longer be
+  resolved, so every subprocess tool fails with `Cannot find module 'koffi'`.
+- Install a packed tarball, not a directory: a directory install is a link to the
+  checkout, so DSH reads and rewrites the working tree, and removing or replacing
+  that dependency can delete it.
+- `engines.dsh` is `^0.3.0-rc.1`, the range the plugin was validated against. The
+  plugin uses private Harness contracts; validate a Harness upgrade explicitly
+  and raise the range before moving to 0.4.
 - The `整理模式` preset is a copy of the shipped `ptc` preset with this
-  bundle's compaction backend. After a DSH upgrade, compare it with the shipped
-  preset and re-install if the plugin list changed. Preset-drift checks are kept
-  outside the published tree.
+  bundle's compaction backend, re-synced on each DSH upgrade. 0.3 renamed the PTC
+  executor row to `@deepseek-ai/dsh-tool-registry-ptc`, renamed the Office row to
+  `@deepseek-ai/dsh-tool-document`, and added the bundled skill directory to
+  `skill-filesystem`; `tool-fs.applyPatch: false` and the disabled plugin-manager
+  rows remain curator-only choices. Preset-drift checks are kept outside the
+  published tree.
 
 ## Limits
 

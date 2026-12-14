@@ -135,7 +135,7 @@ summarize.js        evidence-backed summarization (with a MAX_TOKENS retry)
 focus.js            runtime focus card and post-checkpoint resume card
 focus-render.js     pure focus-card rendering
 cordis.patch.yml    preset declaration (curator)
-scripts/           host-package linker and pack helper
+scripts/pack.mjs    tarball helper (npm run pack)
 locale/ icon.svg docs/
 
 `docs/PTC-TUNING.md` is the PTC-specific behavior and parameter guide.
@@ -143,30 +143,40 @@ locale/ icon.svg docs/
 
 ## Install
 
-Build the package, install it into a profile, then link the host packages
-**inside the installed copy**:
+Install a **packed copy**, never a link. Build the tarball, keep it somewhere
+stable, and add that file to the profile:
 
 ```powershell
+$profile = "$env:USERPROFILE\.dsh\profiles\desktop"
 npm run pack
-dsh plugin --profile web add "file:$((Get-Location).Path)\dist\local-dsh-context-curator-0.2.5.tgz"
-node "$env:USERPROFILE\.dsh\profiles\web\node_modules\@local\dsh-context-curator\scripts\link-host.mjs"
+New-Item -ItemType Directory -Force "$profile\vendor" | Out-Null
+Copy-Item .\dist\local-dsh-context-curator-0.3.0.tgz "$profile\vendor\"
+dsh plugin --profile desktop add "file:$profile\vendor\local-dsh-context-curator-0.3.0.tgz"
 ```
 
-The bundle imports the shipped `@deepseek-ai/*` packages at runtime. The link
-script finds the installation (or respects `DSH_HOST_PACKAGES` / `DSH_ROOT`) and
-creates `node_modules/@deepseek-ai` as a junction inside the installed bundle.
-Running it in the checkout only affects the checkout; it does not travel inside
-the tarball. Do **not** add a host-package junction under the profile: it makes the
-host load its own packages through the profile path, so their sibling
-dependencies (`koffi`, `zod`, …) can no longer be resolved and every subprocess
-tool fails with `Cannot find module 'koffi'`.
+The same file can be added from **Plugins → Add plugin**. After a change to the
+bundle, remove the old dependency (`dsh plugin --profile desktop remove
+@local/dsh-context-curator`), rebuild, and add the new tarball; a changed
+`engines.dsh` or a new row only takes effect from a fresh composition.
+
+Do **not** install the checkout itself (`dsh plugin add <directory>`, `file:<directory>`,
+or `link:`) and do not create a host-package junction. A directory install is a
+symlink to this checkout, so DSH reads and rewrites the working tree (its
+documented `files` filtering does not apply to a linked directory), and removing
+or replacing that dependency can take the checkout with it. A tarball install is a
+real copy under the profile, so the working tree stays untouched.
+
+Since DSH 0.3 the profile module resolver answers a profile-installed package's
+bare `@deepseek-ai/*` imports from the dsh installation itself, so the bundle needs
+no `node_modules/@deepseek-ai` junction. Adding one back would shadow that mapping
+with a second physical copy of cordis and the shared host packages.
 
 Then select the **整理模式** preset in Settings → General → Agent preset and
 start a new session.
 
-The package pins `engines.dsh` to the verified `0.2.2-rc.5`. It uses private
-Harness contracts, so a Harness upgrade is an explicit re-validation step, not
-an automatic range upgrade.
+The package declares `engines.dsh` as `^0.3.0-rc.1`: it is validated against DSH
+0.3.0-rc.1 and accepts later 0.3 releases. It uses private Harness contracts, so
+re-validate (and raise or narrow the range) before moving to 0.4.
 
 ## Notes
 
@@ -179,8 +189,12 @@ an automatic range upgrade.
   different provider, that content is sent to that provider; keep the default
   route or review the data flow before switching.
 - The `整理模式` preset is a copy of the shipped `ptc` preset with this
-  bundle's compaction backend. After a DSH upgrade, compare the plugin list and
-  reinstall if it changed.
+  bundle's compaction backend. It is re-synced with the shipped preset on every
+  DSH upgrade: 0.3 renamed the PTC executor row to `@deepseek-ai/dsh-tool-registry-ptc`,
+  renamed the Office row to `@deepseek-ai/dsh-tool-document`, and added the
+  bundled skill directory to `skill-filesystem`. Two curator-only choices stay:
+  `tool-fs.applyPatch: false` (no `apply_patch` tool in the curator presets) and
+  `tool-plugin-manager`/`tool-plugin-market` disabled.
 - **Plugins → 上下文管理员 → `curator-settings` row → configure control** opens
   the live settings form (trigger, target, retention, clearing, summary, focus
   card). Values apply without a DSH restart and drive the pressure path; the

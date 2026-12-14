@@ -18,16 +18,16 @@
  *
  * `dsh-client-modules` attaches this file to the Loader row whose specifier is
  * the bare package name, so the bundle patch must keep the `curator-settings`
- * row on `@local/dsh-context-curator` itself.
+ * row on `@hchenx/dsh-context-curator` itself.
  */
 window.__ModuleLoader__.load({
-  id: '@local/dsh-context-curator',
+  id: '@hchenx/dsh-context-curator',
   factory(require) {
     const React = require('react')
     const h = React.createElement
 
     /** `<package name>#<row id>`, the key the Plugins page dispatches. */
-    const ROW_KEY = '@local/dsh-context-curator#curator-settings'
+    const ROW_KEY = '@hchenx/dsh-context-curator#curator-settings'
     /** Settings namespace of that row: its Loader entry id. */
     const NAMESPACE = 'curator-settings'
     /** Client locale namespace owned by this bundle. */

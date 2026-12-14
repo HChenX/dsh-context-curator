@@ -159,13 +159,13 @@ stable, and add that file to the profile:
 $profile = "$env:USERPROFILE\.dsh\profiles\desktop"
 npm run pack
 New-Item -ItemType Directory -Force "$profile\vendor" | Out-Null
-Copy-Item .\dist\local-dsh-context-curator-0.3.0.tgz "$profile\vendor\"
-dsh plugin --profile desktop add "file:$profile\vendor\local-dsh-context-curator-0.3.0.tgz"
+Copy-Item .\dist\hchenx-dsh-context-curator-0.3.0.tgz "$profile\vendor\"
+dsh plugin --profile desktop add "file:$profile\vendor\hchenx-dsh-context-curator-0.3.0.tgz"
 ```
 
 The same file can be added from **Plugins → Add plugin**. After a change to the
 bundle, remove the old dependency (`dsh plugin --profile desktop remove
-@local/dsh-context-curator`), rebuild, and add the new tarball; a changed
+@hchenx/dsh-context-curator`), rebuild, and add the new tarball; a changed
 `engines.dsh` or a new row only takes effect from a fresh composition.
 
 Do **not** install the checkout itself (`dsh plugin add <directory>`, `file:<directory>`,
@@ -217,7 +217,7 @@ re-validate (and raise or narrow the range) before moving to 0.4.
   provider/model on the pressure path. The pair is applied before the
   summarization route is selected, including in `curator` mode.
 - The `curator-settings` row must keep the bare package name
-  `@local/dsh-context-curator`: `dsh-client-modules` composes a package's browser
+  `@hchenx/dsh-context-curator`: `dsh-client-modules` composes a package's browser
   half only for that specifier, so a subpath row would hide the settings page.
   The engine the presets mount is the `./engine` subpath.
 - Manual `/compact` uses the shipped transaction directly, so its summary does

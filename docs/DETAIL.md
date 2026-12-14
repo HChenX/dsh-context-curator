@@ -118,16 +118,16 @@ The PTC-specific parameter recommendations and the safety matrix live in
 ## Settings page
 
 The bundle declares a profile-level `curator-settings` row on the bare package
-name `@local/dsh-context-curator`, and its browser half registers a
+name `@hchenx/dsh-context-curator`, and its browser half registers a
 `plugins.row.config` page for the key
-`@local/dsh-context-curator#curator-settings`. Open **Plugins**, select the
+`@hchenx/dsh-context-curator#curator-settings`. Open **Plugins**, select the
 **Context Curator** bundle, click the configure control on the
 `curator-settings` row, and the page renders the form bound to the row's
 `curator-settings` settings namespace.
 
 The row keeps the bare package name on purpose: `dsh-client-modules` composes a
 package's browser half only for the Loader row whose specifier is the package
-root, so a subpath row such as `@local/dsh-context-curator/settings` would run
+root, so a subpath row such as `@hchenx/dsh-context-curator/settings` would run
 the Host half while its settings page never loads. The compaction engine, which
 the presets mount, is the `./engine` subpath instead.
 

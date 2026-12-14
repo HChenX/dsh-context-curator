@@ -1,6 +1,6 @@
 # PTC 模式专项调优
 
-本文描述 `@local/dsh-context-curator` 在 **PTC（Programmatic Tool Calling，`run_code`）** 模式下的功能、逻辑与参数取舍。插件仍然以 PTC 为第一目标，不把标准模式的直连工具假设带进 PTC。
+本文描述 `@hchenx/dsh-context-curator` 在 **PTC（Programmatic Tool Calling，`run_code`）** 模式下的功能、逻辑与参数取舍。插件仍然以 PTC 为第一目标，不把标准模式的直连工具假设带进 PTC。
 
 ## 1. PTC 的执行模型
 

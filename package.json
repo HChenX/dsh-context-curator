@@ -1,9 +1,24 @@
 {
   "name": "@local/dsh-context-curator",
   "version": "0.3.0",
-  "private": true,
   "type": "module",
   "license": "MIT",
+  "author": "HChenX <HChen_LXi@outlook.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HChenX/dsh-context-curator.git"
+  },
+  "homepage": "https://github.com/HChenX/dsh-context-curator#readme",
+  "bugs": {
+    "url": "https://github.com/HChenX/dsh-context-curator/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "context",
+    "compaction"
+  ],
   "description": "Tiered context curation for DeepSeek Harness: deterministic tool-result clearing, evidence-backed checkpoints, and a tail focus card.",
   "exports": {
     ".": "./index.js",
@@ -32,7 +47,8 @@
     "locale",
     "docs",
     "scripts/pack.mjs",
-    "icon.svg"
+    "icon.svg",
+    "NOTICE"
   ],
   "scripts": {
     "pack": "node scripts/pack.mjs"

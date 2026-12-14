@@ -223,5 +223,19 @@ re-validate (and raise or narrow the range) before moving to 0.4.
 - Manual `/compact` uses the shipped transaction directly, so its summary does
   not get the PTC dispatch evidence block; automatic pressure checkpoints do.
 
-Private package, not published. See [`LICENSE`](LICENSE) for the MIT terms and
-the upstream preset attribution.
+## License
+
+[MIT](LICENSE) © 2026 HChenX.
+
+Repository: <https://github.com/HChenX/dsh-context-curator>
+
+The agent-preset composition in `cordis.patch.yml` is derived from the DeepSeek
+Harness `ptc` preset, which is distributed under the MIT license by the
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) project; the
+upstream attribution lives in [`NOTICE`](NOTICE). The curator engine, the
+settings page, the focus card, and this documentation are original additions.
+
+Issues and pull requests are welcome at the repository above. The bundle imports
+private `@deepseek-ai/*` contracts, so a DSH upgrade is an explicit
+re-validation step: check the plugin against the new release and update
+`engines.dsh` before widening the range.

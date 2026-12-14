@@ -1,0 +1,10 @@
+Context curator
+Copyright (c) 2026 HChenX
+
+This project ships an agent-preset composition derived from the DeepSeek
+Harness `ptc` preset, which the DeepSeek Harness project distributes under the
+MIT license (https://github.com/deepseek-ai/deepseek-harness).
+
+The derived composition in `cordis.patch.yml` keeps that attribution. The
+curator engine, the settings page, the focus card, and the documentation are
+original additions of this project.

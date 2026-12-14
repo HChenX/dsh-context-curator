@@ -42,9 +42,6 @@ window.__ModuleLoader__.load({
     })
 
     const FIELDS = [
-      field('section.trigger', 'thresholdRatio', 'number', {
-        step: 0.01, min: 0.1, max: 0.95, hintKey: 'field.thresholdRatio.hint',
-      }),
       field('section.trigger', 'thresholdTokens', 'number', {
         min: 0, max: 10_000_000, hintKey: 'field.thresholdTokens.hint',
       }),
@@ -58,9 +55,17 @@ window.__ModuleLoader__.load({
       field('section.compaction', 'minShadowTokens', 'number', {
         min: 0, max: 10_000_000, hintKey: 'field.minShadowTokens.hint',
       }),
+      field('section.compaction', 'maxRounds', 'number', {
+        min: 1, max: 10, hintKey: 'field.maxRounds.hint',
+      }),
+      field('section.compaction', 'auto', 'boolean', { hintKey: 'field.auto.hint' }),
       field('section.clear', 'clearEnabled', 'boolean', { hintKey: 'field.clearEnabled.hint' }),
       field('section.clear', 'clearAtTokens', 'number', { min: 0, max: 10_000_000 }),
       field('section.clear', 'minClearTokens', 'number', { min: 0, max: 10_000_000 }),
+      field('section.clear', 'maxReplacementsPerPass', 'number', { min: 0, max: 200 }),
+      field('section.clear', 'clearStaleRead', 'boolean'),
+      field('section.clear', 'clearDuplicateCalls', 'boolean'),
+      field('section.clear', 'clearStalePolls', 'boolean'),
       field('section.clear', 'ptcDuplicatePrograms', 'boolean'),
       field('section.clear', 'ptcMinClearTokens', 'number', { min: 0, max: 10_000_000 }),
       field('section.clear', 'minResultChars', 'number', { min: 0, max: 10_000_000 }),
@@ -77,6 +82,12 @@ window.__ModuleLoader__.load({
           ['zh', 'option.summaryLanguage.zh'],
           ['en', 'option.summaryLanguage.en'],
         ],
+      }),
+      field('section.summary', 'summarizationProvider', 'text', {
+        maxLength: 120, hintKey: 'field.summarizationProvider.hint',
+      }),
+      field('section.summary', 'summarizationModel', 'text', {
+        maxLength: 120, hintKey: 'field.summarizationModel.hint',
       }),
       field('section.summary', 'evidenceMaxTokens', 'number', { min: 0, max: 100_000 }),
       field('section.summary', 'includeFileLedger', 'boolean'),
@@ -108,7 +119,7 @@ window.__ModuleLoader__.load({
       'exportFallback': 'JSON is in the import box; copy it from there.',
       'importJson': 'Import JSON',
       'importHint': 'Paste exported JSON or choose a .json file. Recognized fields apply immediately; unknown fields are ignored.',
-      'importPlaceholder': '{ "values": { "thresholdRatio": 0.42 } }',
+      'importPlaceholder': '{ "values": { "thresholdTokens": 300000 } }',
       'chooseFile': 'Choose file',
       'applyImport': 'Apply import',
       'importDone': 'Applied {count} setting(s); changes are live.',
@@ -128,10 +139,8 @@ window.__ModuleLoader__.load({
       'section.summary': 'Summary',
       'section.focus': 'Focus card',
       'section.protection': 'Protection',
-      'field.thresholdRatio.label': 'Window trigger ratio',
-      'field.thresholdRatio.hint': '0.1–0.95; the smaller of this ratio and the absolute ceiling',
-      'field.thresholdTokens.label': 'Absolute trigger (tokens)',
-      'field.thresholdTokens.hint': '0 disables the absolute ceiling',
+      'field.thresholdTokens.label': 'Trigger (tokens)',
+      'field.thresholdTokens.hint': '0 compacts only at the window budget (window minus output reserve and headroom)',
       'field.targetTokens.label': 'Post-checkpoint target (tokens)',
       'field.retainTokens.label': 'Verbatim tail (tokens)',
       'field.retainToolResults.label': 'Tool results kept whole',
@@ -140,16 +149,29 @@ window.__ModuleLoader__.load({
       'field.maxTokens.hint': 'Curator summary mode only',
       'field.minShadowTokens.label': 'Smallest span to compact (tokens)',
       'field.minShadowTokens.hint': 'Scaled down automatically on small windows',
+      'field.maxRounds.label': 'Checkpoints per pressure check',
+      'field.maxRounds.hint': '1–10; anything above the first leaves the rest to the next step',
+      'field.auto.label': 'Automatic compaction',
+      'field.auto.hint': 'Off leaves only the manual /compact command',
       'field.clearEnabled.label': 'Clear stale tool results',
       'field.clearEnabled.hint': 'Each clearing pass invalidates the prefix cache once',
       'field.clearAtTokens.label': 'Clearing start pressure (tokens)',
       'field.minClearTokens.label': 'Minimum clearing saving (tokens)',
+      'field.maxReplacementsPerPass.label': 'Most replacements per pass',
+      'field.maxReplacementsPerPass.hint': '0 disables clearing',
+      'field.clearStaleRead.label': 'Clear superseded reads',
+      'field.clearDuplicateCalls.label': 'Clear duplicate read-only calls',
+      'field.clearStalePolls.label': 'Clear outdated polls',
       'field.ptcDuplicatePrograms.label': 'Clear duplicate read-only PTC programs',
       'field.ptcDuplicatePrograms.hint': 'Only older results of identical successful read-only run_code programs',
       'field.ptcMinClearTokens.label': 'PTC clearing saving floor (tokens)',
       'field.minResultChars.label': 'Shortest result to clear (characters)',
       'field.summaryMode.label': 'Summary mode',
       'field.summaryLanguage.label': 'Summary language',
+      'field.summarizationProvider.label': 'Summary provider',
+      'field.summarizationProvider.hint': 'Empty uses the routed provider; a different one receives the evidence sheet',
+      'field.summarizationModel.label': 'Summary model',
+      'field.summarizationModel.hint': 'Empty uses the routed model',
       'field.evidenceMaxTokens.label': 'Evidence budget (tokens)',
       'field.includeFileLedger.label': 'Include the file ledger in evidence',
       'field.includePtcEvidence.label': 'Include PTC dispatch facts in evidence',
@@ -194,7 +216,7 @@ window.__ModuleLoader__.load({
       'exportFallback': 'JSON 已放入导入框，可从那里复制保存。',
       'importJson': '导入 JSON',
       'importHint': '粘贴导出的 JSON，或选择 .json 文件。识别到的字段立即生效；未知字段会被忽略。',
-      'importPlaceholder': '{ "values": { "thresholdRatio": 0.42 } }',
+      'importPlaceholder': '{ "values": { "thresholdTokens": 300000 } }',
       'chooseFile': '选择文件',
       'applyImport': '应用导入',
       'importDone': '已导入 {count} 项设置，立即生效。',
@@ -214,10 +236,8 @@ window.__ModuleLoader__.load({
       'section.summary': '摘要',
       'section.focus': '焦点卡',
       'section.protection': '保护',
-      'field.thresholdRatio.label': '窗口触发比例',
-      'field.thresholdRatio.hint': '0.1–0.95，取它与绝对阈值的较小值',
-      'field.thresholdTokens.label': '绝对触发阈值（tokens）',
-      'field.thresholdTokens.hint': '0 表示只按比例',
+      'field.thresholdTokens.label': '触发阈值（tokens）',
+      'field.thresholdTokens.hint': '0 表示只在窗口可用预算处压缩（窗口减去输出预留与完成预留）',
       'field.targetTokens.label': '压缩后目标（tokens）',
       'field.retainTokens.label': '保留尾部（tokens）',
       'field.retainToolResults.label': '保留最近工具结果（个）',
@@ -226,16 +246,29 @@ window.__ModuleLoader__.load({
       'field.maxTokens.hint': '仅 curator 摘要模式生效',
       'field.minShadowTokens.label': '最小可压缩区间（tokens）',
       'field.minShadowTokens.hint': '窗口较小时会自动下调',
+      'field.maxRounds.label': '单次压力检查的检查点上限',
+      'field.maxRounds.hint': '1–10；超过第一次的留给下一步',
+      'field.auto.label': '自动压缩',
+      'field.auto.hint': '关闭后只保留手动 /compact',
       'field.clearEnabled.label': '启用工具结果清理',
       'field.clearEnabled.hint': '每次清理都会让前缀缓存失效一次',
       'field.clearAtTokens.label': '清理起始压力（tokens）',
       'field.minClearTokens.label': '最小清理量（tokens）',
+      'field.maxReplacementsPerPass.label': '单次最多替换（个）',
+      'field.maxReplacementsPerPass.hint': '0 表示禁用清理',
+      'field.clearStaleRead.label': '清理被后续操作取代的读取',
+      'field.clearDuplicateCalls.label': '清理重复的只读调用',
+      'field.clearStalePolls.label': '清理过期的轮询结果',
       'field.ptcDuplicatePrograms.label': '清理重复的只读 PTC 程序结果',
       'field.ptcDuplicatePrograms.hint': '仅清理成功、只读、代码相同的旧 run_code 结果',
       'field.ptcMinClearTokens.label': 'PTC 清理门槛（tokens）',
       'field.minResultChars.label': '最小结果长度（字符）',
       'field.summaryMode.label': '摘要模式',
       'field.summaryLanguage.label': '摘要语言',
+      'field.summarizationProvider.label': '摘要 provider',
+      'field.summarizationProvider.hint': '留空表示沿用当前路由；换成别的 provider 会把证据表发过去',
+      'field.summarizationModel.label': '摘要模型',
+      'field.summarizationModel.hint': '留空表示沿用当前路由的模型',
       'field.evidenceMaxTokens.label': '证据预算（tokens）',
       'field.includeFileLedger.label': '证据包含文件清单',
       'field.includePtcEvidence.label': '证据包含 PTC dispatch 事实',
@@ -313,6 +346,9 @@ window.__ModuleLoader__.load({
       }
       if (def.kind === 'select') {
         return def.options.some(([key]) => key === value) ? undefined : 'option'
+      }
+      if (def.kind === 'text') {
+        return typeof value === 'string' && value.length <= (def.maxLength ?? 120) ? undefined : 'type'
       }
       if (typeof value !== 'number' || !Number.isFinite(value)) return 'type'
       if ((def.min !== undefined && value < def.min) || (def.max !== undefined && value > def.max)) {
@@ -492,6 +528,43 @@ window.__ModuleLoader__.load({
         max,
         value: text,
         disabled,
+        'aria-label': label,
+        'aria-describedby': describedBy,
+        'aria-invalid': invalid ? true : undefined,
+        style: styles.input,
+        onChange: (event) => setText(event.target.value),
+        onBlur: commit,
+        onKeyDown: (event) => {
+          if (event.key === 'Enter' && typeof event.currentTarget?.blur === 'function') event.currentTarget.blur()
+        },
+      })
+    }
+
+    /**
+     * Free-text field for a provider or model id. An empty value clears the
+     * override, which returns the summary to the routed provider/model.
+     * @param props - input identity, current value, and commit callback.
+     */
+    function TextField({ value, disabled, id, label, describedBy, invalid, maxLength, onCommit, onReject }) {
+      const [text, setText] = React.useState(typeof value === 'string' ? value : '')
+      React.useEffect(() => { setText(typeof value === 'string' ? value : '') }, [value])
+      const commit = () => {
+        const next = text.trim()
+        if (maxLength !== undefined && next.length > maxLength) {
+          setText(typeof value === 'string' ? value : '')
+          onReject?.()
+          return
+        }
+        if (next !== (typeof value === 'string' ? value : '')) onCommit(next)
+      }
+      return h('input', {
+        id,
+        type: 'text',
+        value: text,
+        maxLength,
+        disabled,
+        spellCheck: false,
+        autoComplete: 'off',
         'aria-label': label,
         'aria-describedby': describedBy,
         'aria-invalid': invalid ? true : undefined,
@@ -699,7 +772,22 @@ window.__ModuleLoader__.load({
               t,
               onCommit: (next) => write(item.key, next, label),
             })
-            : h(NumberField, {
+            : item.kind === 'text'
+              ? h(TextField, {
+                id,
+                value: value[item.key],
+                disabled,
+                maxLength: item.maxLength,
+                label,
+                describedBy: hintId,
+                invalid,
+                onCommit: (next) => write(item.key, next, label),
+                onReject: () => setWriteError({
+                  field: item.key,
+                  message: t('outOfRange', { min: 0, max: item.maxLength ?? 120 }),
+                }),
+              })
+              : h(NumberField, {
               id,
               value: value[item.key],
               disabled,

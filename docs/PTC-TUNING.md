@@ -121,7 +121,6 @@ PTC 下 token meter 仍然只测量模型真正看到的 surface；内部 dispat
 
 | 参数 | 建议 |
 | --- | --- |
-| `thresholdRatio` | `0.42` |
 | `thresholdTokens` | `300000` |
 | `targetTokens` | `120000` |
 | `retainTokens` | `24000` |
@@ -132,14 +131,13 @@ PTC 下 token meter 仍然只测量模型真正看到的 surface；内部 dispat
 | `maxRounds` | `3` |
 | `clear.enabled` | `false`（按需开启） |
 | `clear.ptcMinClearTokens` | `2000` |
-| `summary.evidenceMaxTokens` | `1500` |
+| `summary.evidenceMaxTokens` | `2000` |
 | `focus.maxChars` | `1600` |
 
 #### 2M 上下文窗口
 
 | 参数 | 建议 |
 | --- | --- |
-| `thresholdRatio` | `0.35–0.42` |
 | `thresholdTokens` | `700000–840000` |
 | `targetTokens` | `180000–240000` |
 | `retainTokens` | `32000–48000` |

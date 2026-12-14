@@ -53,7 +53,7 @@ and 2M windows, and troubleshooting live in
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `thresholdRatio` / `thresholdTokens` | `0.42` / `300000` | Effective trigger is the smaller of the ratio, the pressure budget, and the absolute ceiling; `0` (or `null`) means the ratio alone. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above that target, to avoid a checkpoint storm; the settings page reports both adjustments. |
+| `thresholdTokens` | `300000` | The one trigger knob: a checkpoint starts when pressure reaches this many tokens, capped by the usable window budget (window minus the output reservation and `headroomTokens`). `0` or `null` means "compact only at the window budget". The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above that target, to avoid a checkpoint storm; the settings page reports both adjustments. |
 | `targetTokens` | `120000` | Desired post-checkpoint working set (also capped at half the trigger). |
 | `retainTokens` | `24000` | Recent tail kept verbatim, scaled down to a third of the trigger on small windows. |
 | `minShadowTokens` | `60000` | Never rewrite the surface for less, scaled down to half the trigger on small windows. A summary whose input is about as large as the tokens it frees is not worth its call, so a shallow candidate waits for a deeper cut. |
@@ -77,7 +77,7 @@ The page also provides **Reset all**, **Export JSON**, and **Import JSON**
 (paste or file). Import applies recognized fields immediately, ignores unknown
 fields, and reports type/range/option errors before writing anything. `Reset all`
 clears every user override and restores the schema defaults: window ratio
-`0.42` and absolute trigger `300000` tokens. Those are display defaults; fields
+`300000` tokens. Those are display defaults; fields
 still without an override continue to use the preset values.
 
 Settings are **explicit user overrides** layered over the preset row. A field
@@ -93,7 +93,7 @@ repeated prune passes dropped the provider cache-hit rate sharply. The numbers
 below describe one local measurement on a 1M-window route; they are **historical
 and environment-specific**, not a guarantee.
 
-- Below the checkpoint trigger `min(0.42 × window, pressure budget, 300k)` the
+- Below the checkpoint trigger `min(300k, pressure budget)` the
   checkpoint path writes nothing; when clearing is enabled it may act earlier at
   `clearAtTokens`. On a 1M window this is roughly one checkpoint per 240k tokens
   of growth.
@@ -212,7 +212,7 @@ re-validate (and raise or narrow the range) before moving to 0.4.
   reset-all, JSON import/export (paste or file), and range validation. Imported
   values apply immediately; unknown keys are ignored and invalid values are
   rejected before any write.
-- `modelPolicies` entries can override `thresholdRatio`, `headroomTokens`,
+- `modelPolicies` entries can override `thresholdTokens`, `headroomTokens`,
   `retainTokens`, `maxTokens`, and the summarization pair for one exact
   provider/model on the pressure path. The pair is applied before the
   summarization route is selected, including in `curator` mode.

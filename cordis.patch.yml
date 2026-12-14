@@ -100,7 +100,6 @@
               - id: compaction-curator
                 name: '@local/dsh-context-curator/engine'
                 config:
-                  thresholdRatio: 0.42
                   thresholdTokens: 300000
                   targetTokens: 120000
                   retainTokens: 24000
@@ -124,10 +123,10 @@
                     mode: curator
                     language: auto
                     includeFileLedger: true
-                    evidenceMaxTokens: 1500
+                    evidenceMaxTokens: 2000
                   focus:
                     enabled: true
-                    order: 220
+                    order: 230
                     maxChars: 1600
                     includeGoal: true
                     includeTodos: true
@@ -278,7 +277,6 @@
               - id: compaction-curator-bench
                 name: '@local/dsh-context-curator/engine'
                 config:
-                  thresholdRatio: 0.42
                   thresholdTokens: 65000
                   targetTokens: 30000
                   retainTokens: 24000
@@ -304,10 +302,10 @@
                     mode: curator
                     language: auto
                     includeFileLedger: true
-                    evidenceMaxTokens: 1500
+                    evidenceMaxTokens: 2000
                   focus:
                     enabled: true
-                    order: 220
+                    order: 230
                     maxChars: 1600
                     includeGoal: true
                     includeTodos: true

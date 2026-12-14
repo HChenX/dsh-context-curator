@@ -23,8 +23,7 @@ a tail focus card. This document is the behavior contract for version `0.3.0`.
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `thresholdRatio` | `0.42` | Window fraction ceiling for the trigger. |
-| `thresholdTokens` | `300000` | Absolute working-set ceiling; the effective trigger is the smaller of the ratio, the pressure budget, and this ceiling. Set `null` in a preset or `0` from the settings page for pure ratio behavior. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above the target, and reports the adjustment. |
+| `thresholdTokens` | `300000` | The one trigger knob: a checkpoint starts when pressure reaches this many tokens, capped by the usable window budget (window minus the output reservation and `headroomTokens`). There is no window-fraction trigger; set `null` in a preset or `0` from the settings page to compact only at the budget. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above the target, and reports the adjustment. |
 | `targetTokens` | `120000` | Post-checkpoint pressure target (also capped at half the trigger). The checkpoint loop stops once pressure is below the trigger, so reaching this target is not mandatory when one cut is enough. |
 | `retainTokens` | `24000` | Recent tail kept verbatim; clamped to a third of the resolved trigger on small windows. |
 | `retainToolResults` | `3` | The last N tool results are kept whole, even when the token tail is smaller. |
@@ -57,8 +56,8 @@ actual route before tuning.
 
 The tuned policy therefore:
 
-- writes nothing on the checkpoint path below `min(0.42 × window, pressure
-  budget, 300k)`; on a 1M window that is one checkpoint per ~240k tokens of
+- writes nothing on the checkpoint path below `min(300k, pressure budget)`;
+  on a 1M window that is one checkpoint per ~240k tokens of
   growth instead of every ~120k (clearing, when enabled, may act earlier at
   `clearAtTokens`);
 - never runs a prune-only pass on the pressure path by default, so between
@@ -139,14 +138,17 @@ immediately through the shared Host form, so there is no separate save step.
 The service exposes only the explicit user-layer overrides to the engine; a field
 the user has not edited keeps the preset row's value.
 
-The form covers the trigger (`thresholdRatio`, `thresholdTokens`,
-`headroomTokens`), the post-checkpoint target and retention (`targetTokens`,
-`retainTokens`, `retainToolResults`, `minShadowTokens`), the summary (`maxTokens`,
-`summaryMode`, `summaryLanguage`, `evidenceMaxTokens`, `includeFileLedger`,
+The form covers the trigger (`thresholdTokens`, `headroomTokens`), the
+post-checkpoint target, retention, and cadence (`targetTokens`, `retainTokens`,
+`retainToolResults`, `minShadowTokens`, `maxRounds`, `auto`), the summary
+(`maxTokens`, `summaryMode`, `summaryLanguage`, `summarizationProvider`,
+`summarizationModel`, `evidenceMaxTokens`, `includeFileLedger`,
 `includePtcEvidence`), clearing (`clearEnabled`, `clearAtTokens`,
-`minClearTokens`, `ptcDuplicatePrograms`, `ptcMinClearTokens`,
-`minResultChars`) and the focus card (`focusEnabled`, `focusMaxChars`, the
-`include*` switches, `includePtcDispatch`, `ptcWindowEvents`).
+`minClearTokens`, `maxReplacementsPerPass`, the `clearStale*`/`clearDuplicate*`
+rules, `ptcDuplicatePrograms`, `ptcMinClearTokens`, `minResultChars`), the focus
+card (`focusEnabled`, `focusMaxChars`, the `include*` switches,
+`includePtcDispatch`, `ptcWindowEvents`), and the protection pair
+(`protectLastUserMessage`, `keepCurrentTurn`).
 The settings schema rejects values outside each field's range; the page
 additionally mirrors those ranges on the number inputs and reports a rejected
 write instead of silently ignoring it. Every field has a reset control that
@@ -156,7 +158,7 @@ The page toolbar also provides **Reset all**, **Export JSON**, and **Import
 JSON**:
 
 - **Reset all** unsets every field in sequence. The form then shows the schema
-  defaults (window ratio `0.42`, absolute trigger `400000`); fields with no
+  defaults (trigger `300000`, evidence `2000`); fields with no
   explicit override continue to resolve from the preset row in the engine.
 - **Export JSON** downloads a document with `format:
   "dsh-context-curator/settings"`, `version: 1`, the namespace, a timestamp,
@@ -180,7 +182,7 @@ These values drive the pressure path. The base engine's model-switch compaction
 and overflow recovery keep the preset baseline captured when the engine was
 constructed.
 
-`modelPolicies` may override `thresholdRatio`, `headroomTokens`, `retainTokens`,
+`modelPolicies` may override `thresholdTokens`, `headroomTokens`, `retainTokens`,
 `maxTokens`, and `summarizationProvider`/`summarizationModel` for one exact
 provider/model on the pressure path too; the summarization pair is applied
 before the auxiliary route is selected, including in `curator` mode.

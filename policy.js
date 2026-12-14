@@ -10,6 +10,8 @@
 
 /**
  * Resolve the concrete pressure budgets for one routed target.
+ * The trigger is `thresholdTokens` capped by the usable window budget; there is
+ * no separate window fraction, so one knob decides when a checkpoint runs.
  * @param config - resolved curator configuration.
  * @param info - adapter model info (`context.contextWindow`, `defaultMaxTokens`).
  * @param header - latest durable request header, when one exists.
@@ -35,9 +37,11 @@ export function resolvePolicy(config, info, header) {
       + `${config.headroomTokens} headroom leaves no pressure budget; lower headroomTokens or maxTokens`,
     )
   }
-  const ratioCap = Math.floor(contextWindow * config.thresholdRatio)
+  // One trigger knob: the absolute token ceiling, capped by what the window
+  // can actually hold. The output reservation and the headroom already keep a
+  // safety margin, so a second window-fraction trigger would only duplicate
+  // this decision and silently switch policy on smaller windows.
   const hard = Math.floor(Math.min(
-    ratioCap,
     pressureBudget,
     config.thresholdTokens === null ? Number.POSITIVE_INFINITY : config.thresholdTokens,
   ))

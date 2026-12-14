@@ -37,10 +37,8 @@ const SUSPICIOUS_RETAINED_TOOL_RESULTS = 10
 /** Live settings provider (`ctx.curatorSettings`). */
 export class CuratorSettings extends Service {
   static Config = z.object({
-    thresholdRatio: z.number().min(0.1).max(0.95).default(0.42)
-      .description('Fraction of the model window that triggers compaction (0.1–0.95).').volatile(),
     thresholdTokens: z.number().min(0).max(10_000_000).default(300000)
-      .description('Absolute trigger ceiling in tokens; 0 disables the ceiling.').volatile(),
+      .description('Trigger in tokens; 0 compacts only at the window budget.').volatile(),
     targetTokens: z.number().min(2000).max(10_000_000).default(120000)
       .description('Working set to compact down to, in tokens.').volatile(),
     retainTokens: z.number().min(1000).max(10_000_000).default(24000)
@@ -53,6 +51,10 @@ export class CuratorSettings extends Service {
       .description('Summary output cap in tokens.').volatile(),
     minShadowTokens: z.number().min(0).max(10_000_000).default(60000)
       .description('Smallest span worth rewriting, in tokens; scaled down on small windows.').volatile(),
+    maxRounds: z.number().min(1).max(10).default(3)
+      .description('Checkpoints one pressure check may run before leaving the rest to the next step.').volatile(),
+    auto: z.boolean().default(true)
+      .description('Run automatic pressure, model-switch, and overflow compaction.').volatile(),
     clearEnabled: z.boolean().default(false)
       .description('Deterministically clear stale tool results before checkpointing.').volatile(),
     clearAtTokens: z.number().min(0).max(10_000_000).default(220000)
@@ -65,11 +67,23 @@ export class CuratorSettings extends Service {
       .description('Separate clearing saving floor for PTC duplicate programs.').volatile(),
     minResultChars: z.number().min(0).max(10_000_000).default(200)
       .description('Shortest tool result clearing may tombstone, in characters.').volatile(),
+    maxReplacementsPerPass: z.number().min(0).max(200).default(40)
+      .description('Most tool results one clearing pass may replace; 0 disables clearing.').volatile(),
+    clearStaleRead: z.boolean().default(true)
+      .description('Clear an older read whose file was read or edited again later.').volatile(),
+    clearDuplicateCalls: z.boolean().default(true)
+      .description('Clear older identical read-only calls such as grep and glob.').volatile(),
+    clearStalePolls: z.boolean().default(true)
+      .description('Clear outdated job, schedule, and background-output polls.').volatile(),
     summaryMode: z.union(['curator', 'augment', 'basic']).default('curator')
       .description('curator | augment | basic').volatile(),
     summaryLanguage: z.union(['auto', 'zh', 'en']).default('auto')
       .description('auto | zh | en').volatile(),
-    evidenceMaxTokens: z.number().min(0).max(100_000).default(1500)
+    summarizationProvider: z.string().default('')
+      .description('Provider id for the checkpoint summary; empty uses the routed provider.').volatile(),
+    summarizationModel: z.string().default('')
+      .description('Model id for the checkpoint summary; empty uses the routed model.').volatile(),
+    evidenceMaxTokens: z.number().min(0).max(100_000).default(2000)
       .description('Budget for the evidence sheet in the summary prompt.').volatile(),
     includeFileLedger: z.boolean().default(true)
       .description('Include the touched-file ledger in the evidence sheet.').volatile(),
@@ -229,6 +243,9 @@ export function mergeSettings(base, settings, warnings = []) {
   const clearEnabled = booleanOr(settings.clearEnabled, base.clear.enabled)
   const clearAtTokens = integerOr(settings.clearAtTokens, base.clear.clearAtTokens, 0, 10_000_000)
   const minClearTokens = integerOr(settings.minClearTokens, base.clear.minClearTokens, 0, 10_000_000)
+  const maxReplacementsPerPass = integerOr(
+    settings.maxReplacementsPerPass, base.clear.maxReplacementsPerPass, 0, 200,
+  )
   const ptcDuplicatePrograms = booleanOr(settings.ptcDuplicatePrograms, base.clear.ptcDuplicatePrograms)
   const ptcMinClearTokens = integerOr(settings.ptcMinClearTokens, base.clear.ptcMinClearTokens, 0, 10_000_000)
   if (clearEnabled && clearAtTokens <= targetTokens) {
@@ -242,7 +259,6 @@ export function mergeSettings(base, settings, warnings = []) {
   }
   return {
     ...base,
-    thresholdRatio: numberOr(settings.thresholdRatio, base.thresholdRatio, 0.1, 0.95),
     thresholdTokens,
     targetTokens,
     retainTokens,
@@ -250,11 +266,23 @@ export function mergeSettings(base, settings, warnings = []) {
     headroomTokens,
     maxTokens: integerOr(settings.maxTokens, base.maxTokens, 1024, 100_000),
     minShadowTokens,
+    maxRounds: integerOr(settings.maxRounds, base.maxRounds, 1, 10),
+    auto: booleanOr(settings.auto, base.auto),
+    summarizationProvider: typeof settings.summarizationProvider === 'string'
+      ? settings.summarizationProvider.trim()
+      : base.summarizationProvider,
+    summarizationModel: typeof settings.summarizationModel === 'string'
+      ? settings.summarizationModel.trim()
+      : base.summarizationModel,
     clear: {
       ...base.clear,
       enabled: clearEnabled,
       clearAtTokens,
       minClearTokens,
+      maxReplacementsPerPass,
+      staleRead: booleanOr(settings.clearStaleRead, base.clear.staleRead),
+      duplicateCalls: booleanOr(settings.clearDuplicateCalls, base.clear.duplicateCalls),
+      stalePolls: booleanOr(settings.clearStalePolls, base.clear.stalePolls),
       ptcDuplicatePrograms,
       ptcMinClearTokens,
       minResultChars: integerOr(settings.minResultChars, base.clear.minResultChars, 0, 10_000_000),

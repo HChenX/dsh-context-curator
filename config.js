@@ -12,9 +12,16 @@ export const READ_ONLY_TOOLS = Object.freeze(['read', 'grep', 'glob'])
 /** Tool names whose later output supersedes every earlier output. */
 export const POLL_TOOLS = Object.freeze(['job_output', 'job_list', 'schedule_list', 'schedule_view'])
 
+/**
+ * Window fraction the shipped backend uses for its own model-switch and
+ * overflow-recovery paths. The curator's pressure trigger is the absolute
+ * `thresholdTokens`; this ratio only prices history for a switch to another
+ * window, so it is not a second, competing trigger.
+ */
+export const MODEL_SWITCH_RATIO = 0.42
+
 /** Absolute defaults; the preset may override any of them. */
 export const DEFAULTS = Object.freeze({
-  thresholdRatio: 0.42,
   thresholdTokens: 300_000,
   targetTokens: 120_000,
   retainTokens: 24_000,
@@ -61,11 +68,12 @@ export const DEFAULTS = Object.freeze({
     language: 'auto',
     includeFileLedger: true,
     includePtcEvidence: true,
-    evidenceMaxTokens: 1500,
+    evidenceMaxTokens: 2000,
   }),
   focus: Object.freeze({
     enabled: true,
-    order: 220,
+    // After PLUGIN_CLIS (220) so the card lands at the very tail.
+    order: 230,
     maxChars: 1600,
     includeGoal: true,
     includeTodos: true,
@@ -78,7 +86,7 @@ export const DEFAULTS = Object.freeze({
 })
 
 const TOP_LEVEL_KEYS = new Set([
-  'thresholdRatio', 'thresholdTokens', 'targetTokens', 'retainTokens', 'retainToolResults', 'headroomTokens',
+  'thresholdTokens', 'targetTokens', 'retainTokens', 'retainToolResults', 'headroomTokens',
   'inheritSettings',
   'minShadowTokens', 'maxRounds', 'keepCurrentTurn', 'protectLastUserMessage',
   'maxTokens', 'compactionRetries', 'maxOverflowRetries', 'auto',
@@ -157,12 +165,9 @@ export function resolveConfig(raw = {}) {
 
   const get = (key) => (raw[key] === undefined ? DEFAULTS[key] : raw[key])
 
-  const thresholdRatio = get('thresholdRatio')
-  if (typeof thresholdRatio !== 'number' || !(thresholdRatio > 0) || thresholdRatio > 1) {
-    throw new Error('context-curator: thresholdRatio must be a number in (0, 1]')
-  }
   const thresholdTokens = get('thresholdTokens')
-  // 0 and null both mean "no absolute ceiling": the window ratio alone decides.
+  // 0 and null both mean "no absolute ceiling": the usable pressure budget
+  // (window minus the output reservation and the headroom) is the only limit.
   if (thresholdTokens !== null && thresholdTokens !== undefined && thresholdTokens !== 0) {
     positiveInt(thresholdTokens, 'thresholdTokens')
   }
@@ -210,7 +215,6 @@ export function resolveConfig(raw = {}) {
   }
 
   const resolved = {
-    thresholdRatio,
     thresholdTokens: thresholdTokens === null || thresholdTokens === undefined || thresholdTokens === 0
       ? null
       : thresholdTokens,
@@ -272,7 +276,7 @@ export function resolveConfig(raw = {}) {
 
 /** Per-target override keys the curator policy itself understands. */
 const MODEL_OVERRIDE_KEYS = Object.freeze([
-  'thresholdRatio', 'headroomTokens', 'retainTokens', 'maxTokens',
+  'thresholdTokens', 'headroomTokens', 'retainTokens', 'maxTokens',
   'summarizationProvider', 'summarizationModel',
 ])
 
@@ -323,7 +327,7 @@ export function deepFreeze(value) {
  */
 export function toBaseConfig(config) {
   return {
-    thresholdRatio: config.thresholdRatio,
+    thresholdRatio: MODEL_SWITCH_RATIO,
     headroomTokens: config.headroomTokens,
     retainTokens: config.retainTokens,
     maxTokens: config.maxTokens,

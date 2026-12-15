@@ -104,7 +104,7 @@ test('evidence-backed summary uses the live route and factor cap', async () => {
   const agent = { session: new SummarySession([userEvent]), options: {} }
   const result = await summarizeCurator(ctx, config, { messages }, agent)
   assert.equal(calls[0].provider, 'alternate')
-  assert.equal(calls[0].maxTokens, 2604)
+  assert.equal(calls[0].maxTokens, 2187)
   const instruction = calls[0].messages.at(-1).content[0].text
   assert.match(instruction, /EVIDENCE \(deterministic extraction/)
   assert.equal(result.summary.some(block => block.type === 'text'), true)

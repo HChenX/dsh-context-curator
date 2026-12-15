@@ -39,10 +39,11 @@ retain  = floor(B × retainPercent / 100)
 minSpan = floor(B × minShadowPercent / 100)
 ```
 
-Factor defaults are 60/25/5/10 percent. A model policy may replace all four
+Factor defaults are 53/21/4/11 percent, calibrated for a 1M window with a 384k
+output reservation (300k trigger and 119k target). A model policy may replace all four
 factors for an exact provider/model route. Validation requires `target <
 trigger`, `retain < target` and `minSpan ≤ target`. Test mode overlays
-15/8/5/4 factors; other settings are unchanged.
+12/5/4/3 factors; other settings are unchanged.
 
 Derived token budgets:
 

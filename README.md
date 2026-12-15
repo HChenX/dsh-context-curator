@@ -55,14 +55,14 @@ the plugin detail page.
 | Clear stale tool results | off | Remove superseded or duplicate tool output |
 | Keep key memory | on | Append and validate the memory block |
 | Show the context card | on | Add the focus card to runtime context |
-| Start at (%) | 60 | Share of the working budget before a checkpoint |
-| Target after a checkpoint (%) | 25 | Desired share used after rewriting a span |
-| Recent work kept (%) | 5 | Verbatim tail protected from rewriting |
-| Smallest span to rewrite (%) | 10 | Minimum amount removed by one checkpoint |
+| Start at (%) | 53 | Share of the working budget before a checkpoint |
+| Target after a checkpoint (%) | 21 | Desired share used after rewriting a span |
+| Recent work kept (%) | 4 | Verbatim tail protected from rewriting |
+| Smallest span to rewrite (%) | 11 | Minimum amount removed by one checkpoint |
 | Summary language | auto | `auto`, `zh` or `en` |
 | Summary provider / model | empty | Optional route for summary requests |
 
-Test mode uses the factors 15% trigger, 8% target, 5% retained and 4% minimum
+Test mode uses the factors 12% trigger, 5% target, 4% retained and 3% minimum
 span. Turn it off for normal work.
 
 ## Budget factors
@@ -82,6 +82,10 @@ The same factors apply to every mode. Clearing floors, summary output, evidence
 and memory sizes are derived from the trigger or target as percentages; they are
 not separate token settings. Changing the model or output reservation changes
 the token values, not the stored factors.
+
+The defaults are calibrated for a 1M window with a 384k output reservation:
+566k working budget, a 300k trigger, 119k target, 22.6k recent tail and 62k
+minimum span. Other model windows scale by the same formulas.
 
 Per-route `modelPolicies` may override all four factors. They must set all four
 together and use the same percentage fields. `excludePresets` can skip specific

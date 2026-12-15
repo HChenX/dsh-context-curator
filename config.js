@@ -5,17 +5,17 @@ export const POLL_TOOLS = Object.freeze(['job_output', 'job_list', 'schedule_lis
 
 /** Short-session test overlay. These are factors, not fixed token counts. */
 export const TEST_FACTORS = Object.freeze({
-  triggerPercent: 15,
-  targetPercent: 8,
-  retainPercent: 5,
-  minShadowPercent: 4,
+  triggerPercent: 12,
+  targetPercent: 5,
+  retainPercent: 4,
+  minShadowPercent: 3,
 })
 
 export const DEFAULTS = Object.freeze({
-  triggerPercent: 60,
-  targetPercent: 25,
-  retainPercent: 5,
-  minShadowPercent: 10,
+  triggerPercent: 53,
+  targetPercent: 21,
+  retainPercent: 4,
+  minShadowPercent: 11,
   autoAttach: true,
   testMode: false,
   excludePresets: [],

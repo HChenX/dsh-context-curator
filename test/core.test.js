@@ -39,10 +39,10 @@ test('model policies reject duplicates and incomplete summary pairs', () => {
 
 test('defaults use factor budgets and keep only the live switches', () => {
   const config = resolveConfig({})
-  assert.equal(config.triggerPercent, 60)
-  assert.equal(config.targetPercent, 25)
-  assert.equal(config.retainPercent, 5)
-  assert.equal(config.minShadowPercent, 10)
+  assert.equal(config.triggerPercent, 53)
+  assert.equal(config.targetPercent, 21)
+  assert.equal(config.retainPercent, 4)
+  assert.equal(config.minShadowPercent, 11)
   assert.deepEqual(config.memory, { enabled: true })
   assert.equal(config.autoAttach, true)
   assert.equal(config.testMode, false)
@@ -60,10 +60,10 @@ test('test mode overlays factors and leaves other settings effective', () => {
     memoryEnabled: false,
   }, [])
   assert.equal(merged.testMode, true)
-  assert.equal(merged.triggerPercent, 15)
-  assert.equal(merged.targetPercent, 8)
-  assert.equal(merged.retainPercent, 5)
-  assert.equal(merged.minShadowPercent, 4)
+  assert.equal(merged.triggerPercent, 12)
+  assert.equal(merged.targetPercent, 5)
+  assert.equal(merged.retainPercent, 4)
+  assert.equal(merged.minShadowPercent, 3)
   assert.equal(merged.memory.enabled, false, 'other settings remain effective')
 })
 
@@ -154,9 +154,9 @@ test('resolvePolicy keeps target inside the usable budget on small windows', () 
     config: { maxTokens: 16_384 },
   })
   assert.equal(policy.available, 105_216)
-  assert.equal(policy.hard, 63_129)
-  assert.equal(policy.target, 26_304)
-  assert.equal(policy.retain, 5_260)
+  assert.equal(policy.hard, 55_764)
+  assert.equal(policy.target, 22_095)
+  assert.equal(policy.retain, 4_208)
   assert.ok(policy.clearAt < policy.hard)
   assert.ok(policy.summaryTokens < policy.target)
 })
@@ -169,11 +169,24 @@ test('the same factors scale with the model working budget', () => {
     })
     const available = window - 16_384 - Math.floor(window * 0.05)
     assert.equal(policy.available, available)
-    assert.equal(policy.hard, Math.floor(available * 0.60))
-    assert.equal(policy.target, Math.floor(available * 0.25))
-    assert.equal(policy.retain, Math.floor(available * 0.05))
-    assert.equal(policy.minShadowTokens, Math.floor(available * 0.10))
+    assert.equal(policy.hard, Math.floor(available * 0.53))
+    assert.equal(policy.target, Math.floor(available * 0.21))
+    assert.equal(policy.retain, Math.floor(available * 0.04))
+    assert.equal(policy.minShadowTokens, Math.floor(available * 0.11))
   }
+})
+
+test('defaults are calibrated for a 1M window with a 384k output reservation', () => {
+  const policy = resolvePolicy(resolveConfig({}), {
+    context: { contextWindow: 1_000_000 },
+    defaultMaxTokens: 384_000,
+  }, { config: { maxTokens: 384_000 } })
+  assert.equal(policy.available, 566_000)
+  assert.equal(policy.hard, 299_980)
+  assert.equal(policy.target, 118_860)
+  assert.equal(policy.retain, 22_640)
+  assert.equal(policy.minShadowTokens, 62_260)
+  assert.equal(policy.clearAt, 224_985)
 })
 
 test('tool results use the retention budget instead of a fixed count', () => {

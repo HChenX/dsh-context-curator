@@ -9,6 +9,17 @@
  */
 
 import { SessionSeq } from '@deepseek-ai/dsh-session'
+
+export const FOCUS_OPTIONS = Object.freeze({
+  order: 230,
+  maxChars: 1600,
+  includeGoal: true,
+  includeTodos: true,
+  includeRecentFiles: true,
+  includeLastInstruction: true,
+  includeResume: true,
+  includePtcDispatch: true,
+})
 import { parseArgs } from './evidence.js'
 import { actionTarget, clipInstruction, renderFocus } from './focus-render.js'
 
@@ -230,21 +241,20 @@ export function collectFocusState(ctx, agent, options) {
 export function registerFocus(ctx, configOrProvider, accept = () => true) {
   const read = typeof configOrProvider === 'function' ? configOrProvider : () => configOrProvider
   try {
-    const initial = read()
     const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
     if (systemPrompt === undefined || typeof systemPrompt.context !== 'function') {
       throw new Error('the scoped systemPrompt service is unavailable')
     }
     return systemPrompt.context({
       name: 'curator:focus',
-      order: initial.focus.order,
+      order: FOCUS_OPTIONS.order,
       text: (assembled) => {
         try {
           const agent = assembled?.agent
           if (!agent?.session || accept(agent) === false) return ''
           const current = read()
           if (!current.focus.enabled) return ''
-          return focusAnchorText(ctx, agent, current.focus)
+          return focusAnchorText(ctx, agent, FOCUS_OPTIONS)
         } catch {
           return ''
         }

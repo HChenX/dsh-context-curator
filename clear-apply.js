@@ -14,8 +14,18 @@ import { planClear, stableKey } from './plan-clear.js'
 import { clearIsWorthIt } from './policy.js'
 import { collectPtcRuns } from './ptc.js'
 
+const CLEAR_RULES = Object.freeze({
+  minResultChars: 200,
+  maxReplacementsPerPass: 40,
+  staleRead: true,
+  duplicateCalls: true,
+  stalePolls: true,
+  ptcDuplicatePrograms: true,
+  excludeTools: Object.freeze(['read_image']),
+})
+
 /** Read the open turn number from the log, or null when no turn is open. */
-export function currentTurnOf(session) {
+function currentTurnOf(session) {
   for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
     const event = session.eventAt(SessionSeq(seq))
     if (event === undefined) continue
@@ -95,14 +105,15 @@ function snapshotResults(session) {
  *
  * @param ctx - engine context (`tokenMeter` is required).
  * @param session - session whose surface may be rewritten.
- * @param config - resolved curator configuration.
- * @param options - `duplicateTools` and `pollTools` from the config module.
+ * @param budgets - resolved token floors from the factor model.
+ * @param options - tool lists and optional internal rule overrides.
  * @returns applied count, removed characters, and the estimated token saving.
  */
-export function applyClear(ctx, session, config, options) {
+export function applyClear(ctx, session, budgets, options = {}) {
   const turn = currentTurnOf(session)
   const rules = {
-    ...config.clear,
+    ...CLEAR_RULES,
+    ...(options.rules ?? {}),
     duplicateTools: options.duplicateTools,
     pollTools: options.pollTools,
   }
@@ -145,7 +156,7 @@ export function applyClear(ctx, session, config, options) {
   // non-qualifying category can neither authorize a weak pass nor starve a
   // qualifying one.
   const categoryOf = entry => entry.ptc ? 'ptc' : 'normal'
-  const floorOf = { normal: config.clear.minClearTokens, ptc: config.clear.ptcMinClearTokens }
+  const floorOf = { normal: budgets.minClearTokens, ptc: budgets.ptcMinClearTokens }
   const eligible = new Set(['normal', 'ptc'].filter(category => clearIsWorthIt(
     planned.filter(entry => categoryOf(entry) === category).reduce((sum, entry) => sum + entry.saving, 0),
     floorOf[category],
@@ -155,7 +166,7 @@ export function applyClear(ctx, session, config, options) {
     const trial = planned
       .filter(entry => eligible.has(categoryOf(entry)))
       .sort((left, right) => right.saving - left.saving || left.seq - right.seq)
-      .slice(0, config.clear.maxReplacementsPerPass)
+      .slice(0, rules.maxReplacementsPerPass)
     const saving = { normal: 0, ptc: 0 }
     for (const entry of trial) saving[categoryOf(entry)] += entry.saving
     const dropped = [...eligible].filter(category => saving[category] < floorOf[category])

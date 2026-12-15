@@ -79,15 +79,19 @@ export function escapeCheckpointTags(text) {
 /**
  * Build the deterministic evidence sheet for one shadowed span.
  * @param messages - the replayed messages of the span.
- * @param options.maxTokens - approximate size budget.
- * @param options.includeFileLedger - include the touched-file ledger; defaults true.
+ * @param options.maxTokens - token budget.
+ * @param options.measure - optional token counter; when absent a character estimate is used.
  * @returns the evidence text (empty string when nothing was extracted).
  */
 export function buildEvidence(messages, options = {}) {
   // A zero budget means "no evidence sheet" rather than a 400-character floor.
   if (options.maxTokens === 0) return ''
-  const maxChars = Math.max(400, (options.maxTokens ?? 1500) * 4)
-  const includeFileLedger = options.includeFileLedger !== false
+  const maxTokens = options.maxTokens ?? 1500
+  const maxChars = Math.max(400, maxTokens * 4)
+  const measure = typeof options.measure === 'function' ? options.measure : null
+  const fits = text => measure === null
+    ? [...text].length <= maxChars
+    : measure(text) <= maxTokens
   const directives = []
   const files = new Map()
   const commands = []
@@ -144,7 +148,7 @@ export function buildEvidence(messages, options = {}) {
   if (commands.length > 0) {
     sections.push('COMMANDS RUN:\n' + [...new Set(commands)].slice(-20).map(line => `- ${line}`).join('\n'))
   }
-  if (files.size > 0 && includeFileLedger) {
+  if (files.size > 0) {
     const lines = [...files.entries()].slice(-40).map(([path, entry]) => (
       `- ${path} — ${entry.ops.length} op(s), last ${entry.last}`
     ))
@@ -154,16 +158,26 @@ export function buildEvidence(messages, options = {}) {
 
   const header = 'EVIDENCE (deterministic extraction from the span; exact strings, do not paraphrase):\n'
   let text = header + sections.join('\n\n')
-  if (text.length <= maxChars) return escapeCheckpointTags(text)
+  if (fits(text)) return escapeCheckpointTags(text)
 
   // Keep directives first; drop later sections until the pack fits.
   const kept = [sections[0]]
   for (const section of sections.slice(1)) {
     const next = header + [...kept, section].join('\n\n')
-    if (next.length > maxChars) break
+    if (!fits(next)) break
     kept.push(section)
   }
   text = header + kept.join('\n\n')
   const safe = escapeCheckpointTags(text)
-  return safe.length <= maxChars ? safe : `${[...safe].slice(0, maxChars - 1).join('')}…`
+  if (fits(safe)) return safe
+  if (measure === null) return `${[...safe].slice(0, maxChars - 1).join('')}…`
+  const chars = [...safe]
+  let low = 0
+  let high = chars.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (fits(`${chars.slice(0, mid).join('')}…`)) low = mid
+    else high = mid - 1
+  }
+  return `${chars.slice(0, low).join('')}…`
 }

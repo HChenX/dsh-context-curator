@@ -7,11 +7,10 @@
  * entry point.
  */
 
-import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import { POLL_TOOLS, READ_ONLY_TOOLS, applyModelPolicy } from './config.js'
 import { resolvePolicy, selectRange } from './policy.js'
-import { applyClear, currentTurnOf, locked } from './clear-apply.js'
+import { applyClear, locked } from './clear-apply.js'
 import { registerFocus } from './focus.js'
 import { escapeCheckpointTags } from './evidence.js'
 import { collectPtcFacts, renderPtcEvidence } from './ptc.js'
@@ -138,43 +137,17 @@ export class CuratorController {
     return session.eventAt(head)?.type === 'system/message' ? head : null
   }
 
-  protectedIndex(session, config = this.effective()) {
+  protectedIndex(session) {
     const surface = session.surface.nodes
     let index = null
-    if (config.protectLastUserMessage) {
-      for (let cursor = surface.length - 1; cursor >= 0; cursor -= 1) {
-        const event = session.eventAt(surface[cursor])
-        if (event?.type === 'user/message' && event.data?.source?.kind === 'user') {
-          index = cursor
-          break
-        }
-      }
-    }
-    if (config.keepCurrentTurn) {
-      const turn = currentTurnOf(session)
-      const turnIndex = turn === null ? null : this.currentTurnStartIndex(session, surface, turn)
-      if (turnIndex !== null) index = index === null ? turnIndex : Math.min(index, turnIndex)
-    }
-    return index
-  }
-
-  currentTurnStartIndex(session, surface, turn) {
-    let turnStart = null
-    for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
-      const event = session.eventAt(SessionSeq(seq))
-      if (event?.type === 'turn/start' && event.data.turn === turn) {
-        turnStart = Number(event.seq)
+    for (let cursor = surface.length - 1; cursor >= 0; cursor -= 1) {
+      const event = session.eventAt(surface[cursor])
+      if (event?.type === 'user/message' && event.data?.source?.kind === 'user') {
+        index = cursor
         break
       }
     }
-    if (turnStart === null) return null
-    for (let cursor = surface.length - 1; cursor >= 0; cursor -= 1) {
-      const event = session.eventAt(surface[cursor])
-      const belongs = event?.data?.turn === turn
-        || (event?.type === 'user/message' && Number(surface[cursor]) > turnStart)
-      if (!belongs) return cursor + 1
-    }
-    return 0
+    return index
   }
 
   async compactIfNeeded(agent, trigger, signal) {
@@ -253,8 +226,8 @@ export class CuratorController {
     }
 
     const before = measurement.totalTokens
-    if (config.clear.enabled && config.clear.maxReplacementsPerPass > 0) {
-      const cleared = applyClear(this.ctx, session, config, {
+    if (config.clear.enabled) {
+      const cleared = applyClear(this.ctx, session, policy, {
         duplicateTools: READ_ONLY_TOOLS,
         pollTools: POLL_TOOLS,
       })
@@ -284,7 +257,7 @@ export class CuratorController {
     }
 
     let last = null
-    for (let round = 0; round < config.maxRounds; round += 1) {
+    for (let round = 0; round < 1; round += 1) {
       const roundStarted = Date.now()
       const surface = session.surface.nodes
       let range
@@ -301,10 +274,9 @@ export class CuratorController {
             }
           },
           retainTokens: policy.retain,
-          retainToolResults: config.retainToolResults,
           isToolResult: (seq) => session.eventAt(seq)?.type === 'tool/result',
           minShadowTokens: policy.minShadowTokens,
-          protectedIndex: this.protectedIndex(session, config),
+          protectedIndex: this.protectedIndex(session),
           targetTokens: policy.target,
           summaryTokenEstimate: this.summarySizeFor(session),
         })
@@ -345,7 +317,7 @@ export class CuratorController {
     if (last !== null) {
       this.log(
         `pressure ${measurement.totalTokens} still above target ${policy.target} `
-        + `after ${config.maxRounds} checkpoint(s); leaving the rest to the next step`,
+          + 'after 1 checkpoint; leaving the rest to the next step',
       )
     }
     return last
@@ -390,8 +362,7 @@ export class CuratorController {
     }
   }
 
-  ptcEvidenceFor(agent, config) {
-    if (config.summary.includePtcEvidence === false) return ''
+  ptcEvidenceFor(agent) {
     const span = agent?.session === undefined ? undefined : this.summarizeSpans.get(agent.session)
     if (span === undefined || !agent?.session) return ''
     try {
@@ -411,7 +382,7 @@ export class CuratorController {
       return this.original.summarize.call(this.engine, input, agent, signal)
     }
     const config = this.effective()
-    const ptcEvidence = this.ptcEvidenceFor(agent, config)
+    const ptcEvidence = this.ptcEvidenceFor(agent)
     const result = neutralizeSummary(await summarizeCurator(
       this.ctx, config, { ...input, ptcEvidence }, agent, signal,
     ))

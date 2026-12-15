@@ -326,7 +326,7 @@ export function fitLedger(ctx, ledger, maxTokens) {
     if (index < 0) {
       const error = new Error(
         `context-curator: protected memory ledger needs ${tokens} tokens, above the ${maxTokens}-token budget; `
-        + 'raise memory.maxTokens or disable memory.enabled rather than dropping protected facts',
+      + 'increase the target factor or disable memory rather than dropping protected facts',
       )
       error.code = 'LEDGER_OVERFLOW'
       throw error

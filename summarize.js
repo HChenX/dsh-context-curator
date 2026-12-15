@@ -15,6 +15,7 @@ import { BlockAssembler, LlmError, contentHasImage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { applyModelPolicy, deepFreeze } from './config.js'
 import { buildEvidence, detectLanguage, escapeCheckpointTags, textOf } from './evidence.js'
+import { resolvePolicy } from './policy.js'
 import {
   collectSpanFacts,
   currentGoal,
@@ -27,30 +28,6 @@ import {
 
 /** Hard ceiling for the one retry after a truncated checkpoint. */
 const MAX_SUMMARY_TOKENS = 100_000
-
-/** Shipped-style instruction used by the basic and augment modes. */
-function renderBasicInstruction(hasPrior, evidence = '') {
-  const prior = hasPrior
-    ? `- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.`
-    : ''
-  const grounding = evidence.length > 0
-    ? `\n\nUse this deterministic evidence sheet as ground truth for exact names, commands, paths and error strings:\n\n${evidence}`
-    : ''
-  return [
-    'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.',
-    '',
-    'Include:',
-    '- Current progress and key decisions made',
-    '- Important context, constraints, or user preferences',
-    '- What remains to be done (clear next steps)',
-    '- Any critical data, examples, or references needed to continue',
-    '',
-    'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.',
-    '',
-    '- Output only the checkpoint text: do not call any tool.',
-    ...(prior.length > 0 ? [prior] : []),
-  ].join('\n') + grounding
-}
 
 /** Human-readable language name used inside the instruction. */
 function languageName(code) {
@@ -241,11 +218,11 @@ function sessionUserMessages(session) {
  * not free capacity: replaying a long shadowed span and then asking for a cap
  * larger than the remaining window can fail before the shrink guard runs.
  */
-async function summaryCapacityCap(ctx, config, target, messages, tools, signal) {
+async function summaryCapacityCap(ctx, fallbackCap, target, messages, tools, signal) {
   try {
     const info = await ctx.llm.resolveModelInfo(target.provider, target.model, signal)
     const window = info?.context?.contextWindow
-    if (!Number.isSafeInteger(window) || window <= 0) return config.maxTokens
+    if (!Number.isSafeInteger(window) || window <= 0) return fallbackCap
     let input = 0
     for (const message of messages) {
       try {
@@ -273,7 +250,7 @@ async function summaryCapacityCap(ctx, config, target, messages, tools, signal) 
     if (error?.code === 'SUMMARY_INPUT_TOO_LARGE') throw error
     // Capacity metadata is optional on some adapters. The actual call and the
     // durable shrink guard remain fail-closed when it is unavailable.
-    return config.maxTokens
+    return fallbackCap
   }
 }
 
@@ -286,8 +263,9 @@ async function summaryCapacityCap(ctx, config, target, messages, tools, signal) 
  * @param signal - optional cancellation.
  * @returns the text-only summary with the exact call envelope.
  */
-export async function summarizeCurator(ctx, config, input, agent, signal) {
+export async function summarizeCurator(ctx, config, input, agent, signal, budgets) {
   const header = agent.session.requestHeader()?.config
+  const requestHeader = agent.session.requestHeader()
   const routed = header !== undefined
     && typeof header.provider === 'string' && header.provider.length > 0
     && typeof header.model === 'string' && header.model.length > 0
@@ -298,12 +276,16 @@ export async function summarizeCurator(ctx, config, input, agent, signal) {
   // to overwrite the routed cap and silently change the configured semantics.
   const effective = routed === undefined ? config : applyModelPolicy(config, routed.provider, routed.model)
   const target = resolveSummaryTarget(effective, header, agent.options)
-  const cap = effective.maxTokens
+  if (budgets === undefined) {
+    if (routed === undefined) throw new Error('context-curator: no routed model is available for budget calculation')
+    const info = await ctx.llm.resolveModelInfo(routed.provider, routed.model, signal)
+    budgets = resolvePolicy(effective, info, requestHeader)
+  }
+  const cap = budgets.summaryTokens
   const language = detectLanguage(input.messages, config.summary.language)
     ?? detectLanguage(sessionUserMessages(agent.session), 'auto')
     ?? 'en'
   const hasPrior = hasPriorCheckpoint(input.messages)
-  const mode = config.summary.mode
   let ledgerFit = null
   if (config.memory?.enabled) {
     // The session log is append-only. Replaying it to the current point keeps
@@ -317,31 +299,30 @@ export async function summarizeCurator(ctx, config, input, agent, signal) {
       facts,
       currentGoal(ctx, agent),
     )
-    ledgerFit = fitLedger(ctx, merged, config.memory.maxTokens)
+    ledgerFit = fitLedger(ctx, merged, budgets.memoryTokens)
   }
-  let evidence = mode === 'basic'
-    ? ''
-    : mergeEvidence(
-      buildEvidence(input.messages, {
-        maxTokens: config.summary.evidenceMaxTokens,
-        includeFileLedger: config.summary.includeFileLedger,
+  let evidence = mergeEvidence(
+    buildEvidence(input.messages, {
+      maxTokens: budgets.evidenceTokens,
+      measure: text => ctx.tokenMeter.estimateMessage({
+        role: 'user',
+        content: [{ type: 'text', text }],
       }),
-      input.ptcEvidence,
-      config.summary.evidenceMaxTokens,
-    )
+    }),
+    input.ptcEvidence,
+    budgets.evidenceTokens,
+  )
   const ledgerText = ledgerFit === null ? '' : renderLedgerInstruction(ledgerFit)
-  if (mode !== 'basic' && ledgerText.length > 0) {
+  if (ledgerText.length > 0) {
     evidence = [evidence, ledgerText].filter(part => part.length > 0).join('\n\n')
   }
-  const instruction = mode === 'curator'
-    ? renderInstruction({ evidence, language, hasPrior })
-    : renderBasicInstruction(hasPrior, mode === 'augment' ? evidence : ledgerText)
+  const instruction = renderInstruction({ evidence, language, hasPrior })
   const messages = [
     ...input.messages,
     deepFreeze({ role: 'user', content: [{ type: 'text', text: instruction }] }),
   ]
 
-  const capacityCap = await summaryCapacityCap(ctx, effective, target, messages, input.tools, signal)
+  const capacityCap = await summaryCapacityCap(ctx, cap, target, messages, input.tools, signal)
   const firstCap = Math.max(1, Math.min(cap, capacityCap))
   const attempt = async (maxTokens, requestMessages = messages) => {
     const options = {
@@ -394,7 +375,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal) {
     }
   }
 
-  if (ledgerFit !== null && config.memory.requireCoverage === true) {
+  if (ledgerFit !== null) {
     let missing = missingCoverage(ledgerFit.ledger, result.summary)
     if (missing.length > 0) {
       const ids = missing.map(id => `[${id}]`).join(', ')

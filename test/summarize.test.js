@@ -69,7 +69,10 @@ test('routed model policy decides both summary route and cap exactly once', asyn
       model: 'main',
       summarizationProvider: 'summary-p',
       summarizationModel: 'summary-m',
-      maxTokens: 2048,
+      triggerPercent: 50,
+      targetPercent: 20,
+      retainPercent: 5,
+      minShadowPercent: 8,
     }],
   })
   const calls = []
@@ -80,36 +83,31 @@ test('routed model policy decides both summary route and cap exactly once', asyn
   }, agent)
   assert.equal(calls[0].provider, 'summary-p')
   assert.equal(calls[0].model, 'summary-m')
-  assert.equal(calls[0].maxTokens, 2048)
+  assert.equal(calls[0].maxTokens, 2083)
   assert.equal(result.provider, 'summary-p')
-  assert.equal(result.maxTokens, 2048)
+  assert.equal(result.maxTokens, 2083)
 })
 
-test('basic and augment modes use the live effective configuration', async () => {
-  for (const mode of ['basic', 'augment']) {
-    const config = resolveConfig({
-      summary: { mode },
-      memory: { enabled: false },
-      summarizationProvider: 'alternate',
-      summarizationModel: 'alternate-model',
-      maxTokens: 3000,
-    })
-    const calls = []
-    const ctx = ctxWith(['live summary'], calls)
-    const messages = [
-      { role: 'user', content: [{ type: 'text', text: 'inspect src/a.js' }] },
-      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"src/a.js"}' }] },
-      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'file contents' }] },
-    ]
-    const agent = { session: new SummarySession([userEvent]), options: {} }
-    const result = await summarizeCurator(ctx, config, { messages }, agent)
-    assert.equal(calls[0].provider, 'alternate')
-    assert.equal(calls[0].maxTokens, 3000)
-    const instruction = calls[0].messages.at(-1).content[0].text
-    if (mode === 'augment') assert.match(instruction, /EVIDENCE \(deterministic extraction/)
-    else assert.doesNotMatch(instruction, /EVIDENCE \(deterministic extraction/)
-    assert.equal(result.summary.some(block => block.type === 'text'), true)
-  }
+test('evidence-backed summary uses the live route and factor cap', async () => {
+  const config = resolveConfig({
+    memory: { enabled: false },
+    summarizationProvider: 'alternate',
+    summarizationModel: 'alternate-model',
+  })
+  const calls = []
+  const ctx = ctxWith(['live summary'], calls)
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'inspect src/a.js' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"src/a.js"}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'file contents' }] },
+  ]
+  const agent = { session: new SummarySession([userEvent]), options: {} }
+  const result = await summarizeCurator(ctx, config, { messages }, agent)
+  assert.equal(calls[0].provider, 'alternate')
+  assert.equal(calls[0].maxTokens, 2604)
+  const instruction = calls[0].messages.at(-1).content[0].text
+  assert.match(instruction, /EVIDENCE \(deterministic extraction/)
+  assert.equal(result.summary.some(block => block.type === 'text'), true)
 })
 
 test('memory ledger is appended deterministically and missing coverage retries once', async () => {
@@ -144,7 +142,6 @@ test('memory ledger is appended deterministically and missing coverage retries o
 test('summary retry respects both the doubled cap and available context capacity', async () => {
   const config = resolveConfig({
     memory: { enabled: false },
-    maxTokens: 10_000,
   })
   const calls = []
   let attempts = 0

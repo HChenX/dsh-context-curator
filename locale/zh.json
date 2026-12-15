@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "上下文管理员",
-    "description": "在兼容模式中自动整理上下文，保留关键记忆，让长任务始终接得上。",
+    "description": "整理过长的对话，保留重要指令、决策和近期工作。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

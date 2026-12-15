@@ -15,11 +15,10 @@ import { resolvePolicy, selectRange } from '../policy.js'
 
 const WINDOWS = [128_000, 256_000, 1_000_000, 2_000_000]
 const STEPS = 400
-const GROWTH = 4_000
 const RESERVED = 16_384
 
-function run(window, target) {
-  const config = resolveConfig(target === null ? {} : { targetTokens: target })
+function run(window, { growth, testMode = false }) {
+  const config = resolveConfig({ testMode })
   const policy = resolvePolicy(config, { context: { contextWindow: window }, defaultMaxTokens: RESERVED }, {
     config: { maxTokens: RESERVED },
   })
@@ -29,7 +28,7 @@ function run(window, target) {
   let maxAfter = 0
   let recentRetained = 0
   for (let step = 0; step < STEPS; step += 1) {
-    total += GROWTH
+    total += growth
     if (total < policy.hard) continue
     // Uniform node prices are enough to measure range policy. Different
     // message/tool distributions are covered by the unit fixtures.
@@ -49,14 +48,13 @@ function run(window, target) {
       isBalancedBefore: () => true,
       isToolResult: () => false,
       retainTokens: policy.retain,
-      retainToolResults: config.retainToolResults,
       minShadowTokens: policy.minShadowTokens,
       protectedIndex: null,
-      targetTokens: target === null ? null : policy.target,
-      summaryTokenEstimate: Math.min(config.maxTokens, Math.max(512, Math.floor(total / 80))),
+      targetTokens: policy.target,
+      summaryTokenEstimate: Math.min(policy.summaryTokens, Math.max(512, Math.floor(total / 80))),
     })
     if (range === null) break
-    total = total - range.shadowedTokens + Math.min(config.maxTokens, Math.max(512, Math.floor(total / 80)))
+    total = total - range.shadowedTokens + Math.min(policy.summaryTokens, Math.max(512, Math.floor(total / 80)))
     checkpoints += 1
     minAfter = Math.min(minAfter, total)
     maxAfter = Math.max(maxAfter, total)
@@ -64,8 +62,15 @@ function run(window, target) {
   }
   return {
     window,
+    factors: {
+      trigger: config.triggerPercent,
+      target: config.targetPercent,
+      retain: config.retainPercent,
+      minShadow: config.minShadowPercent,
+    },
     target: policy.target,
     hard: policy.hard,
+    summaryCap: policy.summaryTokens,
     checkpoints,
     minAfter: Number.isFinite(minAfter) ? minAfter : 0,
     maxAfter,
@@ -114,16 +119,8 @@ if (logsIndex >= 0) {
 
 console.log('Offline structural replay (no provider price or cache-hit inference)')
 for (const window of WINDOWS) {
-  const retentionOnly = run(window, null)
-  const targetAware = run(window, 120_000)
-  console.log(JSON.stringify({
-    window,
-    retentionOnly: { checkpoints: retentionOnly.checkpoints, maxAfter: retentionOnly.maxAfter },
-    targetAware: {
-      checkpoints: targetAware.checkpoints,
-      target: targetAware.target,
-      minAfter: targetAware.minAfter,
-      maxAfter: targetAware.maxAfter,
-    },
-  }))
+  const direct = run(window, { growth: 4_000 })
+  const ptc = run(window, { growth: 1_000 })
+  const test = run(window, { growth: 4_000, testMode: true })
+  console.log(JSON.stringify({ window, direct, ptc, test }))
 }

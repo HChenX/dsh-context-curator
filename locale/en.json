@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Context curator",
-    "description": "Keeps working context compact across compatible modes, with stable caching and critical decisions preserved.",
+    "description": "Shortens long conversations while keeping instructions, decisions, and recent work.",
     "detail": "docs/DETAIL.md"
   }
 }

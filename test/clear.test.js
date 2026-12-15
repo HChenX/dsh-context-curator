@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveConfig } from '../config.js'
 import { planClear, shortPath, stableKey } from '../plan-clear.js'
 import { applyClear } from '../clear-apply.js'
 import { POLL_TOOLS, READ_ONLY_TOOLS } from '../config.js'
@@ -159,18 +158,12 @@ function clearCtx() {
 }
 
 test('applyClear applies a category floor before the pass cap and writes atomically', () => {
-  const config = resolveConfig({
-    clear: {
-      enabled: true,
-      minClearTokens: 10,
-      minResultChars: 10,
-      maxReplacementsPerPass: 1,
-    },
-  })
+  const budgets = { minClearTokens: 10, ptcMinClearTokens: 10 }
   const session = clearSession()
-  const applied = applyClear(clearCtx(), session, config, {
+  const applied = applyClear(clearCtx(), session, budgets, {
     duplicateTools: READ_ONLY_TOOLS,
     pollTools: POLL_TOOLS,
+    rules: { minResultChars: 10, maxReplacementsPerPass: 1 },
   })
   assert.equal(applied.applied, 1, 'two old duplicates qualify, but the final cap is one')
   const appended = session.events.slice(9)
@@ -179,35 +172,24 @@ test('applyClear applies a category floor before the pass cap and writes atomica
 })
 
 test('applyClear writes nothing when the category saving floor is not reached', () => {
-  const config = resolveConfig({
-    clear: {
-      enabled: true,
-      minClearTokens: 100_000,
-      minResultChars: 10,
-    },
-  })
+  const budgets = { minClearTokens: 100_000, ptcMinClearTokens: 100_000 }
   const session = clearSession()
-  const applied = applyClear(clearCtx(), session, config, {
+  const applied = applyClear(clearCtx(), session, budgets, {
     duplicateTools: READ_ONLY_TOOLS,
     pollTools: POLL_TOOLS,
+    rules: { minResultChars: 10 },
   })
   assert.equal(applied.applied, 0)
   assert.equal(session.seq, 9)
 })
 
 test('the saving floor is measured on replacements actually written under the cap', () => {
-  const config = resolveConfig({
-    clear: {
-      enabled: true,
-      minClearTokens: 300,
-      minResultChars: 10,
-      maxReplacementsPerPass: 1,
-    },
-  })
+  const budgets = { minClearTokens: 300, ptcMinClearTokens: 300 }
   const session = clearSession()
-  const applied = applyClear(clearCtx(), session, config, {
+  const applied = applyClear(clearCtx(), session, budgets, {
     duplicateTools: READ_ONLY_TOOLS,
     pollTools: POLL_TOOLS,
+    rules: { minResultChars: 10, maxReplacementsPerPass: 1 },
   })
   // Each of the two candidates saves ~193 tokens; the pre-cap total (~386)
   // clears 300, but one capped write (~193) does not. It must not spend a
@@ -256,18 +238,11 @@ test('a non-qualifying standard category cannot consume the cap and starve a qua
   const session = new FakeClearSession(events)
   session.surface.nodes = [2, 4, 8, 12]
 
-  const config = resolveConfig({
-    clear: {
-      enabled: true,
-      minClearTokens: 100_000,
-      ptcMinClearTokens: 10,
-      minResultChars: 10,
-      maxReplacementsPerPass: 1,
-    },
-  })
-  const applied = applyClear(clearCtx(), session, config, {
+  const budgets = { minClearTokens: 100_000, ptcMinClearTokens: 10 }
+  const applied = applyClear(clearCtx(), session, budgets, {
     duplicateTools: READ_ONLY_TOOLS,
     pollTools: POLL_TOOLS,
+    rules: { minResultChars: 10, maxReplacementsPerPass: 1 },
   })
   assert.equal(applied.applied, 1)
   const firstAppend = session.events.find(event => event.seq >= seq)

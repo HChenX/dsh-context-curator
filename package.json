@@ -19,7 +19,7 @@
     "context",
     "compaction"
   ],
-  "description": "Tiered context curation for DeepSeek Harness: automatic all-mode runtime, priced clearing, evidence-backed checkpoints and a durable memory ledger.",
+  "description": "Shortens long conversations in DeepSeek Harness while keeping instructions, decisions, and recent work.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

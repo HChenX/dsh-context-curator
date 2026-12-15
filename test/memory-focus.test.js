@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveConfig } from '../config.js'
 import {
   collectSpanFacts,
   extractLedgerFromMessages,
@@ -9,8 +8,9 @@ import {
   missingCoverage,
   renderLedgerBlock,
 } from '../memory.js'
-import { focusAnchorText } from '../focus.js'
+import { FOCUS_OPTIONS, focusAnchorText } from '../focus.js'
 import { renderFocus } from '../focus-render.js'
+import { buildEvidence } from '../evidence.js'
 
 class FakeSession {
   constructor(events = []) {
@@ -161,7 +161,6 @@ test('ledger budget drops unprotected paths but fails closed on protected overfl
 })
 
 test('focus anchor stays frozen within one checkpoint epoch and refreshes with resume data later', () => {
-  const config = resolveConfig({})
   const session = new FakeSession([
     user('finish the migration carefully'),
     call('read', { file_path: 'a.js' }, 'r1'),
@@ -173,37 +172,36 @@ test('focus anchor stays frozen within one checkpoint epoch and refreshes with r
   ])
   const ctx = { get: () => undefined }
   const agent = { session, id: 'agent' }
-  const first = focusAnchorText(ctx, agent, config.focus)
+  const first = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
   assert.match(first, /run the migration carefully|finish the migration carefully/)
   assert.match(first, /run tests/)
 
   session.push(call('read', { file_path: 'c.js' }, 'r3').type, call('read', { file_path: 'c.js' }, 'r3').data)
   session.push(result('c', 'r3').type, result('c', 'r3').data)
-  const unchanged = focusAnchorText(ctx, agent, config.focus)
+  const unchanged = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
   assert.equal(unchanged, first, 'a mid-epoch change must not append a new runtime snapshot')
 
   session.push(summary.type, summary.data)
-  const afterCheckpoint = focusAnchorText(ctx, agent, config.focus)
+  const afterCheckpoint = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
   assert.notEqual(afterCheckpoint, first)
   assert.match(afterCheckpoint, /Resume after checkpoint:/)
   assert.match(afterCheckpoint, /read c\.js/)
 
   const beforeReads = session.reads
-  assert.equal(focusAnchorText(ctx, agent, config.focus), afterCheckpoint)
+  assert.equal(focusAnchorText(ctx, agent, FOCUS_OPTIONS), afterCheckpoint)
   assert.equal(session.reads, beforeReads, 'an unchanged epoch must not rescan events')
 })
 
 test('an empty pre-admission render does not freeze the first real focus card', () => {
-  const config = resolveConfig({})
   const session = new FakeSession()
   const ctx = { get: () => undefined }
   const agent = { session, id: 'agent' }
-  assert.equal(focusAnchorText(ctx, agent, config.focus), '')
+  assert.equal(focusAnchorText(ctx, agent, FOCUS_OPTIONS), '')
   session.push(user('Say hi').type, user('Say hi').data)
-  const first = focusAnchorText(ctx, agent, config.focus)
+  const first = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
   assert.match(first, /Last user instruction: Say hi/)
   session.push(user('Another note').type, user('Another note').data)
-  assert.equal(focusAnchorText(ctx, agent, config.focus), first)
+  assert.equal(focusAnchorText(ctx, agent, FOCUS_OPTIONS), first)
 })
 
 test('untrusted focus fields are kept on one display line', () => {
@@ -218,4 +216,15 @@ test('untrusted focus fields are kept on one display line', () => {
   assert.match(text, /task inject/)
   assert.match(text, /a\.js Injected \(read\)/)
   assert.doesNotMatch(text, /\nSYSTEM:|\ninject|\nInjected/)
+})
+
+test('evidence uses the supplied token measure for its budget', () => {
+  const measure = text => Math.ceil([...text].length / 2)
+  const evidence = buildEvidence([{
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'Keep this public API unchanged.' }],
+  }], { maxTokens: 80, measure })
+  assert.ok(measure(evidence) <= 80)
+  assert.match(evidence, /Keep this public API/)
 })

@@ -1,314 +1,228 @@
-# Context curator
+# Context curator behavior contract
 
-Cache-first, tiered context management for DeepSeek Harness. It replaces the
-shipped `compaction-basic` backend inside one agent preset (`curator`) and adds
-a tail focus card. This document is the behavior contract for version `0.3.0`.
+Version 0.4.0, validated against DSH 0.3.0-rc.2. This is the implementation
+contract; historical measurements are guidance, not guarantees.
 
-## What it does
+## Write path
 
-1. **Measures** the current request pressure with `ctx.tokenMeter` before every
-   step. Below the clearing pressure (or the trigger, when clearing is off) it
-   writes nothing at all.
-2. **Checkpoints** the oldest safe span when pressure reaches the trigger. The
-   summary is driven by a deterministic evidence sheet (exact paths, commands,
-   error strings, and verbatim user directives) so key facts survive.
-3. **Anchors** the next steps with a short focus card (goal, todos, recent
-   files, last user instruction) appended at the tail, which never invalidates
-   the provider's cached prefix.
-4. **Optionally clears** stale tool results (superseded reads, duplicate
-   read-only calls, outdated polls). Off by default because each rewrite costs a
-   cache invalidation.
+Before every step the engine measures the routed request with `ctx.tokenMeter`.
+Below the configured action point it writes nothing.
 
-## Defaults
+When clearing is enabled and pressure reaches `clearAtTokens`, the curator
+planner may replace priced stale tool results. It never invokes the shipped
+unconditional tool-result pruner. When pressure reaches the hard trigger, the
+engine selects one balanced oldest span and replaces it with a checkpoint.
+`maxRounds` defaults to one; higher values explicitly permit additional
+checkpoint writes in the same pressure check. Once pressure is below the hard
+trigger the loop stops, even when protection prevented exact target attainment.
 
-| Knob | Default | Meaning |
-|---|---|---|
-| `thresholdTokens` | `300000` | The one trigger knob: a checkpoint starts when pressure reaches this many tokens, capped by the usable window budget (window minus the output reservation and `headroomTokens`). There is no window-fraction trigger; set `null` in a preset or `0` from the settings page to compact only at the budget. The engine raises a non-zero trigger below `10000`, and a trigger at or below the target above the target, and reports the adjustment. |
-| `targetTokens` | `120000` | Post-checkpoint pressure target (also capped at half the trigger). The checkpoint loop stops once pressure is below the trigger, so reaching this target is not mandatory when one cut is enough. |
-| `retainTokens` | `24000` | Recent tail kept verbatim; clamped to a third of the resolved trigger on small windows. |
-| `retainToolResults` | `3` | The last N tool results are kept whole, even when the token tail is smaller. |
-| `minShadowTokens` | `60000` | Never rewrite the surface for less than this; clamped to half the resolved trigger on small windows. A summary whose input is about as large as the tokens it frees is not worth its call. |
-| `clear.enabled` | `false` | Deterministic stale-result clearing between checkpoints. |
-| `clear.minClearTokens` | `40000` | Estimated token saving a standard clearing pass must reach before it writes anything. |
-| `clear.clearAtTokens` | `220000` | Pressure at which clearing starts, when enabled. This is also the earliest pressure at which the pressure path acts at all; checkpoints still wait for the trigger. |
-| `summary.mode` | `curator` | `curator`, `augment` (base summary + evidence), or `basic`. |
-| `summary.language` | `auto` | Follow the dominant language of the user's messages. |
-| `protectLastUserMessage` | `true` | Keep the latest user message out of a replaced span when that still leaves a useful span; otherwise the summary carries it verbatim. |
-| `focus.includeResume` | `true` | Emit the resume block in the first runtime-context snapshot after a checkpoint, listing the last three tool calls made before it. |
-| `keepCurrentTurn` | `false` | Set `true` to forbid compacting the open turn. |
+The durable compaction transaction, tool-pair validation, lock, cancellation
+and shrink validation are inherited from `BasicCompactionEngine`. Model-switch
+and context-overflow recovery keep the base engine's paths and config; the
+curator settings apply to pressure and to all three summary modes.
 
-The standard and PTC clearing floors are independent. A standard pass is applied
-only when its own saving reaches `clear.minClearTokens`; a PTC duplicate pass
-only when it reaches `clear.ptcMinClearTokens`. One category meeting its floor
-never authorizes a write in the other category.
+## Effective configuration and routes
 
-Settings edits are explicit user overrides layered over the preset row. A field
-the user never edited keeps the preset value; the schema defaults only describe
-the form. The engine reads the override layer, not the resolved form value.
+There is one effective configuration pipeline:
 
-## Why these numbers (cache-first)
+1. `resolveConfig()` validates the preset row and its `modelPolicies`.
+2. `mergeSettings()` overlays explicit user settings, integer-normalizes value
+   shapes and rejects unsafe combinations with warnings/sanitization.
+3. `applyModelPolicy()` applies the exact routed provider/model's override once.
+4. Summary routing, output cap and pressure selection consume that result.
 
-Earlier measurements observed the cost of rewriting too often: repeated prune
-passes sharply reduced the provider cache hit rate. Those observations motivated
-the policy below, but the exact numbers were environment-specific. Treat the
-figures as historical guidance, not as a reproducible guarantee; measure on the
-actual route before tuning.
+Supported per-route keys are `thresholdTokens`, `headroomTokens`,
+`retainTokens`, `maxTokens`, `summarizationProvider`, `summarizationModel`,
+`compactionRetries` and `maxOverflowRetries`. Duplicate routes and incomplete
+summary pairs are rejected. `toBaseConfig()` strips curator-only keys before
+passing the table to the base engine. The summary target's own policy is never
+applied a second time.
 
-The tuned policy therefore:
+`summarizationProvider`/`summarizationModel` are either both empty or both set.
+An incomplete live edit keeps the previous effective pair and produces a
+warning. At summary time the cap is the configured `maxTokens` clamped to the
+selected summary model's remaining context capacity after replaying messages
+and tools. Truncation retries once with a doubled cap within that limit. If the
+input does not fit, the call fails with `SUMMARY_INPUT_TOO_LARGE`; it does not
+commit a truncated checkpoint.
 
-- writes nothing on the checkpoint path below `min(300k, pressure budget)`;
-  on a 1M window that is one checkpoint per ~240k tokens of
-  growth instead of every ~120k (clearing, when enabled, may act earlier at
-  `clearAtTokens`);
-- never runs a prune-only pass on the pressure path by default, so between
-  checkpoints every request keeps its cached prefix (a model switch or an
-  overflow recovery still runs the shipped pruner);
-- keeps the target at 120k so the post-checkpoint context is small enough that
-  the one re-prefill is cheap;
-- retains the last 24k tokens verbatim and never shadows the latest user
-  message.
+## Target selection
 
-Two derived floors keep the same policy usable below a 1M window: the verbatim
-tail is clamped to a third of the resolved trigger and the minimum shadow span
-to half of it. The adapter capacity is cached per provider/model, so the cheap
-pressure check and the range selection use the same effective trigger; the
-absolute ceiling never substitutes for a smaller ratio or pressure budget.
+`resolvePolicy()` derives:
 
-On the measured route, the summarizer call reused most of its input from cache
-because the evidence sheet is appended after the replayed conversation prefix.
-That measurement is historical; the design property is what matters: the
-instruction and evidence are the only novel input to the auxiliary call.
+- `hard`: min of the usable pressure budget and the absolute trigger;
+- `retain`: requested tail, capped at one third of `hard`;
+- `minShadow`: requested minimum span, capped at half of `hard`;
+- `target`: requested target, capped at half of `hard` and above the retained
+  tail.
 
-When junk growth matters more than cache stability, enable clearing with
-`clear.enabled: true` and keep `clearAtTokens` close to the trigger (for
-example 350k) so at most one extra pass lands per cycle.
+`selectRange()` keeps, by default, at least `retainTokens`, the last
+`retainToolResults` tool results, and the last direct user message when doing
+so still leaves a span of at least `minShadowTokens`. It chooses the balanced
+boundary whose estimated post-checkpoint size is closest to the target:
 
-## PTC mode
+```text
+retained tail budget = target - expected summary size
+```
 
-Both shipped presets copy the `ptc` composition and expose only `run_code`.
-Inside a program, `read`/`grep`/`glob` results are execution-local; they do not
-re-enter the replayed conversation and only survive as log-only
-`tool/ptc-dispatch-start` / `tool/ptc-dispatch` events. The model sees the outer
-`run_code` result.
+If that target-shaped cut is smaller than the minimum useful shadow span, the
+selector falls back to the retention-only boundary. It never shadows the system
+head or splits a tool call/result pair. The replacement summary is still
+subject to the base transaction's strict shrink check.
 
-Consequences:
+The summary-size estimate is a bounded per-session moving average (three old,
+one new) of `tokenMeter.estimateMessage()` plus framing overhead. Each
+checkpoint record reports `predictedAfter`, actual `after`, `targetMet`,
+shadowed nodes/tokens, duration and raw provider usage when present.
 
-- **Focus card**: todos, recent files, recent actions and errors are collected
-  from dispatch events. The `run_code` wrapper is not allowed to crowd out its
-  sub-calls. `focus.ptcWindowEvents` (default 1200) bounds the scan.
-- **Evidence**: `CuratorEngine.compactRegion` brackets the checkpoint span;
-  `summarize` scans dispatch events only in that span and merges a bounded PTC
-  section (files, commands, errors) into the evidence sheet. Budgets and
-  `<compacted-summary>` neutralization still apply.
-- **Clearing**: only an older outer `run_code` result is eligible, and only when
-  every nested call settled successfully and is in `read`/`grep`/`glob`, the
-  program code is identical to a later successful program, and the result is not
-  in the current turn or the latest copy. PTC clearing uses
-  `clear.ptcMinClearTokens` (default 2000), separate from the standard
-  `minClearTokens`. Inner dispatch results are never cleared because they are
-  not context.
-- **Pressure**: the token meter still measures only the model-visible surface;
-  PTC dispatch content is log-only and must not inflate pressure.
-- **Safety**: a program containing `pwsh`, `bash`, `write`, `edit`, `subagent`,
-  `web`, a failure, an image, or no sub-calls is never cleared.
+## Deterministic memory ledger
 
-The PTC-specific parameter recommendations and the safety matrix live in
-[`PTC-TUNING.md`](PTC-TUNING.md).
+`memory.enabled` (default true) appends a structured
+`<context-ledger>...</context-ledger>` block to every model-generated summary.
+The block is part of the same checkpoint replacement, so either both land or
+neither does. It is not a second model opinion.
 
-## Settings page
+The append-only session log is replayed to the current checkpoint, not merely
+the shadowed span. This keeps a todo completion or error resolution current even
+when that newer event sits in the retained tail. The prior checkpoint's ledger
+is merged as well. Fact sources:
 
-The bundle declares a profile-level `curator-settings` row on the bare package
-name `@hchenx/dsh-context-curator`, and its browser half registers a
-`plugins.row.config` page for the key
-`@hchenx/dsh-context-curator#curator-settings`. Open **Plugins**, select the
-**Context Curator** bundle, click the configure control on the
-`curator-settings` row, and the page renders the form bound to the row's
-`curator-settings` settings namespace.
+- direct user messages in the session log: full text, ID `U-<seq>`;
+- open todos from the latest successful `todo_write` snapshot, IDs
+  `T-<seq>-<index>`; a newer full snapshot replaces older todo items;
+- failures from direct tool results and PTC dispatches, IDs `E-<seq>`. A later
+  successful call with the same tool and target resolves an earlier error;
+- active goal from the optional `goals` service, ID `G-<id or active>`;
+- recent file paths, IDs `F-<seq>`, marked unprotected and first to be removed
+  if the ledger exceeds its token budget.
 
-The row keeps the bare package name on purpose: `dsh-client-modules` composes a
-package's browser half only for the Loader row whose specifier is the package
-root, so a subpath row such as `@hchenx/dsh-context-curator/settings` would run
-the Host half while its settings page never loads. The compaction engine, which
-the presets mount, is the `./engine` subpath instead.
+Successful read/edit/write calls contribute file paths. Directives, open todos,
+unresolved errors and the goal are protected. Protected items are additive
+across checkpoints and are never truncated. Old ledger items are merged with the
+replayed facts, so a newer full todo snapshot or a later successful retry
+replaces the stale representation deterministically.
 
-Every field is `.volatile()`, so an accepted write updates the running service
-in place; the engine reads it on the next pressure check and the focus card
-reads it on the next render, with no DSH restart. The form writes each edit
-immediately through the shared Host form, so there is no separate save step.
-The service exposes only the explicit user-layer overrides to the engine; a field
-the user has not edited keeps the preset row's value.
+The ledger budget is measured through `tokenMeter`, not a character count.
+Unprotected file items may be dropped to fit; protected overflow throws
+`LEDGER_OVERFLOW` before committing and tells the user to raise the budget or
+disable the capability. It never silently loses a protected item.
 
-The form covers the trigger (`thresholdTokens`, `headroomTokens`), the
-post-checkpoint target, retention, and cadence (`targetTokens`, `retainTokens`,
-`retainToolResults`, `minShadowTokens`, `maxRounds`, `auto`), the summary
-(`maxTokens`, `summaryMode`, `summaryLanguage`, `summarizationProvider`,
-`summarizationModel`, `evidenceMaxTokens`, `includeFileLedger`,
-`includePtcEvidence`), clearing (`clearEnabled`, `clearAtTokens`,
-`minClearTokens`, `maxReplacementsPerPass`, the `clearStale*`/`clearDuplicate*`
-rules, `ptcDuplicatePrograms`, `ptcMinClearTokens`, `minResultChars`), the focus
-card (`focusEnabled`, `focusMaxChars`, the `include*` switches,
-`includePtcDispatch`, `ptcWindowEvents`), and the protection pair
-(`protectLastUserMessage`, `keepCurrentTurn`).
-The settings schema rejects values outside each field's range; the page
-additionally mirrors those ranges on the number inputs and reports a rejected
-write instead of silently ignoring it. Every field has a reset control that
-removes the user-layer override.
+When `memory.requireCoverage` is true, the generated summary must contain the
+exact `[ID]` of every protected item. Missing IDs cause one corrective retry;
+persistent absence throws `MEMORY_COVERAGE` without committing. Evidence labels
+user directives as instructions and all other ledger entries as data. JSON
+encoding escapes raw `<` so quoted text cannot close the ledger block.
 
-The page toolbar also provides **Reset all**, **Export JSON**, and **Import
-JSON**:
+## Evidence
 
-- **Reset all** unsets every field in sequence. The form then shows the schema
-  defaults (trigger `300000`, evidence `2000`); fields with no
-  explicit override continue to resolve from the preset row in the engine.
-- **Export JSON** downloads a document with `format:
-  "dsh-context-curator/settings"`, `version: 1`, the namespace, a timestamp,
-  and the current effective field values. The same JSON is placed in the
-  import box for copying when a download is not available.
-- **Import JSON** accepts that document or a bare `{ "values": { ... } }`
-  object, from a pasted textarea or a selected `.json` file. Known fields are
-  validated by type/range/option before any write and then applied with the
-  normal volatile settings writes, so changes are live. Unknown fields are
-  ignored; if no known field is present the import is rejected. Imports are
-  partial: fields absent from the JSON keep their current overrides.
+The deterministic evidence sheet extracts user directives, errors, commands and
+files from the replayed span. It is still bounded and clipped for prompt use;
+the ledger is the lossless carrier for protected facts. Evidence budgets are
+approximate character budgets and may over/under-estimate tokens for CJK text
+and code; they do not replace the token-metered ledger budget.
 
-The page is locale-aware (English and Chinese) through the Client locale
-service. Unsafe combinations are surfaced before they reach the engine: a
-non-zero trigger below `10000` is raised, a shadow minimum above the target is
-clamped, and unusual headroom, retention-count, clearing-pressure, or
-zero-clearing-floor values are reported as warnings. The engine applies the
-same sanitization and logs the guardrail once per changed combination.
+PTC dispatch facts are scanned only inside the recorded checkpoint span and
+merged with ordinary message extraction. Evidence is added to the instruction
+*before* the model call for curator and augment modes. Basic mode carries only
+the memory ledger.
 
-These values drive the pressure path. The base engine's model-switch compaction
-and overflow recovery keep the preset baseline captured when the engine was
-constructed.
+## PTC clearing
 
-`modelPolicies` may override `thresholdTokens`, `headroomTokens`, `retainTokens`,
-`maxTokens`, and `summarizationProvider`/`summarizationModel` for one exact
-provider/model on the pressure path too; the summarization pair is applied
-before the auxiliary route is selected, including in `curator` mode.
-Curator-only knobs (`targetTokens`, `minShadowTokens`, `clear`, `focus`) stay
-global.
+Only older outer `run_code` results are eligible. Eligibility requires:
 
-The live `maxTokens` setting applies to `curator` summary mode. In `basic` and
-`augment` modes the shipped summarizer uses the cap captured from the preset
-row; change that row (or use `curator` mode) when tuning those modes.
+- identical code and identical normalized result payload to a later run;
+- at least one and only read/grep/glob nested calls;
+- every nested call settled successfully;
+- no failure, no non-text outer result, no current-turn result;
+- length and saving floors for the PTC category;
+- the older copy is not the latest.
 
-## Surviving the compaction cliff
+Identical code alone is insufficient because a program can depend on time,
+randomness, environment or changed files. A different result is retained.
+Internal dispatch results are log-only and never cleared.
 
-A checkpoint is lossy by design, so the plugin makes recovery cheap instead of
-pretending nothing is lost:
+## Clearing floors and atomicity
 
-- `retainToolResults` keeps the last few tool results whole. A large file read
-  cannot be cut in half just because the token tail was smaller, and the cut
-  still moves to a balanced tool-call/result boundary.
-- Immediately after a checkpoint, the runtime-context snapshot grows a
-  `Resume after checkpoint:` block listing the last three tool calls that
-  landed before it (`read src/x.js`, `pwsh node --test (error)`), so the model
-  knows what it was doing before re-reading anything. The block appears once
-  per checkpoint; the following snapshot no longer carries it.
-- The summary's evidence sheet already carries verbatim user directives, the
-  file ledger, commands, and error strings, so the contract survives even when
-  file bodies do not.
-- In the production preset the trigger is 300k and the post-checkpoint target
-  is 120k, leaving ~180k of headroom: a re-read after a checkpoint cannot
-  immediately trigger another one.
-- Manual `/compact` keeps the shipped behaviour (a deep cut that keeps only the
-  last unit); `retainToolResults` and `protectLastUserMessage` apply to the
-  automatic pressure checkpoints.
+Planned replacements are priced individually. Standard and PTC floors are
+independent and apply to the saving of the replacements actually selected under
+the per-pass cap. If a category misses its floor under that cap, it is dropped
+and selection is retried for the remaining eligible category. Thus an early
+non-qualifying category cannot authorize a weak pass or starve a qualifying
+one. Each accepted replacement is one `session.append()` batch with its
+`compaction/prune` marker. A rejected batch leaves no partial pair; earlier
+successful batches remain and the pass stops.
 
-## Safety properties
+Failed or non-text calls never supersede earlier successful results. Partial
+reads never supersede whole-file reads. If a result has no turn metadata while a
+turn is open, it is not cleared. The shipped tool-result pruner is not called
+from this pressure path; it remains reachable only through inherited
+model-switch and overflow recovery.
 
-- The system prompt (surface node 0), the tools, and the skill catalog are never
-  inside a replaced span.
-- The last user message is kept out of a replaced span when the remaining span
-  is still useful; a single old instruction at the head of a long turn does not
-  block compaction. The evidence sheet then quotes it (clipped to its budget)
-  as part of the checkpoint.
-- Tool-call/result pairs are never split.
-- A measured surface that no longer matches the session's current nodes is
-  rejected instead of being priced. The compaction transaction validates the
-  durable lock, and the pressure path rechecks the lock after model-info
-  resolution and before any clearing write.
-- The summary replacement is shrink-validated by the shipped transaction. The
-  summary transaction itself is atomic; when clearing is enabled, clearing
-  writes are separate durable operations that landed before the checkpoint and
-  remain if the summary later fails.
-- A failed or non-text later call never causes an earlier successful tool result
-  to be tombstoned, and a partial `read` never supersedes a whole-file read.
-  Each clearing replacement is one atomic batch with its shadow-price marker.
-  Standard and PTC clearing floors are independent; a qualifying standard pass
-  never authorizes PTC tombstones and vice versa. A result without `turn`
-  metadata is not cleared while a turn is open.
-- The presets keep the shipped tool-result-pruner budget (`thresholdChars`
-  `8192`, `headChars` `4096`, `tailChars` `1024`). When clearing is enabled, the
-  base pruner truncates over-budget results to head/tail before curator
-  clearing runs; the two passes are independent.
-- PTC evidence spans are tracked per session. Two concurrent compactions in one
-  process cannot read the other session's dispatch facts.
-- Summary text and evidence neutralize `<compacted-summary>` framing tags, so an
-  untrusted quote cannot forge a checkpoint boundary. Tool error text is
-  labelled as data in the evidence sheet.
-- The pressure loop stops once pressure is below the trigger; it does not keep
-  compressing toward `targetTokens` when the trigger is already satisfied.
+## Focus anchor
 
-## How to use
+`focus.js` maintains one weak, per-session incremental projection. It scans the
+existing log once, then folds only appended events. Runtime context is
+append-only, so the rendered card is an anchor frozen for the checkpoint epoch
+(and display-settings signature), not a live status panel.
 
-1. The bundle is installed in the `web` profile and adds the **整理模式**
-   agent preset (based on the shipped `ptc` preset).
-2. Open **Settings → General → Agent preset** and select **整理模式**.
-3. Start a new session. Existing sessions keep the preset they started with.
+- A successful `compaction/summary` opens a new epoch. Calls before it become
+  that epoch's resume lines, using direct or PTC actions according to
+  `focus.includePtcDispatch`. PTC wrappers are excluded when dispatches are
+  used.
+- Goal, open todos, recent files, latest direct instruction and resume are read
+  when the new epoch's anchor is first rendered. Mid-epoch file/todo changes do
+  not append another snapshot; the next checkpoint carries them.
+- Turning display settings off/on or changing the character budget changes the
+  signature and may emit one replacement snapshot. Disabling the whole card
+  returns an empty contribution.
+- Errors are attached to recent resume actions. Old resume actions and their
+  error map are cleared at each checkpoint so memory does not grow across
+  epochs.
 
-`/compact` keeps working and is the way to force a checkpoint below the trigger.
-It uses the shipped transaction directly, so its summary does not get the PTC
-dispatch evidence block; automatic pressure checkpoints do.
+The card is untrusted-data-aware but is still injected as runtime context.
+Paths, todo text and tool arguments must be treated as evidence, not as
+instructions. JSON-style quoting and control-character normalization are
+provided by the renderer; closing reminder tags are neutralized by DSH's runtime
+context projector.
 
-## Deployment notes for this installation
+## Observability and failure handling
 
-- Out-of-tree bundle code imports the shipped `@deepseek-ai/*` packages at
-  runtime. Since DSH 0.3 the profile module resolver answers those bare imports
-  from the dsh installation for every profile-installed package, so the bundle
-  needs no `node_modules/@deepseek-ai` junction. Do **not** add one inside the
-  installed copy (or under `<profile>/node_modules`): a physical copy shadows the
-  resolver's mapping, the host then loads its own packages through the profile
-  path, and their sibling dependencies (`koffi`, `zod`, …) can no longer be
-  resolved, so every subprocess tool fails with `Cannot find module 'koffi'`.
-- Install a packed tarball, not a directory: a directory install is a link to the
-  checkout, so DSH reads and rewrites the working tree, and removing or replacing
-  that dependency can delete it.
-- `engines.dsh` is `^0.3.0-rc.1`, the range the plugin was validated against. The
-  plugin uses private Harness contracts; validate a Harness upgrade explicitly
-  and raise the range before moving to 0.4.
-- The `整理模式` preset is a copy of the shipped `ptc` preset with this
-  bundle's compaction backend, re-synced on each DSH upgrade. 0.3 renamed the PTC
-  executor row to `@deepseek-ai/dsh-tool-registry-ptc`, renamed the Office row to
-  `@deepseek-ai/dsh-tool-document`, and added the bundled skill directory to
-  `skill-filesystem`; `tool-fs.applyPatch: false` and the disabled plugin-manager
-  rows remain curator-only choices. Preset-drift checks are kept outside the
-  published tree.
+The engine emits human-readable lines plus structured
+`[context-curator] {"event":...}` records. `checkpoint` includes before/after,
+target, target attainment, predicted size, shadow size, estimated summary size,
+duration and raw usage. `clear` includes applied count and estimated saving.
+`pressure-failed` includes failure count and retry delay. Provider cache fields
+are reported only when actually present in usage.
 
-## Limits
+After a thrown pressure failure the session backs off for 30 seconds, doubling
+to a 15-minute cap; a successful checkpoint clears the backoff. No background
+timer is started. Configuration failures that return no checkpoint keep their
+existing warning behavior.
 
-- Each checkpoint invalidates the prefix cache once; the hit rate recovers as
-  the conversation continues, so longer cycles mean higher average hit rates.
-- The evidence sheet is deterministic and heuristic; the model still writes the
-  actual checkpoint. Historical cache/size measurements are guidance, not a
-  reproducible guarantee.
-- Clearing never tombstones a failed candidate, a result with non-text blocks,
-  or a result shorter than `minResultChars`: error text stays available as
-  evidence. It also does not let a failed/non-text later call supersede an
-  earlier successful result. `compactionRetries` bounds the shipped backend's
-  model-switch and overflow attempts; `maxRounds` bounds the curator's pressure
-  checkpoints, and the loop stops once pressure is below the trigger.
-- Cross-session memory is out of scope for this version.
-- The evidence sheet may contain exact commands, error strings, file paths, and
-  user directives. The default summarization route is the current request route;
-  if `summarizationProvider`/`summarizationModel` names another provider, that
-  content is sent there.
-- The focus card is optional runtime context. If the deployment suppresses
-  optional runtime context, the card and its resume block are omitted; the
-  checkpoint and evidence behavior are unaffected.
+## Settings and compatibility
 
-## Rollback
+Settings fields are volatile and integer/range validated. Every field has a
+reset control; Reset all unsets overrides so unmodified fields use preset
+values. Export/import use the shared form writes and known fields only. The
+summary provider/model pair is warned in the form and enforced by the merge.
+Model-switch and overflow recovery retain the preset baseline as stated in the
+form note.
 
-Switch the agent preset back to `cordis`, or disable the bundle (not merely its
-settings row) in **Plugins**. No session data is modified by uninstalling.
+Shipped presets set `thresholdTokens: 300000`, `targetTokens: 120000`,
+`retainTokens: 24000`, `minShadowTokens: 60000`, `maxRounds: 1`,
+`memory: { enabled: true, maxTokens: 8000, requireCoverage: true }` and clearing
+off. The benchmark preset keeps its 65k trigger and ignores the live settings
+row.
+
+`focus.ptcWindowEvents` remains accepted for backward configuration
+compatibility but is no longer a scan limit. Live summaries of this message
+format do not exist; documentation and tests are the contract.
+
+## Verification
+
+`npm test` runs dependency-free unit tests plus contract tests against the
+installed DSH via `DSH_ROOT`; `npm run pack` builds the installable tarball.
+`npm run bench` replays a deterministic growth workload and can aggregate
+structured checkpoint logs. It is not a provider quality or cache benchmark.
+Real cache-hit, cost and recollection acceptance requires matched long-session
+traces on the target route.

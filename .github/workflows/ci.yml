@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-pack:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - name: Install the supported DSH release for contract tests
+        shell: bash
+        run: |
+          npm install -g @deepseek-ai/dsh@0.3.0-rc.2
+          echo "DSH_ROOT=$(npm root -g)/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+      - name: Run tests
+        shell: bash
+        run: npm test
+      - name: Build the installable tarball
+        shell: bash
+        run: npm run pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: context-curator-${{ matrix.os }}
+          path: dist/*.tgz

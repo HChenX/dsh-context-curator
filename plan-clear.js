@@ -49,7 +49,9 @@ function pollTarget(result) {
  * @param input.rules - `{ minResultChars, maxReplacementsPerPass, staleRead,
  *   duplicateCalls, stalePolls, excludeTools, duplicateTools, pollTools }`.
  * @param input.currentTurn - the open turn number, or null when unknown.
- * @returns replacements in surface order, each strictly smaller than its source.
+ * @returns all replacements in surface order, each strictly smaller than its
+ *   source. The caller prices them and applies the per-pass cap only after the
+ *   independent saving floors have authorized a category.
  */
 export function planClear(input) {
   const { results, rules } = input
@@ -176,8 +178,14 @@ export function planClear(input) {
         ? result.ptc.code
         : null
       if (code === null) continue
-      if (!groups.has(code)) groups.set(code, [])
-      groups.get(code).push(result)
+      // Identical code is not identical evidence: the program may also depend
+      // on time, randomness or external state, and read tools may return a new
+      // value after a write. Only a same-code, same-result later run can make
+      // the older result redundant.
+      if (typeof result.resultKey !== 'string' || result.resultKey.length === 0) continue
+      const key = `${code}\u0000${result.resultKey}`
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key).push(result)
     }
     for (const group of groups.values()) {
       for (let index = 0; index < group.length - 1; index += 1) {
@@ -221,7 +229,5 @@ export function planClear(input) {
     }
   }
 
-  return [...candidates.values()]
-    .sort((left, right) => left.seq - right.seq)
-    .slice(0, rules.maxReplacementsPerPass ?? Number.POSITIVE_INFINITY)
+  return [...candidates.values()].sort((left, right) => left.seq - right.seq)
 }

@@ -20,9 +20,9 @@ import { POLL_TOOLS, READ_ONLY_TOOLS, applyModelPolicy, resolveConfig, toBaseCon
 import { resolvePolicy, selectRange } from './policy.js'
 import { applyClear, currentTurnOf, locked } from './clear-apply.js'
 import { registerFocus } from './focus.js'
-import { buildEvidence, escapeCheckpointTags } from './evidence.js'
+import { escapeCheckpointTags } from './evidence.js'
 import { collectPtcFacts, renderPtcEvidence } from './ptc.js'
-import { mergeEvidence, summarizeCurator } from './summarize.js'
+import { summarizeCurator } from './summarize.js'
 import { mergeSettings, readSettings } from './settings.js'
 
 /**
@@ -72,6 +72,8 @@ export class CuratorEngine extends BasicCompactionEngine {
     // state across sessions or concurrent compactions.
     this.modelInfo = new Map()
     this.summarizeSpans = new Map()
+    this.summarySizes = new WeakMap()
+    this.failureBackoff = new WeakMap()
     // Always register the card; its own text provider returns '' while
     // `focus.enabled` is false, so the settings toggle works in both directions
     // without a restart.
@@ -111,6 +113,15 @@ export class CuratorEngine extends BasicCompactionEngine {
       this.ctx.logger?.info?.(`[context-curator] ${message}`)
     } catch {
       // Logging is best-effort.
+    }
+  }
+
+  /** Emit one machine-readable decision record alongside human logs. */
+  decision(event, fields = {}) {
+    try {
+      this.ctx.logger?.info?.(`[context-curator] ${JSON.stringify({ event, at: new Date().toISOString(), ...fields })}`)
+    } catch {
+      // Diagnostics are best-effort and must never block a turn.
     }
   }
 
@@ -199,7 +210,24 @@ export class CuratorEngine extends BasicCompactionEngine {
    */
   async compactIfNeeded(agent, trigger, signal) {
     if (trigger !== 'pressure') return super.compactIfNeeded(agent, trigger, signal)
-    return this.curatePressure(agent, signal)
+    const backoff = this.failureBackoff.get(agent.session)
+    if (backoff !== undefined && Date.now() < backoff.until) return null
+    try {
+      const result = await this.curatePressure(agent, signal)
+      if (result !== null) this.failureBackoff.delete(agent.session)
+      return result
+    } catch (error) {
+      const failures = (backoff?.failures ?? 0) + 1
+      const delayMs = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(5, failures - 1))
+      this.failureBackoff.set(agent.session, { failures, until: Date.now() + delayMs })
+      this.decision('pressure-failed', {
+        trigger,
+        failures,
+        retryAfterMs: delayMs,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      throw error
+    }
   }
 
   /** One pressure decision: measure, clear, then checkpoint when still hot. */
@@ -259,24 +287,28 @@ export class CuratorEngine extends BasicCompactionEngine {
 
     const before = measurement.totalTokens
     if (config.clear.enabled && config.clear.maxReplacementsPerPass > 0) {
-      let prunedResults = 0
-      try {
-        const pruned = this.ctx.get('toolResultPruner')?.pruneSession(session)
-        prunedResults = Array.isArray(pruned?.pruned) ? pruned.pruned.length : 0
-      } catch (error) {
-        this.log(`tool-result pruner failed: ${error instanceof Error ? error.message : String(error)}`)
-      }
+      // Do not call the shipped pruner here. It rewrites every over-budget
+      // result immediately (including current-turn output) without consulting
+      // the curator's eligibility rules or saving floors. The pressure path
+      // writes only replacements that the priced planner authorized.
       const cleared = applyClear(this.ctx, session, config, {
         duplicateTools: READ_ONLY_TOOLS,
         pollTools: POLL_TOOLS,
       })
-      // The pruner may have shortened results even when the clearing plan was
-      // not worth applying, so remeasure whenever either pass wrote something.
-      if (cleared.applied > 0 || prunedResults > 0) {
+      if (cleared.applied > 0) {
         measurement = this.ctx.tokenMeter.measure(session, header)
+        this.decision('clear', {
+          breaksPrefix: true,
+          provider: target.provider,
+          model: target.model,
+          before,
+          after: measurement.totalTokens,
+          applied: cleared.applied,
+          estimatedTokens: cleared.estimatedTokens,
+        })
         this.log(
-          `cleared ${cleared.applied} tool result(s), pruned ${prunedResults} long result(s) `
-          + `(~${cleared.estimatedTokens} tokens); pressure ${before} -> ${measurement.totalTokens}`,
+          `cleared ${cleared.applied} tool result(s) (~${cleared.estimatedTokens} tokens); `
+          + `pressure ${before} -> ${measurement.totalTokens}`,
         )
       }
     }
@@ -290,6 +322,7 @@ export class CuratorEngine extends BasicCompactionEngine {
 
     let last = null
     for (let round = 0; round < config.maxRounds; round += 1) {
+      const roundStarted = Date.now()
       const surface = session.surface.nodes
       let range
       try {
@@ -309,6 +342,8 @@ export class CuratorEngine extends BasicCompactionEngine {
           isToolResult: (seq) => session.eventAt(seq)?.type === 'tool/result',
           minShadowTokens: policy.minShadowTokens,
           protectedIndex: this.protectedIndex(session, config),
+          targetTokens: policy.target,
+          summaryTokenEstimate: this.summarySizeFor(session),
         })
       } catch (error) {
         // The surface moved between measurement and selection; the next step
@@ -322,9 +357,27 @@ export class CuratorEngine extends BasicCompactionEngine {
       }
       last = await this.compactRegion(surface[range.startIdx], surface[range.endIdx], agent, signal)
       measurement = this.ctx.tokenMeter.measure(session, header)
+      const summaryEvent = session.eventAt?.(last.summarySeq)
+      this.decision('checkpoint', {
+        breaksPrefix: true,
+        provider: target.provider,
+        model: target.model,
+        round,
+        before,
+        after: measurement.totalTokens,
+        target: policy.target,
+        targetMet: measurement.totalTokens <= policy.target,
+        predictedAfter: range.predictedAfterTokens,
+        shadowedNodes: last.shadowedSeqs.length,
+        shadowedTokens: last.shadowedTokenCount,
+        summaryTokensEstimate: this.summarySizeFor(session),
+        usage: summaryEvent?.data?.usage,
+        durationMs: Date.now() - roundStarted,
+      })
       this.log(
         `checkpoint shadowed ${last.shadowedSeqs.length} node(s) (~${last.shadowedTokenCount} tokens); `
-        + `pressure ${before} -> ${measurement.totalTokens} (target ${policy.target})`,
+        + `pressure ${before} -> ${measurement.totalTokens} `
+        + `(target ${policy.target}, targetMet ${measurement.totalTokens <= policy.target})`,
       )
       // `targetTokens` is the desired post-checkpoint working set, but once
       // pressure is back under the trigger another checkpoint would only cost
@@ -359,6 +412,32 @@ export class CuratorEngine extends BasicCompactionEngine {
     }
   }
 
+  /** Expected size of the next replacement summary for one session. */
+  summarySizeFor(session) {
+    return this.summarySizes.get(session)?.tokens ?? 0
+  }
+
+  /**
+   * Track the observed summary size with a bounded moving average. The range
+   * selector uses it to keep the predicted post-checkpoint working set near
+   * the configured target without changing policy on every single sample.
+   */
+  noteSummarySize(session, result) {
+    if (!session || !Array.isArray(result?.summary)) return
+    try {
+      const tokens = this.ctx.tokenMeter.estimateMessage({
+        role: 'user',
+        content: result.summary,
+      }) + 80
+      const previous = this.summarySizes.get(session)
+      this.summarySizes.set(session, {
+        tokens: previous === undefined ? tokens : Math.round((previous.tokens * 3 + tokens) / 4),
+      })
+    } catch {
+      // Sizing is an optimization; the actual shrink guard remains authoritative.
+    }
+  }
+
   /** PTC evidence for the checkpoint span, or an empty string. */
   ptcEvidenceFor(agent, config) {
     if (config.summary.includePtcEvidence === false) return ''
@@ -382,25 +461,12 @@ export class CuratorEngine extends BasicCompactionEngine {
    */
   async summarize(input, agent, signal) {
     const config = this.effective()
-    const mode = config.summary.mode
-    if (mode === 'basic') return neutralizeSummary(await super.summarize(input, agent, signal))
     const ptcEvidence = this.ptcEvidenceFor(agent, config)
-    if (mode === 'augment') {
-      const base = neutralizeSummary(await super.summarize(input, agent, signal))
-      const evidence = buildEvidence(input.messages, {
-        maxTokens: config.summary.evidenceMaxTokens,
-        includeFileLedger: config.summary.includeFileLedger,
-      })
-      const merged = mergeEvidence(evidence, ptcEvidence, config.summary.evidenceMaxTokens)
-      if (merged.length === 0) return base
-      // Keep the base call's usage/maxTokens/rawOutput metadata: it is the
-      // cost and replay record for the auxiliary request.
-      return {
-        ...base,
-        summary: [{ type: 'text', text: merged }, ...base.summary],
-      }
-    }
-    return neutralizeSummary(await summarizeCurator(this.ctx, config, { ...input, ptcEvidence }, agent, signal))
+    const result = neutralizeSummary(await summarizeCurator(
+      this.ctx, config, { ...input, ptcEvidence }, agent, signal,
+    ))
+    this.noteSummarySize(agent?.session, result)
+    return result
   }
 }
 

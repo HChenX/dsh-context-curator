@@ -1,6 +1,6 @@
 {
   "name": "@hchenx/dsh-context-curator",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "license": "MIT",
   "author": "HChenX <HChen_LXi@outlook.com>",
@@ -43,18 +43,22 @@
     "focus.js",
     "focus-render.js",
     "ptc.js",
+    "memory.js",
     "cordis.patch.yml",
     "locale",
     "docs",
     "scripts/pack.mjs",
+    "scripts/bench.mjs",
     "icon.svg",
     "NOTICE"
   ],
   "scripts": {
-    "pack": "node scripts/pack.mjs"
+    "pack": "node scripts/pack.mjs",
+    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/contract.test.js test/core.test.js test/memory-focus.test.js test/summarize.test.js",
+    "bench": "node scripts/bench.mjs"
   },
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "0.3.0-rc.2"
   },
   "dsh": {
     "bundle": {

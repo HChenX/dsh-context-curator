@@ -3,6 +3,11 @@
  * unit-tested without the Harness runtime.
  */
 
+/** Normalize control characters so one untrusted field stays on one line. */
+function singleLine(value) {
+  return String(value).replaceAll(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim()
+}
+
 /** One-line target for a tool call, used by the post-checkpoint resume card. */
 export function actionTarget(args) {
   if (args === null || typeof args !== 'object') return ''
@@ -24,7 +29,7 @@ export function actionTarget(args) {
 /** Fold one todo item into a stable marker line. */
 export function todoLine(todo) {
   const status = todo?.status === 'completed' ? 'x' : todo?.status === 'in_progress' ? '~' : ' '
-  const content = typeof todo?.content === 'string' ? todo.content : ''
+  const content = typeof todo?.content === 'string' ? singleLine(todo.content) : ''
   return `- [${status}] ${content}`
 }
 
@@ -50,7 +55,7 @@ export function renderFocus(state, maxChars) {
   const lines = []
   if (state.goal !== null && state.goal !== undefined) {
     const phase = state.goal.phase === undefined ? '' : ` (${state.goal.phase})`
-    lines.push(`Current goal: ${state.goal.objective}${phase}`)
+    lines.push(`Current goal: ${singleLine(state.goal.objective)}${phase}`)
   }
   if (Array.isArray(state.todos) && state.todos.length > 0) {
     // "Open todos" must not be crowded out by completed items.
@@ -62,13 +67,14 @@ export function renderFocus(state, maxChars) {
   }
   if (Array.isArray(state.resume) && state.resume.length > 0) {
     lines.push('Resume after checkpoint:')
-    for (const item of state.resume.slice(0, 3)) lines.push(`- ${item}`)
+    for (const item of state.resume.slice(0, 3)) lines.push(`- ${singleLine(item)}`)
   }
   if (typeof state.lastInstruction === 'string' && state.lastInstruction.length > 0) {
-    lines.push(`Last user instruction: ${state.lastInstruction}`)
+    lines.push(`Last user instruction: ${singleLine(state.lastInstruction)}`)
   }
   if (Array.isArray(state.files) && state.files.length > 0) {
-    lines.push('Recently touched: ' + state.files.slice(0, 6).map(file => `${file.path} (${file.op})`).join(', '))
+    lines.push('Recently touched: ' + state.files.slice(0, 6)
+      .map(file => `${singleLine(file.path)} (${singleLine(file.op)})`).join(', '))
   }
   if (lines.length === 0) return ''
 

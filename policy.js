@@ -77,6 +77,8 @@ export function resolvePolicy(config, info, header) {
  * @param input.retainToolResults - last N tool results kept whole regardless of the token tail.
  * @param input.minShadowTokens - minimum priced size of the shadowed span.
  * @param input.protectedIndex - first index the range end must stay below, or null.
+ * @param input.targetTokens - desired post-checkpoint working set, or null.
+ * @param input.summaryTokenEstimate - expected price of the replacement summary.
  * @returns inclusive index range and its priced size, or null when no useful span exists.
  */
 export function selectRange(input) {
@@ -89,46 +91,85 @@ export function selectRange(input) {
   }
   const firstIdx = systemHeadSeq !== null && surface[0] === systemHeadSeq ? 1 : 0
 
-  let accumulated = 0
-  let keepFrom = nodes.length
-  for (let index = nodes.length - 1; index >= 0; index -= 1) {
-    accumulated += nodes[index].tokens
-    keepFrom = index
-    if (accumulated >= retainTokens) break
+  const price = (from, to) => {
+    let total = 0
+    for (let index = from; index < to; index += 1) total += nodes[index].tokens
+    return total
   }
-  if (keepFrom >= nodes.length) keepFrom = nodes.length - 1
+  const totalTokens = price(0, nodes.length)
 
-  // Keep the last N tool results whole: a single large read must not be cut in
-  // half just because the token tail happened to be smaller.
-  if (input.retainToolResults > 0 && typeof input.isToolResult === 'function') {
-    let seen = 0
-    let index = surface.length - 1
-    for (; index >= firstIdx; index -= 1) {
-      if (input.isToolResult(surface[index])) seen += 1
-      if (seen >= input.retainToolResults) break
+  /** Keep a priced recent tail, plus the hard retention guarantees. */
+  const keepBoundary = (minimumTailTokens) => {
+    let accumulated = 0
+    let boundary = nodes.length
+    for (let index = nodes.length - 1; index >= 0; index -= 1) {
+      accumulated += nodes[index].tokens
+      boundary = index
+      if (accumulated >= minimumTailTokens) break
     }
-    if (seen >= input.retainToolResults && index < keepFrom) keepFrom = index
+    if (boundary >= nodes.length) boundary = nodes.length - 1
+
+    // Keep the last N tool results whole: a single large read must not be cut
+    // in half just because the token tail happened to be smaller.
+    if (input.retainToolResults > 0 && typeof input.isToolResult === 'function') {
+      let seen = 0
+      let index = surface.length - 1
+      for (; index >= firstIdx; index -= 1) {
+        if (input.isToolResult(surface[index])) seen += 1
+        if (seen >= input.retainToolResults) break
+      }
+      if (seen >= input.retainToolResults && index < boundary) boundary = index
+    }
+
+    // Best-effort instruction protection: keep the last user message only
+    // when doing so still leaves a useful span. A single old instruction at
+    // the head of a long turn must not make compaction impossible; the
+    // evidence sheet and checkpoint carry it instead.
+    if (input.protectedIndex !== null && input.protectedIndex < boundary) {
+      const candidate = input.protectedIndex
+      if (candidate > firstIdx && price(firstIdx, candidate) >= minShadowTokens) boundary = candidate
+    }
+
+    while (boundary > firstIdx && !isBalancedBefore(surface[boundary])) boundary -= 1
+    return boundary
   }
 
-  // Best-effort instruction protection: keep the last user message only when
-  // doing so still leaves a useful span. A single old instruction at the head
-  // of a long turn must not make compaction impossible; the summary carries it
-  // verbatim instead.
-  if (input.protectedIndex !== null && input.protectedIndex < keepFrom) {
-    const candidate = input.protectedIndex
-    let candidateShadowed = 0
-    for (let index = firstIdx; index < candidate; index += 1) candidateShadowed += nodes[index].tokens
-    if (candidate > firstIdx && candidateShadowed >= minShadowTokens) keepFrom = candidate
+  // The old selection cut everything older than the retention tail. That made
+  // `targetTokens` inert and often threw away far more recent work than the
+  // target asked for. Start at the boundary which retains enough work to land
+  // near the target after paying for the summary, then fall back to the
+  // retention-only boundary when the target-shaped cut is below minShadow.
+  const target = Number.isFinite(input.targetTokens) && input.targetTokens > 0
+    ? input.targetTokens
+    : null
+  const summaryEstimate = Number.isFinite(input.summaryTokenEstimate) && input.summaryTokenEstimate > 0
+    ? input.summaryTokenEstimate
+    : 0
+  // Post-checkpoint size is retainedTail + replacementSummary. Retaining
+  // `target - summaryEstimate` therefore lands near the target after the
+  // summary is inserted; using total-minus-target here would count the summary
+  // twice and overshoot the target.
+  const desiredRetain = target === null ? 0 : Math.max(0, target - summaryEstimate)
+  const baseBoundary = keepBoundary(retainTokens)
+  const targetBoundary = desiredRetain > 0 ? keepBoundary(desiredRetain) : baseBoundary
+
+  // baseBoundary is the earliest boundary allowed by the verbatim retention
+  // guarantee. A smaller targetBoundary retains more recent work and is the
+  // target-shaped choice; a larger one would violate retention.
+  let keepFrom = Math.min(baseBoundary, targetBoundary)
+  let shadowed = price(firstIdx, keepFrom)
+  if (keepFrom <= firstIdx || shadowed < minShadowTokens) {
+    keepFrom = baseBoundary
+    shadowed = price(firstIdx, keepFrom)
   }
+  if (keepFrom <= firstIdx || shadowed < minShadowTokens) return null
 
-  while (keepFrom > firstIdx && !isBalancedBefore(surface[keepFrom])) keepFrom -= 1
-  if (keepFrom <= firstIdx) return null
-
-  let shadowed = 0
-  for (let index = firstIdx; index < keepFrom; index += 1) shadowed += nodes[index].tokens
-  if (shadowed < minShadowTokens) return null
-
-  return Object.freeze({ startIdx: firstIdx, endIdx: keepFrom - 1, shadowedTokens: shadowed })
+  return Object.freeze({
+    startIdx: firstIdx,
+    endIdx: keepFrom - 1,
+    shadowedTokens: shadowed,
+    predictedAfterTokens: totalTokens - shadowed + summaryEstimate,
+  })
 }
 
 /**

@@ -37,37 +37,37 @@ const SUSPICIOUS_RETAINED_TOOL_RESULTS = 10
 /** Live settings provider (`ctx.curatorSettings`). */
 export class CuratorSettings extends Service {
   static Config = z.object({
-    thresholdTokens: z.number().min(0).max(10_000_000).default(300000)
+    thresholdTokens: z.number().step(1).min(0).max(10_000_000).default(300000)
       .description('Trigger in tokens; 0 compacts only at the window budget.').volatile(),
-    targetTokens: z.number().min(2000).max(10_000_000).default(120000)
+    targetTokens: z.number().step(1).min(2000).max(10_000_000).default(120000)
       .description('Working set to compact down to, in tokens.').volatile(),
-    retainTokens: z.number().min(1000).max(10_000_000).default(24000)
+    retainTokens: z.number().step(1).min(1000).max(10_000_000).default(24000)
       .description('Recent tail kept verbatim, in tokens.').volatile(),
-    retainToolResults: z.number().min(0).max(50).default(3)
+    retainToolResults: z.number().step(1).min(0).max(50).default(3)
       .description('Last N tool results kept whole regardless of the token tail.').volatile(),
-    headroomTokens: z.number().min(0).max(10_000_000).default(32768)
+    headroomTokens: z.number().step(1).min(0).max(10_000_000).default(32768)
       .description('Completion reserve subtracted before compaction.').volatile(),
-    maxTokens: z.number().min(1024).max(100_000).default(16384)
+    maxTokens: z.number().step(1).min(1024).max(100_000).default(16384)
       .description('Summary output cap in tokens.').volatile(),
-    minShadowTokens: z.number().min(0).max(10_000_000).default(60000)
+    minShadowTokens: z.number().step(1).min(0).max(10_000_000).default(60000)
       .description('Smallest span worth rewriting, in tokens; scaled down on small windows.').volatile(),
-    maxRounds: z.number().min(1).max(10).default(3)
+    maxRounds: z.number().step(1).min(1).max(10).default(1)
       .description('Checkpoints one pressure check may run before leaving the rest to the next step.').volatile(),
     auto: z.boolean().default(true)
       .description('Run automatic pressure, model-switch, and overflow compaction.').volatile(),
     clearEnabled: z.boolean().default(false)
       .description('Deterministically clear stale tool results before checkpointing.').volatile(),
-    clearAtTokens: z.number().min(0).max(10_000_000).default(220000)
+    clearAtTokens: z.number().step(1).min(0).max(10_000_000).default(220000)
       .description('Pressure at which clearing starts, when enabled.').volatile(),
-    minClearTokens: z.number().min(0).max(10_000_000).default(40000)
+    minClearTokens: z.number().step(1).min(0).max(10_000_000).default(40000)
       .description('Smallest estimated token saving worth a clearing pass.').volatile(),
     ptcDuplicatePrograms: z.boolean().default(true)
       .description('Clear older duplicate results of read-only PTC run_code programs.').volatile(),
-    ptcMinClearTokens: z.number().min(0).max(10_000_000).default(2000)
+    ptcMinClearTokens: z.number().step(1).min(0).max(10_000_000).default(2000)
       .description('Separate clearing saving floor for PTC duplicate programs.').volatile(),
-    minResultChars: z.number().min(0).max(10_000_000).default(200)
+    minResultChars: z.number().step(1).min(0).max(10_000_000).default(200)
       .description('Shortest tool result clearing may tombstone, in characters.').volatile(),
-    maxReplacementsPerPass: z.number().min(0).max(200).default(40)
+    maxReplacementsPerPass: z.number().step(1).min(0).max(200).default(40)
       .description('Most tool results one clearing pass may replace; 0 disables clearing.').volatile(),
     clearStaleRead: z.boolean().default(true)
       .description('Clear an older read whose file was read or edited again later.').volatile(),
@@ -83,15 +83,21 @@ export class CuratorSettings extends Service {
       .description('Provider id for the checkpoint summary; empty uses the routed provider.').volatile(),
     summarizationModel: z.string().default('')
       .description('Model id for the checkpoint summary; empty uses the routed model.').volatile(),
-    evidenceMaxTokens: z.number().min(0).max(100_000).default(2000)
+    evidenceMaxTokens: z.number().step(1).min(0).max(100_000).default(2000)
       .description('Budget for the evidence sheet in the summary prompt.').volatile(),
     includeFileLedger: z.boolean().default(true)
       .description('Include the touched-file ledger in the evidence sheet.').volatile(),
     includePtcEvidence: z.boolean().default(true)
       .description('Include PTC dispatch facts in the evidence sheet.').volatile(),
+    memoryEnabled: z.boolean().default(true)
+      .description('Append and carry a deterministic checkpoint memory ledger.').volatile(),
+    memoryMaxTokens: z.number().step(1).min(1000).max(100_000).default(8000)
+      .description('Token budget for the durable memory ledger.').volatile(),
+    memoryRequireCoverage: z.boolean().default(true)
+      .description('Require the generated summary to cite every protected ledger item.').volatile(),
     focusEnabled: z.boolean().default(true)
       .description('Append the tail focus card.').volatile(),
-    focusMaxChars: z.number().min(200).max(20_000).default(1600)
+    focusMaxChars: z.number().step(1).min(200).max(20_000).default(1600)
       .description('Character budget for the focus card.').volatile(),
     includeGoal: z.boolean().default(true)
       .description('Show the current goal in the focus card.').volatile(),
@@ -105,7 +111,7 @@ export class CuratorSettings extends Service {
       .description('Show the one-shot resume card after a checkpoint.').volatile(),
     includePtcDispatch: z.boolean().default(true)
       .description('Use PTC dispatch events for focus-card todos, files and actions.').volatile(),
-    ptcWindowEvents: z.number().min(100).max(10_000).default(1200)
+    ptcWindowEvents: z.number().step(1).min(100).max(10_000).default(1200)
       .description('Recent event window scanned for PTC focus facts.').volatile(),
     protectLastUserMessage: z.boolean().default(true)
       .description('Keep the latest user message out of a replaced span when possible.').volatile(),
@@ -190,6 +196,20 @@ export function mergeSettings(base, settings, warnings = []) {
   if (settings === null || settings === undefined) return base
   const summaryMode = SUMMARY_MODES.has(settings.summaryMode) ? settings.summaryMode : base.summary.mode
   const language = LANGUAGES.has(settings.summaryLanguage) ? settings.summaryLanguage : base.summary.language
+  let summaryProvider = typeof settings.summarizationProvider === 'string'
+    ? settings.summarizationProvider.trim()
+    : base.summarizationProvider
+  let summaryModel = typeof settings.summarizationModel === 'string'
+    ? settings.summarizationModel.trim()
+    : base.summarizationModel
+  if ((summaryProvider.length === 0) !== (summaryModel.length === 0)) {
+    warnings.push(
+      'summarizationProvider and summarizationModel must be set together; '
+      + 'keeping the previous effective summary route',
+    )
+    summaryProvider = base.summarizationProvider
+    summaryModel = base.summarizationModel
+  }
   let thresholdTokens = integerOr(settings.thresholdTokens, base.thresholdTokens ?? 0, 0, 10_000_000) || null
   if (thresholdTokens !== null && thresholdTokens < MIN_TRIGGER_TOKENS) {
     warnings.push(
@@ -268,12 +288,8 @@ export function mergeSettings(base, settings, warnings = []) {
     minShadowTokens,
     maxRounds: integerOr(settings.maxRounds, base.maxRounds, 1, 10),
     auto: booleanOr(settings.auto, base.auto),
-    summarizationProvider: typeof settings.summarizationProvider === 'string'
-      ? settings.summarizationProvider.trim()
-      : base.summarizationProvider,
-    summarizationModel: typeof settings.summarizationModel === 'string'
-      ? settings.summarizationModel.trim()
-      : base.summarizationModel,
+    summarizationProvider: summaryProvider,
+    summarizationModel: summaryModel,
     clear: {
       ...base.clear,
       enabled: clearEnabled,
@@ -294,6 +310,12 @@ export function mergeSettings(base, settings, warnings = []) {
       evidenceMaxTokens: integerOr(settings.evidenceMaxTokens, base.summary.evidenceMaxTokens, 0, 100_000),
       includeFileLedger: booleanOr(settings.includeFileLedger, base.summary.includeFileLedger),
       includePtcEvidence: booleanOr(settings.includePtcEvidence, base.summary.includePtcEvidence),
+    },
+    memory: {
+      ...base.memory,
+      enabled: booleanOr(settings.memoryEnabled, base.memory.enabled),
+      maxTokens: integerOr(settings.memoryMaxTokens, base.memory.maxTokens, 1000, 100_000),
+      requireCoverage: booleanOr(settings.memoryRequireCoverage, base.memory.requireCoverage),
     },
     focus: {
       ...base.focus,

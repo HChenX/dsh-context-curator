@@ -1,16 +1,19 @@
 /**
- * Tail focus card: a deterministic, low-noise reminder of the current goal,
- * open todos, recently touched files, and the user's latest instruction.
+ * Tail focus anchor.
  *
- * It is registered as runtime context, so the loop appends it as a
- * `<system-reminder>` user message at the tail only when its rendered text
- * changes. Tail appends never invalidate the cached prefix.
+ * The card is a checkpoint-epoch snapshot, not a live status panel. Runtime
+ * context is append-only, so re-rendering it on every file or todo change used
+ * to leave every old snapshot in the transcript. The projection below is
+ * updated incrementally, but its rendered text is frozen until the next
+ * successful checkpoint (or an explicit display-setting change).
  */
 
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { parseArgs } from './evidence.js'
 import { actionTarget, clipInstruction, renderFocus } from './focus-render.js'
-import { isPtcSession } from './ptc.js'
+
+/** Weak per-session projections: no ended session is retained by the plugin. */
+const PROJECTIONS = new WeakMap()
 
 /** Dispatch arguments are objects; direct tool-call arguments are JSON strings. */
 function objectArgs(value) {
@@ -18,63 +21,145 @@ function objectArgs(value) {
   return parseArgs(value)
 }
 
-/**
- * Start seq of the currently open turn, or null when no turn is open.
- * A user instruction may sit thousands of events behind the tail in a long
- * tool-heavy turn, so the focus card must not use a fixed small window for it.
- */
-function currentTurnStartSeq(session) {
-  for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
-    const event = session.eventAt(SessionSeq(seq))
-    if (event?.type === 'turn/end') return null
-    if (event?.type === 'turn/start') return Number(event.seq)
+function textOf(content) {
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('')
+}
+
+function newProjection() {
+  return {
+    cursor: 0,
+    epochSeq: -1,
+    recentActions: [],
+    resultErrors: new Map(),
+    files: [],
+    todos: null,
+    lastInstruction: null,
+    resumePtc: [],
+    resumeDirect: [],
+    hasPtcDispatch: false,
+    anchor: null,
   }
-  return null
 }
 
-/**
- * Latest direct user instruction in one inclusive seq range, or null.
- * @param session - live session.
- * @param from - newest seq to inspect.
- * @param to - oldest seq to inspect.
- */
-function findUserInstruction(session, from, to) {
-  for (let seq = from; seq >= to; seq -= 1) {
-    const event = session.eventAt(SessionSeq(seq))
-    if (event?.type !== 'user/message' || event.data?.source?.kind !== 'user') continue
-    const text = Array.isArray(event.data.content)
-      ? event.data.content.filter(block => block?.type === 'text').map(block => block.text).join('')
-      : ''
-    if (text.trim().length > 0) return clipInstruction(text)
+function eventAt(session, seq) {
+  try {
+    return session.eventAt(SessionSeq(seq))
+  } catch {
+    return undefined
   }
-  return null
 }
 
-/**
- * Latest direct user instruction, scanning the whole open turn (falling back
- * to the previous turn when a continuation turn starts without a user message,
- * and to the recent window when no turn boundary is available).
- */
-function lastUserInstruction(session) {
-  const end = Number(session.seq) - 1
-  const turnStart = currentTurnStartSeq(session)
-  const floor = turnStart ?? Math.max(0, end - 600)
-  const inTurn = findUserInstruction(session, end, floor)
-  if (inTurn !== null || turnStart === null || turnStart === 0) return inTurn
-  // Goal rounds and scheduled continuations can open a turn without a new user
-  // message; the last user instruction then belongs to a previous turn.
-  return findUserInstruction(session, turnStart - 1, 0)
+function addAction(projection, source, seq, callId, name, rawArgs) {
+  if (name === 'todo_write') {
+    const args = objectArgs(rawArgs)
+    if (args !== null && Array.isArray(args.todos)) projection.todos = args.todos
+    return
+  }
+  const args = objectArgs(rawArgs)
+  const action = { source, seq, callId, name, args }
+  projection.recentActions.push(action)
+  if (projection.recentActions.length > 24) projection.recentActions.shift()
+  if (callId !== undefined) projection.resultErrors.set(callId, false)
+  if (args !== null && typeof args.file_path === 'string'
+    && (name === 'read' || name === 'edit' || name === 'write')) {
+    projection.files = [
+      { path: args.file_path, op: name },
+      ...projection.files.filter(file => file.path !== args.file_path),
+    ].slice(0, 6)
+  }
 }
 
-/**
- * Collect focus state from the live session. The scan is bounded and
- * deterministic; every failure degrades to an empty card.
- * @param ctx - plugin context (optional `goals` service).
- * @param agent - the assembling agent.
- * @param options - which parts to include.
- * @returns the collected state.
- */
-export function collectFocusState(ctx, agent, options) {
+function formatResume(actions, errors) {
+  return actions.map(action => {
+    const target = actionTarget(action.args)
+    const error = errors.get(action.callId) === true ? ' (error)' : ''
+    return `${action.name}${target.length > 0 ? ` ${target}` : ''}${error}`
+  })
+}
+
+/** Fold only newly appended events into the session's projection. */
+function updateProjection(session) {
+  let projection = PROJECTIONS.get(session)
+  if (projection === undefined) {
+    projection = newProjection()
+    PROJECTIONS.set(session, projection)
+  }
+  const end = Number(session.seq)
+  for (let seq = projection.cursor; seq < end; seq += 1) {
+    const event = eventAt(session, seq)
+    if (event === undefined) continue
+    if (event.type === 'compaction/summary') {
+      const eligible = projection.recentActions
+      const ptc = eligible.filter(action => action.source === 'ptc').slice(-3)
+      const direct = eligible.filter(action => action.source === 'direct').slice(-3)
+      projection.resumePtc = formatResume(ptc, projection.resultErrors)
+      projection.resumeDirect = formatResume(direct, projection.resultErrors)
+      projection.epochSeq = Number(event.seq)
+      // Calls before the checkpoint are now represented by the resume card and
+      // the visible tail. A later compaction must only describe its own epoch.
+      projection.recentActions = []
+      projection.resultErrors = new Map()
+      continue
+    }
+    if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
+      const text = textOf(event.data.content)
+      if (text.trim().length > 0) projection.lastInstruction = clipInstruction(text)
+      continue
+    }
+    if (event.type === 'tool/ptc-dispatch-start') {
+      projection.hasPtcDispatch = true
+      addAction(
+        projection,
+        'ptc',
+        seq,
+        event.data?.subCallId,
+        typeof event.data?.name === 'string' ? event.data.name : 'tool',
+        event.data?.arguments,
+      )
+      continue
+    }
+    if (event.type === 'tool/ptc-dispatch') {
+      projection.hasPtcDispatch = true
+      const callId = event.data?.subCallId
+      if (callId !== undefined && projection.resultErrors.has(callId)) {
+        projection.resultErrors.set(callId, event.data?.isError === true)
+      }
+      continue
+    }
+    if (event.type === 'tool/call') {
+      addAction(
+        projection,
+        'direct',
+        seq,
+        event.data?.callId,
+        typeof event.data?.name === 'string' ? event.data.name : 'tool',
+        event.data?.arguments,
+      )
+      continue
+    }
+    if (event.type === 'tool/result') {
+      const message = event.data?.message
+      const callId = message?.toolCallId ?? message?.source?.callId
+      if (callId !== undefined && projection.resultErrors.has(callId)) {
+        projection.resultErrors.set(callId, message?.isError === true)
+      }
+    }
+  }
+  projection.cursor = end
+  return projection
+}
+
+function selectResume(projection, options) {
+  if (options.includePtcDispatch !== false && projection.hasPtcDispatch
+    && projection.resumePtc.length > 0) return projection.resumePtc
+  return projection.resumeDirect
+}
+
+function currentState(ctx, agent, projection, options) {
   const state = { goal: null, todos: [], files: [], lastInstruction: null, resume: [] }
   if (options.includeGoal) {
     try {
@@ -87,102 +172,54 @@ export function collectFocusState(ctx, agent, options) {
       // A goal read is best-effort.
     }
   }
-
-  const session = agent?.session
-  if (!session) return state
-
-  let todos = null
-  let lastCompactionSeq = -1
-  let lastFocusSeq = -1
-  const files = []
-  const seenPaths = new Set()
-  const resultErrors = new Map()
-  const recentActions = []
-  const ptc = options.includePtcDispatch !== false && isPtcSession(session)
-  const windowEvents = ptc ? (options.ptcWindowEvents ?? 1200) : 600
-  const floor = Math.max(0, Number(session.seq) - windowEvents)
-
-  for (let seq = Number(session.seq) - 1; seq >= floor; seq -= 1) {
-    const event = session.eventAt(SessionSeq(seq))
-    if (event === undefined) continue
-    if (lastCompactionSeq < 0 && event.type === 'compaction/summary') lastCompactionSeq = Number(event.seq)
-    if (lastFocusSeq < 0 && event.type === 'user/message'
-      && event.data?.source?.kind === 'runtime-context'
-      && (event.data.source.sections ?? []).some(section => section.name === 'curator:focus')) {
-      lastFocusSeq = Number(event.seq)
-    }
-    if (event.type === 'tool/ptc-dispatch') {
-      const subCallId = event.data?.subCallId
-      if (subCallId !== undefined) resultErrors.set(subCallId, event.data?.isError === true)
-      continue
-    }
-    if (ptc && event.type === 'tool/ptc-dispatch-start') {
-      const name = event.data?.name
-      const args = objectArgs(event.data?.arguments)
-      if (recentActions.length < 3 && name !== 'todo_write') {
-        recentActions.push({ callId: event.data?.subCallId, name, args, seq: Number(event.seq) })
-      }
-      if (todos === null && name === 'todo_write' && Array.isArray(args?.todos)) {
-        todos = args.todos
-      }
-      if ((name === 'read' || name === 'edit' || name === 'write') && files.length < 6) {
-        const path = args !== null && typeof args.file_path === 'string' ? args.file_path : null
-        if (path !== null && !seenPaths.has(path)) {
-          seenPaths.add(path)
-          files.push({ path, op: name })
-        }
-      }
-    }
-    if (event.type === 'tool/result') {
-      const callId = event.data?.message?.toolCallId ?? event.data?.message?.source?.callId
-      if (callId !== undefined) resultErrors.set(callId, event.data?.message?.isError === true)
-    }
-    if (event.type === 'tool/call') {
-      const name = event.data?.name
-      // Under PTC the only direct call is run_code; its inner calls are the
-      // useful focus material. Do not let the wrapper crowd out those calls.
-      if (ptc && name === 'run_code') continue
-      if (recentActions.length < 3 && name !== 'todo_write') {
-        recentActions.push({ callId: event.data.callId, name, args: parseArgs(event.data.arguments), seq: Number(event.seq) })
-      }
-      if (todos === null && name === 'todo_write') {
-        const args = parseArgs(event.data.arguments)
-        if (args !== null && Array.isArray(args.todos)) todos = args.todos
-      }
-      if ((name === 'read' || name === 'edit' || name === 'write') && files.length < 6) {
-        const args = parseArgs(event.data.arguments)
-        const path = args !== null && typeof args.file_path === 'string' ? args.file_path : null
-        if (path !== null && !seenPaths.has(path)) {
-          seenPaths.add(path)
-          files.push({ path, op: name })
-        }
-      }
-    }
-  }
-
-  // The card is emitted between the checkpoint and the next focus snapshot:
-  // one resume card per compaction, listing what the session just did. Only
-  // calls that landed before the checkpoint belong to it; a call appended
-  // after the surface was replaced is already visible and must not be reported
-  // as "resume".
-  if (options.includeResume && lastCompactionSeq > lastFocusSeq) {
-    state.resume = recentActions
-      .filter(action => action.seq < lastCompactionSeq)
-      .map((action) => {
-        const target = actionTarget(action.args)
-        const error = resultErrors.get(action.callId) === true ? ' (error)' : ''
-        return `${action.name}${target.length > 0 ? ` ${target}` : ''}${error}`
-      })
-  }
-
-  if (options.includeLastInstruction) state.lastInstruction = lastUserInstruction(session)
-  if (options.includeTodos && todos !== null) state.todos = todos
-  if (options.includeRecentFiles) state.files = files
+  if (options.includeResume) state.resume = selectResume(projection, options)
+  if (options.includeLastInstruction) state.lastInstruction = projection.lastInstruction
+  if (options.includeTodos && projection.todos !== null) state.todos = projection.todos
+  if (options.includeRecentFiles) state.files = projection.files
   return state
 }
 
+function anchorKey(projection, options) {
+  return [
+    projection.epochSeq,
+    options.maxChars,
+    options.includeGoal === true,
+    options.includeTodos === true,
+    options.includeRecentFiles === true,
+    options.includeLastInstruction === true,
+    options.includeResume !== false,
+    options.includePtcDispatch !== false,
+  ].join('|')
+}
+
 /**
- * Register the focus card as runtime context for the lifetime of `ctx`.
+ * Return the frozen focus text for the current checkpoint epoch. The first
+ * call scans the session once; later calls fold only appended events.
+ */
+export function focusAnchorText(ctx, agent, options) {
+  const session = agent?.session
+  if (!session) return ''
+  const projection = updateProjection(session)
+  const key = anchorKey(projection, options)
+  if (projection.anchor?.key !== key) {
+    const state = currentState(ctx, agent, projection, options)
+    projection.anchor = { key, state, text: renderFocus(state, options.maxChars) }
+  }
+  return projection.anchor.text
+}
+
+/**
+ * Compatibility entry point for consumers that need the structured anchor
+ * state. It follows the same epoch freeze as the rendered card.
+ */
+export function collectFocusState(ctx, agent, options) {
+  focusAnchorText(ctx, agent, options)
+  return PROJECTIONS.get(agent.session)?.anchor?.state
+    ?? { goal: null, todos: [], files: [], lastInstruction: null, resume: [] }
+}
+
+/**
+ * Register the focus anchor as runtime context for the lifetime of `ctx`.
  * @param ctx - plugin context with the `systemPrompt` service.
  * @param configOrProvider - resolved config, or a function returning the
  *   current config so the settings row can change the card live.
@@ -199,7 +236,7 @@ export function registerFocus(ctx, configOrProvider) {
         if (!agent?.session) return ''
         const current = read()
         if (!current.focus.enabled) return ''
-        return renderFocus(collectFocusState(ctx, agent, current.focus), current.focus.maxChars)
+        return focusAnchorText(ctx, agent, current.focus)
       } catch {
         return ''
       }

@@ -24,7 +24,10 @@ export const DEFAULTS = Object.freeze({
   // summary call costs about as much as the tokens it frees (measured on a
   // shallow 41k reclaim), so the range is left for the next, deeper cut.
   minShadowTokens: 60_000,
-  maxRounds: 3,
+  // One pressure check performs at most one checkpoint by default. A second
+  // one in the same step would invalidate the prefix again before the provider
+  // has had a chance to reuse the first replacement.
+  maxRounds: 1,
   keepCurrentTurn: false,
   protectLastUserMessage: true,
   maxTokens: 16_384,
@@ -62,6 +65,11 @@ export const DEFAULTS = Object.freeze({
     includePtcEvidence: true,
     evidenceMaxTokens: 2000,
   }),
+  memory: Object.freeze({
+    enabled: true,
+    maxTokens: 8000,
+    requireCoverage: true,
+  }),
   focus: Object.freeze({
     enabled: true,
     // After PLUGIN_CLIS (220) so the card lands at the very tail.
@@ -83,7 +91,7 @@ const TOP_LEVEL_KEYS = new Set([
   'minShadowTokens', 'maxRounds', 'keepCurrentTurn', 'protectLastUserMessage',
   'maxTokens', 'compactionRetries', 'maxOverflowRetries', 'auto',
   'summarizationProvider', 'summarizationModel', 'modelPolicies',
-  'clear', 'summary', 'focus',
+  'clear', 'summary', 'memory', 'focus',
 ])
 
 const CLEAR_KEYS = new Set([
@@ -92,6 +100,7 @@ const CLEAR_KEYS = new Set([
 ])
 
 const SUMMARY_KEYS = new Set(['mode', 'language', 'includeFileLedger', 'includePtcEvidence', 'evidenceMaxTokens'])
+const MEMORY_KEYS = new Set(['enabled', 'maxTokens', 'requireCoverage'])
 
 const FOCUS_KEYS = new Set([
   'enabled', 'order', 'maxChars', 'includeGoal', 'includeTodos',
@@ -100,6 +109,10 @@ const FOCUS_KEYS = new Set([
 
 const SUMMARY_MODES = new Set(['curator', 'augment', 'basic'])
 const LANGUAGES = new Set(['auto', 'en', 'zh'])
+const MODEL_POLICY_INPUT_KEYS = new Set([
+  'provider', 'model', 'thresholdTokens', 'headroomTokens', 'retainTokens', 'maxTokens',
+  'summarizationProvider', 'summarizationModel', 'compactionRetries', 'maxOverflowRetries',
+])
 
 /** Reject a key that no configuration layer consumes. */
 function rejectUnknown(source, allowed, name) {
@@ -140,6 +153,50 @@ function section(raw, defaults, allowed, name) {
   return { ...defaults, ...raw }
 }
 
+/** Validate the exact-target override table and detach every entry. */
+function modelPolicies(raw) {
+  if (!Array.isArray(raw)) {
+    throw new Error('context-curator: modelPolicies must be an array')
+  }
+  const seen = new Set()
+  return raw.map((policy, index) => {
+    const name = `modelPolicies[${index}]`
+    if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) {
+      throw new Error(`context-curator: ${name} must be an object`)
+    }
+    rejectUnknown(policy, MODEL_POLICY_INPUT_KEYS, name)
+    if (typeof policy.provider !== 'string' || policy.provider.length === 0
+      || typeof policy.model !== 'string' || policy.model.length === 0) {
+      throw new Error(`context-curator: ${name} must name both provider and model`)
+    }
+    const key = `${policy.provider}\u0000${policy.model}`
+    if (seen.has(key)) throw new Error(`context-curator: duplicate model policy ${policy.provider}/${policy.model}`)
+    seen.add(key)
+    const entry = { ...policy }
+    if (entry.thresholdTokens !== undefined) {
+      if (entry.thresholdTokens === null || entry.thresholdTokens === 0) entry.thresholdTokens = null
+      else positiveInt(entry.thresholdTokens, `${name}.thresholdTokens`)
+    }
+    if (entry.headroomTokens !== undefined) nonNegativeInt(entry.headroomTokens, `${name}.headroomTokens`)
+    if (entry.retainTokens !== undefined) nonNegativeInt(entry.retainTokens, `${name}.retainTokens`)
+    if (entry.maxTokens !== undefined) positiveInt(entry.maxTokens, `${name}.maxTokens`)
+    if (entry.compactionRetries !== undefined) nonNegativeInt(entry.compactionRetries, `${name}.compactionRetries`)
+    if (entry.maxOverflowRetries !== undefined) nonNegativeInt(entry.maxOverflowRetries, `${name}.maxOverflowRetries`)
+    const provider = entry.summarizationProvider
+    const model = entry.summarizationModel
+    if ((provider === undefined) !== (model === undefined)) {
+      throw new Error(`context-curator: ${name} summarizationProvider and summarizationModel must be set together`)
+    }
+    if (provider !== undefined) {
+      if (typeof provider !== 'string' || typeof model !== 'string'
+        || (provider.length === 0) !== (model.length === 0)) {
+        throw new Error(`context-curator: ${name} summarizationProvider and summarizationModel must be an empty or non-empty pair`)
+      }
+    }
+    return entry
+  })
+}
+
 /**
  * Validate one raw row configuration and merge it over the defaults.
  * @param raw - untrusted Loader row configuration.
@@ -153,6 +210,7 @@ export function resolveConfig(raw = {}) {
 
   const clear = section(raw.clear, DEFAULTS.clear, CLEAR_KEYS, 'clear')
   const summary = section(raw.summary, DEFAULTS.summary, SUMMARY_KEYS, 'summary')
+  const memory = section(raw.memory, DEFAULTS.memory, MEMORY_KEYS, 'memory')
   const focus = section(raw.focus, DEFAULTS.focus, FOCUS_KEYS, 'focus')
 
   const get = (key) => (raw[key] === undefined ? DEFAULTS[key] : raw[key])
@@ -195,6 +253,17 @@ export function resolveConfig(raw = {}) {
   boolean(summary.includeFileLedger, 'summary.includeFileLedger')
   const includePtcEvidence = boolean(summary.includePtcEvidence, 'summary.includePtcEvidence')
   const evidenceMaxTokens = nonNegativeInt(summary.evidenceMaxTokens, 'summary.evidenceMaxTokens')
+  const memoryEnabled = boolean(memory.enabled, 'memory.enabled')
+  const memoryMaxTokens = positiveInt(memory.maxTokens, 'memory.maxTokens')
+  const memoryRequireCoverage = boolean(memory.requireCoverage, 'memory.requireCoverage')
+  const summarizationProvider = get('summarizationProvider')
+  const summarizationModel = get('summarizationModel')
+  if (typeof summarizationProvider !== 'string' || typeof summarizationModel !== 'string') {
+    throw new Error('context-curator: summarizationProvider and summarizationModel must be strings')
+  }
+  if ((summarizationProvider.length === 0) !== (summarizationModel.length === 0)) {
+    throw new Error('context-curator: summarizationProvider and summarizationModel must be set together')
+  }
 
   const focusEnabled = boolean(focus.enabled, 'focus.enabled')
   const focusOrder = nonNegativeInt(focus.order, 'focus.order')
@@ -223,9 +292,9 @@ export function resolveConfig(raw = {}) {
     compactionRetries,
     maxOverflowRetries,
     auto: boolean(get('auto'), 'auto'),
-    summarizationProvider: String(get('summarizationProvider') ?? ''),
-    summarizationModel: String(get('summarizationModel') ?? ''),
-    modelPolicies: Array.isArray(get('modelPolicies')) ? [...get('modelPolicies')] : [],
+    summarizationProvider,
+    summarizationModel,
+    modelPolicies: modelPolicies(get('modelPolicies')),
     clear: {
       ...clear,
       excludeTools: [...clear.excludeTools],
@@ -243,6 +312,11 @@ export function resolveConfig(raw = {}) {
       includeFileLedger: summary.includeFileLedger,
       includePtcEvidence,
       evidenceMaxTokens,
+    },
+    memory: {
+      enabled: memoryEnabled,
+      maxTokens: memoryMaxTokens,
+      requireCoverage: memoryRequireCoverage,
     },
     focus: {
       enabled: focusEnabled,
@@ -272,6 +346,15 @@ const MODEL_OVERRIDE_KEYS = Object.freeze([
   'summarizationProvider', 'summarizationModel',
 ])
 
+/** Per-target keys consumed only by the shipped base engine. */
+const BASE_ONLY_OVERRIDE_KEYS = Object.freeze(['compactionRetries', 'maxOverflowRetries'])
+
+/** Curator and base keys accepted by the shipped per-target validation. */
+const BASE_PROJECTED_POLICY_KEYS = Object.freeze([
+  'provider', 'model', 'headroomTokens', 'retainTokens', 'maxTokens',
+  'summarizationProvider', 'summarizationModel', ...BASE_ONLY_OVERRIDE_KEYS,
+])
+
 /**
  * Merge one exact provider/model override over the resolved configuration.
  *
@@ -296,6 +379,9 @@ export function applyModelPolicy(config, provider, model) {
   if (match === undefined) return config
   const merged = { ...config }
   for (const key of MODEL_OVERRIDE_KEYS) {
+    if (match[key] !== undefined) merged[key] = match[key]
+  }
+  for (const key of BASE_ONLY_OVERRIDE_KEYS) {
     if (match[key] !== undefined) merged[key] = match[key]
   }
   return merged
@@ -330,6 +416,12 @@ export function toBaseConfig(config) {
     auto: config.auto,
     summarizationProvider: config.summarizationProvider,
     summarizationModel: config.summarizationModel,
-    modelPolicies: config.modelPolicies.map(policy => ({ ...policy })),
+    modelPolicies: config.modelPolicies.map(policy => {
+      const projected = {}
+      for (const key of BASE_PROJECTED_POLICY_KEYS) {
+        if (policy[key] !== undefined) projected[key] = policy[key]
+      }
+      return projected
+    }),
   }
 }

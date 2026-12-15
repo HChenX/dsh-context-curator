@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Context curator",
-    "description": "Tiered context management: clears stale tool output, checkpoints with evidence, and keeps a tail focus card.",
+    "description": "Cache-first context curation with priced clearing, evidence-backed checkpoints, a durable memory ledger and per-epoch focus anchors.",
     "detail": "docs/DETAIL.md"
   }
 }

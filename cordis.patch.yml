@@ -5,7 +5,7 @@
 # engine. The shipped presets stay untouched, so switching back is a settings
 # change, not a reinstall.
 #
-# Re-synced with the DSH 0.3.0-rc.1 `ptc` preset: the PTC executor row is
+# Re-synced with the DSH 0.3.0-rc.2 `ptc` preset: the PTC executor row is
 # `@deepseek-ai/dsh-tool-registry-ptc`, the Office row is
 # `@deepseek-ai/dsh-tool-document`, and `skill-filesystem` receives the bundled
 # skill directory. Curator-only choices: `tool-fs.applyPatch: false` and the
@@ -106,7 +106,7 @@
                   retainToolResults: 3
                   headroomTokens: 32768
                   minShadowTokens: 60000
-                  maxRounds: 3
+                  maxRounds: 1
                   protectLastUserMessage: true
                   keepCurrentTurn: false
                   maxTokens: 16384
@@ -124,6 +124,10 @@
                     language: auto
                     includeFileLedger: true
                     evidenceMaxTokens: 2000
+                  memory:
+                    enabled: true
+                    maxTokens: 8000
+                    requireCoverage: true
                   focus:
                     enabled: true
                     order: 230
@@ -197,7 +201,7 @@
 
 # Benchmark preset: the same PTC-based composition with a low trigger, so a
 # realistic coding session compacts within one sitting. Production stays at
-# 400k; use this preset only for tests.
+# 300k; use this preset only for tests.
 - insert:
     - id: preset-curator-bench
       name: '@deepseek-ai/dsh-agent-preset'
@@ -283,7 +287,7 @@
                   retainToolResults: 3
                   headroomTokens: 32768
                   minShadowTokens: 20000
-                  maxRounds: 3
+                  maxRounds: 1
                   protectLastUserMessage: true
                   keepCurrentTurn: false
                   maxTokens: 16384
@@ -303,6 +307,10 @@
                     language: auto
                     includeFileLedger: true
                     evidenceMaxTokens: 2000
+                  memory:
+                    enabled: true
+                    maxTokens: 8000
+                    requireCoverage: true
                   focus:
                     enabled: true
                     order: 230

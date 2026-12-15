@@ -92,6 +92,9 @@ window.__ModuleLoader__.load({
       field('section.summary', 'evidenceMaxTokens', 'number', { min: 0, max: 100_000 }),
       field('section.summary', 'includeFileLedger', 'boolean'),
       field('section.summary', 'includePtcEvidence', 'boolean'),
+      field('section.memory', 'memoryEnabled', 'boolean'),
+      field('section.memory', 'memoryMaxTokens', 'number', { min: 1000, max: 100_000 }),
+      field('section.memory', 'memoryRequireCoverage', 'boolean'),
       field('section.focus', 'focusEnabled', 'boolean'),
       field('section.focus', 'focusMaxChars', 'number', { min: 200, max: 20_000 }),
       field('section.focus', 'includeGoal', 'boolean'),
@@ -100,7 +103,6 @@ window.__ModuleLoader__.load({
       field('section.focus', 'includeLastInstruction', 'boolean'),
       field('section.focus', 'includeResume', 'boolean'),
       field('section.focus', 'includePtcDispatch', 'boolean'),
-      field('section.focus', 'ptcWindowEvents', 'number', { min: 100, max: 10_000 }),
       field('section.protection', 'protectLastUserMessage', 'boolean'),
       field('section.protection', 'keepCurrentTurn', 'boolean'),
     ]
@@ -109,11 +111,11 @@ window.__ModuleLoader__.load({
       'summary': 'Live trigger, retention, clearing, summary, and focus-card settings.',
       'loading': 'Reading settings…',
       'unavailable': 'This settings page is unavailable: the Host did not serve the curator-settings namespace, or the stored values do not match the current schema. Edit the profile cordis.patch.yml directly to recover.',
-      'note': 'Changes apply immediately. Pressure compaction inherits these values; model-switch and overflow recovery keep the preset baseline, and the benchmark preset keeps its 65k baseline. The summary output cap applies to curator summary mode.',
+      'note': 'Changes apply immediately. All pressure summary modes use these effective values; model-switch and overflow recovery keep the preset baseline, and the benchmark preset keeps its 65k baseline.',
       'reset': 'Reset',
       'resetField': 'Clear the {field} override',
       'resetAll': 'Reset all',
-      'resetAllDone': 'All overrides cleared; schema defaults are in effect.',
+      'resetAllDone': 'All overrides cleared; fields without an override use their preset values.',
       'exportJson': 'Export JSON',
       'exportDone': 'Settings exported as JSON.',
       'exportFallback': 'JSON is in the import box; copy it from there.',
@@ -128,15 +130,17 @@ window.__ModuleLoader__.load({
       'importEmptyError': 'Import failed: no recognized curator settings fields.',
       'importTypeError': 'Import failed: "{field}" has the wrong type.',
       'importRangeError': 'Import failed: "{field}" must be between {min} and {max}.',
+      'importIntegerError': 'Import failed: "{field}" must be a whole number.',
       'importOptionError': 'Import failed: "{field}" is not an allowed option.',
       'importFileError': 'Could not read the selected file.',
       'writeFailed': 'Could not save “{field}”: {reason}',
       'rejected': 'the Host rejected this value; check the allowed range',
-      'outOfRange': 'Enter a value between {min} and {max}',
+      'outOfRange': 'Enter a whole number between {min} and {max}',
       'section.trigger': 'Trigger',
       'section.compaction': 'Compaction',
       'section.clear': 'Clearing',
       'section.summary': 'Summary',
+      'section.memory': 'Memory',
       'section.focus': 'Focus card',
       'section.protection': 'Protection',
       'field.thresholdTokens.label': 'Trigger (tokens)',
@@ -146,11 +150,11 @@ window.__ModuleLoader__.load({
       'field.retainToolResults.label': 'Tool results kept whole',
       'field.headroomTokens.label': 'Completion reserve (tokens)',
       'field.maxTokens.label': 'Summary output cap (tokens)',
-      'field.maxTokens.hint': 'Curator summary mode only',
+      'field.maxTokens.hint': 'Output cap for the effective summary request',
       'field.minShadowTokens.label': 'Smallest span to compact (tokens)',
       'field.minShadowTokens.hint': 'Scaled down automatically on small windows',
       'field.maxRounds.label': 'Checkpoints per pressure check',
-      'field.maxRounds.hint': '1–10; anything above the first leaves the rest to the next step',
+      'field.maxRounds.hint': 'Default 1; values above 1 allow extra checkpoint writes in one step',
       'field.auto.label': 'Automatic compaction',
       'field.auto.hint': 'Off leaves only the manual /compact command',
       'field.clearEnabled.label': 'Clear stale tool results',
@@ -175,6 +179,12 @@ window.__ModuleLoader__.load({
       'field.evidenceMaxTokens.label': 'Evidence budget (tokens)',
       'field.includeFileLedger.label': 'Include the file ledger in evidence',
       'field.includePtcEvidence.label': 'Include PTC dispatch facts in evidence',
+      'field.memoryEnabled.label': 'Carry a deterministic memory ledger',
+      'field.memoryEnabled.hint': 'Appends exact protected facts after the generated checkpoint; no silent truncation',
+      'field.memoryMaxTokens.label': 'Memory ledger budget (tokens)',
+      'field.memoryMaxTokens.hint': 'Overflow stops the checkpoint instead of dropping protected facts',
+      'field.memoryRequireCoverage.label': 'Require the summary to cite protected facts',
+      'field.memoryRequireCoverage.hint': 'One corrective retry, then fail closed when an item ID is missing',
       'field.focusEnabled.label': 'Show the focus card',
       'field.focusMaxChars.label': 'Focus card character budget',
       'field.includeGoal.label': 'Include the current goal',
@@ -200,17 +210,18 @@ window.__ModuleLoader__.load({
       'warning.headroom': 'Headroom {headroom} may consume the pressure budget on a smaller window.',
       'warning.clearAt': 'Clearing starts at {clearAt}, at or below target {target}. Raise it above the target.',
       'warning.minClearZero': 'A zero clearing floor allows a cache-invalidating pass for any saving.',
+      'warning.summaryPair': 'Summary provider and model must be empty together or set together; the previous route stays effective.',
     }
 
     const ZH = {
       'summary': '触发阈值、保留量、清理、摘要与焦点卡的实时设置。',
       'loading': '正在读取设置…',
       'unavailable': '该设置页暂时不可用：Host 没有提供 curator-settings 命名空间，或已存的值不符合当前 schema；可直接编辑 profile 的 cordis.patch.yml 修正。',
-      'note': '修改即时生效。压力压缩会继承这些值；模型切换与溢出恢复沿用预设基线，测试模式保持 65k 基准。摘要输出上限仅作用于 curator 摘要模式。',
+      'note': '修改即时生效。压力摘要的三种模式都使用这些有效值；模型切换与溢出恢复沿用预设基线，测试模式保持 65k 基准。',
       'reset': '重置',
       'resetField': '清除「{field}」的覆盖值',
       'resetAll': '重置全部',
-      'resetAllDone': '已清除全部覆盖值，恢复 schema 默认值。',
+      'resetAllDone': '已清除全部覆盖值；未覆盖字段将使用预设值。',
       'exportJson': '导出 JSON',
       'exportDone': '设置已导出为 JSON。',
       'exportFallback': 'JSON 已放入导入框，可从那里复制保存。',
@@ -225,15 +236,17 @@ window.__ModuleLoader__.load({
       'importEmptyError': '导入失败：没有识别到 curator 设置字段。',
       'importTypeError': '导入失败：「{field}」的类型不正确。',
       'importRangeError': '导入失败：「{field}」必须在 {min} 到 {max} 之间。',
+      'importIntegerError': '导入失败：「{field}」必须是整数。',
       'importOptionError': '导入失败：「{field}」不是允许的选项。',
       'importFileError': '无法读取所选文件。',
       'writeFailed': '「{field}」没有保存：{reason}',
       'rejected': 'Host 拒绝了这次修改；请检查允许范围',
-      'outOfRange': '请输入 {min} 到 {max} 之间的值',
+      'outOfRange': '请输入 {min} 到 {max} 之间的整数',
       'section.trigger': '触发',
       'section.compaction': '压缩',
       'section.clear': '清理',
       'section.summary': '摘要',
+      'section.memory': '记忆',
       'section.focus': '焦点卡',
       'section.protection': '保护',
       'field.thresholdTokens.label': '触发阈值（tokens）',
@@ -243,11 +256,11 @@ window.__ModuleLoader__.load({
       'field.retainToolResults.label': '保留最近工具结果（个）',
       'field.headroomTokens.label': '完成预留（tokens）',
       'field.maxTokens.label': '摘要输出上限（tokens）',
-      'field.maxTokens.hint': '仅 curator 摘要模式生效',
+      'field.maxTokens.hint': '当前摘要请求的有效输出上限',
       'field.minShadowTokens.label': '最小可压缩区间（tokens）',
       'field.minShadowTokens.hint': '窗口较小时会自动下调',
       'field.maxRounds.label': '单次压力检查的检查点上限',
-      'field.maxRounds.hint': '1–10；超过第一次的留给下一步',
+      'field.maxRounds.hint': '默认 1；大于 1 允许在同一步内追加检查点写入',
       'field.auto.label': '自动压缩',
       'field.auto.hint': '关闭后只保留手动 /compact',
       'field.clearEnabled.label': '启用工具结果清理',
@@ -272,6 +285,12 @@ window.__ModuleLoader__.load({
       'field.evidenceMaxTokens.label': '证据预算（tokens）',
       'field.includeFileLedger.label': '证据包含文件清单',
       'field.includePtcEvidence.label': '证据包含 PTC dispatch 事实',
+      'field.memoryEnabled.label': '携带确定性记忆账本',
+      'field.memoryEnabled.hint': '在生成摘要后追加精确保留的受保护事实，不做静默截断',
+      'field.memoryMaxTokens.label': '记忆账本预算（tokens）',
+      'field.memoryMaxTokens.hint': '超出预算时停止本次检查点，不丢弃受保护事实',
+      'field.memoryRequireCoverage.label': '要求摘要引用受保护事实',
+      'field.memoryRequireCoverage.hint': '缺失条目 ID 时纠正重试一次，仍缺失则失败关闭',
       'field.focusEnabled.label': '显示焦点卡',
       'field.focusMaxChars.label': '焦点卡字符上限',
       'field.includeGoal.label': '包含当前目标',
@@ -280,7 +299,6 @@ window.__ModuleLoader__.load({
       'field.includeLastInstruction.label': '包含最后指令',
       'field.includeResume.label': '压缩后插入 resume 卡',
       'field.includePtcDispatch.label': '焦点卡使用 PTC dispatch 事实',
-      'field.ptcWindowEvents.label': 'PTC 焦点卡扫描窗口（事件数）',
       'field.protectLastUserMessage.label': '保护最后一条用户消息',
       'field.keepCurrentTurn.label': '不压缩当前回合',
       'option.summaryMode.curator': 'curator（证据检查点）',
@@ -297,6 +315,7 @@ window.__ModuleLoader__.load({
       'warning.headroom': '完成预留 {headroom} 在较小窗口上可能耗尽压力预算。',
       'warning.clearAt': '清理起始压力 {clearAt} 不高于目标 {target}，请把它调到目标之上。',
       'warning.minClearZero': '最小清理量为 0 时，任何微小节省都会触发一次缓存失效。',
+      'warning.summaryPair': '摘要 provider 与 model 必须同时为空或同时填写；当前继续使用原路由。',
     }
 
     /** Settings combinations worth surfacing before a write reaches the engine. */
@@ -330,6 +349,9 @@ window.__ModuleLoader__.load({
         if (clearAt <= target) warnings.push(t('warning.clearAt', { clearAt, target }))
         if (value.minClearTokens === 0) warnings.push(t('warning.minClearZero'))
       }
+      const provider = typeof value.summarizationProvider === 'string' ? value.summarizationProvider.trim() : ''
+      const model = typeof value.summarizationModel === 'string' ? value.summarizationModel.trim() : ''
+      if ((provider.length === 0) !== (model.length === 0)) warnings.push(t('warning.summaryPair'))
       return warnings
     }
 
@@ -351,6 +373,7 @@ window.__ModuleLoader__.load({
         return typeof value === 'string' && value.length <= (def.maxLength ?? 120) ? undefined : 'type'
       }
       if (typeof value !== 'number' || !Number.isFinite(value)) return 'type'
+      if (!Number.isInteger(value)) return 'integer'
       if ((def.min !== undefined && value < def.min) || (def.max !== undefined && value > def.max)) {
         return 'range'
       }
@@ -387,6 +410,7 @@ window.__ModuleLoader__.load({
         }
         const problem = validateImportedField(def, value)
         if (problem === 'type') return importFailure('type', key)
+        if (problem === 'integer') return importFailure('integer', key)
         if (problem === 'range') return importFailure('range', key, { min: def.min ?? 0, max: def.max ?? 0 })
         if (problem === 'option') return importFailure('option', key)
         values[key] = value
@@ -512,6 +536,7 @@ window.__ModuleLoader__.load({
         }
         const number = Number(text)
         if (!Number.isFinite(number)
+          || !Number.isInteger(number)
           || (min !== undefined && number < min)
           || (max !== undefined && number > max)) {
           setText(String(value ?? ''))
@@ -657,6 +682,7 @@ window.__ModuleLoader__.load({
         if (error.code === 'shape') return t('importShapeError')
         if (error.code === 'empty') return t('importEmptyError')
         if (error.code === 'type') return t('importTypeError', { field })
+        if (error.code === 'integer') return t('importIntegerError', { field })
         if (error.code === 'range') {
           return t('importRangeError', { field, min: error.params?.min, max: error.params?.max })
         }

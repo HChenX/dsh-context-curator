@@ -10,7 +10,7 @@
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import { parseArgs } from './evidence.js'
-import { planClear } from './plan-clear.js'
+import { planClear, stableKey } from './plan-clear.js'
 import { clearIsWorthIt } from './policy.js'
 import { collectPtcRuns } from './ptc.js'
 
@@ -78,6 +78,7 @@ function snapshotResults(session) {
       ptc: ptcRun === undefined
         ? null
         : { readOnly: ptcRun.readOnly === true, code: ptcRun.code },
+      resultKey: stableKey(textBlocks.map(block => String(block.text))),
     })
   }
   return results
@@ -137,17 +138,36 @@ export function applyClear(ctx, session, config, options) {
       ptc: candidate.reason === 'duplicate-ptc-program',
     })
   }
-  // The standard and PTC floors are independent: a pass over one category must
-  // never spend the cache invalidation budget reserved by the other category's
-  // floor.
-  const normalTokens = planned.filter(entry => !entry.ptc).reduce((sum, entry) => sum + entry.saving, 0)
-  const ptcTokens = planned.filter(entry => entry.ptc).reduce((sum, entry) => sum + entry.saving, 0)
-  const applyNormal = clearIsWorthIt(normalTokens, config.clear.minClearTokens)
-  const applyPtc = ptcTokens >= config.clear.ptcMinClearTokens
-  if (!applyNormal && !applyPtc) {
+  // The standard and PTC floors are independent and apply to what will
+  // actually be written after the per-pass cap, not merely to the pre-cap
+  // candidate total. If a selected category misses its floor under the cap,
+  // drop it and try the remaining eligible categories so an early
+  // non-qualifying category can neither authorize a weak pass nor starve a
+  // qualifying one.
+  const categoryOf = entry => entry.ptc ? 'ptc' : 'normal'
+  const floorOf = { normal: config.clear.minClearTokens, ptc: config.clear.ptcMinClearTokens }
+  const eligible = new Set(['normal', 'ptc'].filter(category => clearIsWorthIt(
+    planned.filter(entry => categoryOf(entry) === category).reduce((sum, entry) => sum + entry.saving, 0),
+    floorOf[category],
+  )))
+  let selected = []
+  while (eligible.size > 0) {
+    const trial = planned
+      .filter(entry => eligible.has(categoryOf(entry)))
+      .sort((left, right) => right.saving - left.saving || left.seq - right.seq)
+      .slice(0, config.clear.maxReplacementsPerPass)
+    const saving = { normal: 0, ptc: 0 }
+    for (const entry of trial) saving[categoryOf(entry)] += entry.saving
+    const dropped = [...eligible].filter(category => saving[category] < floorOf[category])
+    if (dropped.length === 0) {
+      selected = trial.sort((left, right) => left.seq - right.seq)
+      break
+    }
+    for (const category of dropped) eligible.delete(category)
+  }
+  if (selected.length === 0) {
     return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
   }
-  const selected = planned.filter(entry => (entry.ptc ? applyPtc : applyNormal))
 
   let applied = 0
   let appliedChars = 0

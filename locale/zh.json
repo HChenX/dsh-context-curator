@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "上下文管理员",
-    "description": "缓存优先的分层上下文管理：按成本清理、证据驱动摘要、确定性记忆账本与按检查点周期生成的焦点卡。",
-    "detail": "docs/DETAIL.md"
+    "description": "在兼容模式中自动整理上下文，保留关键记忆，让长任务始终接得上。",
+    "detail": "docs/DETAIL.zh.md"
   }
 }

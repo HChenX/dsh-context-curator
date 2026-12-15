@@ -201,7 +201,10 @@ export function focusAnchorText(ctx, agent, options) {
   if (!session) return ''
   const projection = updateProjection(session)
   const key = anchorKey(projection, options)
-  if (projection.anchor?.key !== key) {
+  // An empty first render is not an anchor. At the start of a turn the loop
+  // assembles before the claimed user message is appended to the session; if
+  // that empty result were frozen, the epoch would never get a useful card.
+  if (projection.anchor?.key !== key || projection.anchor.text.length === 0) {
     const state = currentState(ctx, agent, projection, options)
     projection.anchor = { key, state, text: renderFocus(state, options.maxChars) }
   }
@@ -224,22 +227,33 @@ export function collectFocusState(ctx, agent, options) {
  * @param configOrProvider - resolved config, or a function returning the
  *   current config so the settings row can change the card live.
  */
-export function registerFocus(ctx, configOrProvider) {
+export function registerFocus(ctx, configOrProvider, accept = () => true) {
   const read = typeof configOrProvider === 'function' ? configOrProvider : () => configOrProvider
-  const initial = read()
-  ctx.systemPrompt.context({
-    name: 'curator:focus',
-    order: initial.focus.order,
-    text: (assembled) => {
-      try {
-        const agent = assembled?.agent
-        if (!agent?.session) return ''
-        const current = read()
-        if (!current.focus.enabled) return ''
-        return focusAnchorText(ctx, agent, current.focus)
-      } catch {
-        return ''
-      }
-    },
-  })
+  try {
+    const initial = read()
+    const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
+    if (systemPrompt === undefined || typeof systemPrompt.context !== 'function') {
+      throw new Error('the scoped systemPrompt service is unavailable')
+    }
+    return systemPrompt.context({
+      name: 'curator:focus',
+      order: initial.focus.order,
+      text: (assembled) => {
+        try {
+          const agent = assembled?.agent
+          if (!agent?.session || accept(agent) === false) return ''
+          const current = read()
+          if (!current.focus.enabled) return ''
+          return focusAnchorText(ctx, agent, current.focus)
+        } catch {
+          return ''
+        }
+      },
+    })
+  } catch (error) {
+    ctx.logger?.warn?.(
+      `[context-curator] focus card unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return () => {}
+  }
 }

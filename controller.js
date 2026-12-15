@@ -1,37 +1,23 @@
 /**
- * Tiered context curation engine.
+ * Composition-independent curator behavior.
  *
- * Extends the shipped `BasicCompactionEngine` so the durable compaction
- * transaction (lock, summarization, shrink validation, replacement) stays
- * exactly as battle-tested. This subclass only decides *when* to write and
- * *what* the summary must contain:
- *
- *   1. below `clearAt`      — do nothing;
- *   2. above `clearAt`      — deterministic clearing of stale tool results,
- *                             when `clear.enabled` turns the pass on;
- *   3. above `hard`         — one or more evidence-backed checkpoints.
+ * The controller is installed over an existing compaction backend. It owns
+ * policy, evidence, memory and focus, but delegates every durable transaction
+ * to the original backend methods. The Host runtime is the only composition
+ * entry point.
  */
 
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
-import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
-import z from '@deepseek-ai/schemastery'
-import { POLL_TOOLS, READ_ONLY_TOOLS, applyModelPolicy, resolveConfig, toBaseConfig } from './config.js'
+import { POLL_TOOLS, READ_ONLY_TOOLS, applyModelPolicy } from './config.js'
 import { resolvePolicy, selectRange } from './policy.js'
 import { applyClear, currentTurnOf, locked } from './clear-apply.js'
 import { registerFocus } from './focus.js'
 import { escapeCheckpointTags } from './evidence.js'
 import { collectPtcFacts, renderPtcEvidence } from './ptc.js'
 import { summarizeCurator } from './summarize.js'
-import { mergeSettings, readSettings } from './settings.js'
 
-/**
- * Keep a model-produced summary from closing the durable checkpoint framing.
- * The framing tags are structural; a model that quotes untrusted text could
- * otherwise forge an early close.
- * @param result - a summarizer result.
- * @returns the result with text blocks neutralized.
- */
+/** Keep model-produced text from closing the durable checkpoint framing. */
 export function neutralizeSummary(result) {
   if (result === null || result === undefined || !Array.isArray(result.summary)) return result
   return {
@@ -42,72 +28,75 @@ export function neutralizeSummary(result) {
   }
 }
 
-/**
- * Curator compaction provider (`ctx.compaction`).
- */
-export class CuratorEngine extends BasicCompactionEngine {
-  static inject = [...BasicCompactionEngine.inject, 'systemPrompt']
+/** Extract the routed provider/model from the latest durable request header. */
+function routedTarget(session) {
+  const config = session.requestHeader()?.config
+  if (config === undefined || typeof config.provider !== 'string' || config.provider.length === 0
+    || typeof config.model !== 'string' || config.model.length === 0) return null
+  return { provider: config.provider, model: config.model }
+}
 
+export class CuratorController {
   /**
-   * Keep a curator-owned Config schema instead of inheriting the base one.
-   * The base schema is permissive today, but its field set does not describe
-   * the curator keys; a future strict base schema could drop them before
-   * `resolveConfig` sees them. This object schema validates the row as an
-   * object while `resolveConfig` owns every field-level rule.
+   * @param engine - existing compaction service instance.
+   * @param baseline - resolved curator configuration for this controller.
+   * @param original - original compactIfNeeded/compactRegion/summarize functions.
+   * @param options.ownerId - runtime instance identity.
+   * @param options.focus - whether to register the focus contribution.
    */
-  static Config = z.object({})
-
-  /**
-   * @param ctx - plugin context with every injected service.
-   * @param config - raw Loader row configuration.
-   */
-  constructor(ctx, config = {}) {
-    const resolved = resolveConfig(config)
-    super(ctx, toBaseConfig(resolved))
-    this.curator = resolved
-    this.policyWarning = undefined
-    this.settingsWarningKey = ''
-    // Model capacity and the PTC evidence span are per target/session state.
-    // The engine is mounted once per preset, so instance fields must not carry
-    // state across sessions or concurrent compactions.
+  constructor(engine, baseline, original, options = {}) {
+    this.engine = engine
+    this.ctx = engine.ctx
+    this.baseline = typeof baseline === 'function' ? baseline : () => baseline
+    this.original = original
+    this.ownerId = options.ownerId
+    this.active = true
+    this.agents = new WeakSet()
     this.modelInfo = new Map()
     this.summarizeSpans = new Map()
     this.summarySizes = new WeakMap()
     this.failureBackoff = new WeakMap()
-    // Always register the card; its own text provider returns '' while
-    // `focus.enabled` is false, so the settings toggle works in both directions
-    // without a restart.
+    this.policyWarning = undefined
+    this.focusDisposer = () => {}
+    if (options.focus !== false) {
+      this.focusDisposer = registerFocus(
+        this.ctx,
+        () => this.effective(),
+        agent => this.isEligible(agent),
+      )
+    }
+  }
+
+  /** Add one Agent created after this controller became active. */
+  admit(agent) {
+    if (agent !== null && typeof agent === 'object') this.agents.add(agent)
+  }
+
+  /** Whether this controller currently owns the Agent's compaction path. */
+  isEligible(agent) {
+    if (!this.active || agent === null || typeof agent !== 'object') return false
+    if (!this.agents.has(agent)) return false
+    // The live setting lets an attached runtime fall back without unloading the
+    // plugin.
+    return this.effective().autoAttach !== false
+  }
+
+  /** Stop participating; wrappers remain stable and delegate to the original. */
+  deactivate() {
+    if (!this.active) return
+    this.active = false
     try {
-      registerFocus(ctx, () => this.effective())
-    } catch (error) {
-      this.log(`focus card unavailable: ${error instanceof Error ? error.message : String(error)}`)
+      this.focusDisposer?.()
+    } catch {
+      // Focus cleanup is best-effort.
     }
   }
 
   /** Preset configuration with the live settings row merged over it. */
   effective() {
-    if (this.curator.inheritSettings === false) return this.curator
-    const settings = readSettings(this.ctx)
-    if (settings === undefined) return this.curator
-    const warnings = []
-    const merged = mergeSettings(this.curator, settings, warnings)
-    this.reportSettingsWarnings(warnings)
-    return merged
+    return this.baseline()
   }
 
-  /**
-   * Surface a sanitized settings combination once per distinct set, so a
-   * value the engine had to clamp is visible in the log without repeating on
-   * every pressure check or focus render.
-   */
-  reportSettingsWarnings(warnings) {
-    const key = warnings.join('\n')
-    if (key === this.settingsWarningKey) return
-    this.settingsWarningKey = key
-    for (const warning of warnings) this.log(`settings guardrail: ${warning}`)
-  }
-
-  /** Emit one diagnostic line without letting logging fail the turn. */
   log(message) {
     try {
       this.ctx.logger?.info?.(`[context-curator] ${message}`)
@@ -116,22 +105,14 @@ export class CuratorEngine extends BasicCompactionEngine {
     }
   }
 
-  /** Emit one machine-readable decision record alongside human logs. */
   decision(event, fields = {}) {
     try {
       this.ctx.logger?.info?.(`[context-curator] ${JSON.stringify({ event, at: new Date().toISOString(), ...fields })}`)
     } catch {
-      // Diagnostics are best-effort and must never block a turn.
+      // Diagnostics must never block a turn.
     }
   }
 
-  /**
-   * Report an unusable pressure configuration once per distinct message.
-   *
-   * The step listener would otherwise log the same misconfiguration on every
-   * step of every turn, because a plain `Error` is not the base engine's
-   * rate-limited `TargetPressureConfigError`.
-   */
   warnPolicy(error) {
     const message = error instanceof Error ? error.message : String(error)
     if (this.policyWarning === message) return
@@ -139,7 +120,6 @@ export class CuratorEngine extends BasicCompactionEngine {
     this.log(`pressure policy unavailable: ${message}`)
   }
 
-  /** Cache the adapter capacity for one exact routed target. */
   async modelInfoFor(target, signal) {
     const key = `${target.provider}\u0000${target.model}`
     if (this.modelInfo.has(key)) return this.modelInfo.get(key)
@@ -148,23 +128,17 @@ export class CuratorEngine extends BasicCompactionEngine {
     return info
   }
 
-  /** Exact provider/model durably routed for the latest request. */
   routedTarget(session) {
-    const config = session.requestHeader()?.config
-    if (config === undefined || typeof config.provider !== 'string' || config.provider.length === 0
-      || typeof config.model !== 'string' || config.model.length === 0) return null
-    return { provider: config.provider, model: config.model }
+    return routedTarget(session)
   }
 
-  /** Seq of the surface-node-0 system message, or null. */
   systemHeadSeq(session) {
     const head = session.surface.nodes[0]
     if (head === undefined) return null
     return session.eventAt(head)?.type === 'system/message' ? head : null
   }
 
-  /** First surface index the range end must stay below, or null. */
-  protectedIndex(session, config = this.curator) {
+  protectedIndex(session, config = this.effective()) {
     const surface = session.surface.nodes
     let index = null
     if (config.protectLastUserMessage) {
@@ -184,7 +158,6 @@ export class CuratorEngine extends BasicCompactionEngine {
     return index
   }
 
-  /** Index where the contiguous current-turn suffix of the surface starts. */
   currentTurnStartIndex(session, surface, turn) {
     let turnStart = null
     for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
@@ -204,12 +177,13 @@ export class CuratorEngine extends BasicCompactionEngine {
     return 0
   }
 
-  /**
-   * Consider automatic compaction for one trigger.
-   * Pressure uses the curator policy; overflow keeps the base recovery path.
-   */
   async compactIfNeeded(agent, trigger, signal) {
-    if (trigger !== 'pressure') return super.compactIfNeeded(agent, trigger, signal)
+    if (!this.isEligible(agent)) {
+      return this.original.compactIfNeeded.call(this.engine, agent, trigger, signal)
+    }
+    if (trigger !== 'pressure') {
+      return this.original.compactIfNeeded.call(this.engine, agent, trigger, signal)
+    }
     const backoff = this.failureBackoff.get(agent.session)
     if (backoff !== undefined && Date.now() < backoff.until) return null
     try {
@@ -230,7 +204,6 @@ export class CuratorEngine extends BasicCompactionEngine {
     }
   }
 
-  /** One pressure decision: measure, clear, then checkpoint when still hot. */
   async curatePressure(agent, signal) {
     const session = agent.session
     const header = session.requestHeader()
@@ -243,9 +216,6 @@ export class CuratorEngine extends BasicCompactionEngine {
     const cachedInfo = this.modelInfo.has(modelKey) ? this.modelInfo.get(modelKey) : undefined
     let measurement = this.ctx.tokenMeter.measure(session, header)
 
-    // A model-info call is only needed once per exact target. When it is not
-    // cached, stop early if another transaction owns the session; otherwise
-    // resolve the capacity and re-measure after the await.
     if (cachedInfo === undefined) {
       if (locked(session)) {
         this.log('skipped: another compaction transaction holds the lock')
@@ -265,7 +235,6 @@ export class CuratorEngine extends BasicCompactionEngine {
     return this.curateWithPolicy(agent, config, cachedInfo, header, measurement, signal)
   }
 
-  /** Apply one pressure decision with an already resolved model capacity. */
   async curateWithPolicy(agent, config, info, header, measurement, signal) {
     const session = agent.session
     let policy
@@ -276,8 +245,6 @@ export class CuratorEngine extends BasicCompactionEngine {
       return null
     }
     this.policyWarning = undefined
-    // The configured action point is already clamped below the hard trigger.
-    // Comparing against it here avoids a full-log lock scan on ordinary steps.
     if (measurement.totalTokens < policy.clearAt) return null
 
     if (locked(session)) {
@@ -287,10 +254,6 @@ export class CuratorEngine extends BasicCompactionEngine {
 
     const before = measurement.totalTokens
     if (config.clear.enabled && config.clear.maxReplacementsPerPass > 0) {
-      // Do not call the shipped pruner here. It rewrites every over-budget
-      // result immediately (including current-turn output) without consulting
-      // the curator's eligibility rules or saving floors. The pressure path
-      // writes only replacements that the priced planner authorized.
       const cleared = applyClear(this.ctx, session, config, {
         duplicateTools: READ_ONLY_TOOLS,
         pollTools: POLL_TOOLS,
@@ -299,8 +262,8 @@ export class CuratorEngine extends BasicCompactionEngine {
         measurement = this.ctx.tokenMeter.measure(session, header)
         this.decision('clear', {
           breaksPrefix: true,
-          provider: target.provider,
-          model: target.model,
+          provider: targetOf(agent)?.provider,
+          model: targetOf(agent)?.model,
           before,
           after: measurement.totalTokens,
           applied: cleared.applied,
@@ -346,8 +309,6 @@ export class CuratorEngine extends BasicCompactionEngine {
           summaryTokenEstimate: this.summarySizeFor(session),
         })
       } catch (error) {
-        // The surface moved between measurement and selection; the next step
-        // measures again instead of pricing a stale range.
         this.warnPolicy(error)
         return last
       }
@@ -355,13 +316,13 @@ export class CuratorEngine extends BasicCompactionEngine {
         this.log(`pressure ${measurement.totalTokens} but no useful compaction range`)
         return last
       }
-      last = await this.compactRegion(surface[range.startIdx], surface[range.endIdx], agent, signal)
+      last = await this.engine.compactRegion(surface[range.startIdx], surface[range.endIdx], agent, signal)
       measurement = this.ctx.tokenMeter.measure(session, header)
       const summaryEvent = session.eventAt?.(last.summarySeq)
       this.decision('checkpoint', {
         breaksPrefix: true,
-        provider: target.provider,
-        model: target.model,
+        provider: targetOf(agent)?.provider,
+        model: targetOf(agent)?.model,
         round,
         before,
         after: measurement.totalTokens,
@@ -379,9 +340,6 @@ export class CuratorEngine extends BasicCompactionEngine {
         + `pressure ${before} -> ${measurement.totalTokens} `
         + `(target ${policy.target}, targetMet ${measurement.totalTokens <= policy.target})`,
       )
-      // `targetTokens` is the desired post-checkpoint working set, but once
-      // pressure is back under the trigger another checkpoint would only cost
-      // another summary call and prefix-cache invalidation.
       if (measurement.totalTokens <= policy.target || measurement.totalTokens < policy.hard) return last
     }
     if (last !== null) {
@@ -393,35 +351,29 @@ export class CuratorEngine extends BasicCompactionEngine {
     return last
   }
 
-  /**
-   * Track the exact shadowed seq range for the duration of one checkpoint so
-   * the summarizer can add log-only PTC dispatch facts from the same span.
-   * The base method owns the transaction; this wrapper only brackets it.
-   */
   async compactRegion(start, end, agent, signal) {
+    if (!this.isEligible(agent)) {
+      return this.original.compactRegion.call(this.engine, start, end, agent, signal)
+    }
     const session = agent?.session
-    if (session === undefined) return super.compactRegion(start, end, agent, signal)
+    if (session === undefined) {
+      return this.original.compactRegion.call(this.engine, start, end, agent, signal)
+    }
     const hadPrevious = this.summarizeSpans.has(session)
     const previous = this.summarizeSpans.get(session)
     this.summarizeSpans.set(session, { start: Number(start), end: Number(end) })
     try {
-      return await super.compactRegion(start, end, agent, signal)
+      return await this.original.compactRegion.call(this.engine, start, end, agent, signal)
     } finally {
       if (hadPrevious) this.summarizeSpans.set(session, previous)
       else this.summarizeSpans.delete(session)
     }
   }
 
-  /** Expected size of the next replacement summary for one session. */
   summarySizeFor(session) {
     return this.summarySizes.get(session)?.tokens ?? 0
   }
 
-  /**
-   * Track the observed summary size with a bounded moving average. The range
-   * selector uses it to keep the predicted post-checkpoint working set near
-   * the configured target without changing policy on every single sample.
-   */
   noteSummarySize(session, result) {
     if (!session || !Array.isArray(result?.summary)) return
     try {
@@ -434,11 +386,10 @@ export class CuratorEngine extends BasicCompactionEngine {
         tokens: previous === undefined ? tokens : Math.round((previous.tokens * 3 + tokens) / 4),
       })
     } catch {
-      // Sizing is an optimization; the actual shrink guard remains authoritative.
+      // Sizing is an optimization; the shrink guard remains authoritative.
     }
   }
 
-  /** PTC evidence for the checkpoint span, or an empty string. */
   ptcEvidenceFor(agent, config) {
     if (config.summary.includePtcEvidence === false) return ''
     const span = agent?.session === undefined ? undefined : this.summarizeSpans.get(agent.session)
@@ -455,11 +406,10 @@ export class CuratorEngine extends BasicCompactionEngine {
     }
   }
 
-  /**
-   * Override the sole summarization hook: evidence-backed curator prompt,
-   * deterministic augmentation, or the shipped summary.
-   */
   async summarize(input, agent, signal) {
+    if (!this.isEligible(agent)) {
+      return this.original.summarize.call(this.engine, input, agent, signal)
+    }
     const config = this.effective()
     const ptcEvidence = this.ptcEvidenceFor(agent, config)
     const result = neutralizeSummary(await summarizeCurator(
@@ -470,4 +420,11 @@ export class CuratorEngine extends BasicCompactionEngine {
   }
 }
 
-export default CuratorEngine
+/** Current routed route for diagnostic fields; missing header yields undefined. */
+function targetOf(agent) {
+  try {
+    return routedTarget(agent.session) ?? undefined
+  } catch {
+    return undefined
+  }
+}

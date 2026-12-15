@@ -1,9 +1,10 @@
 # Context curator for DeepSeek Harness
 
 A cache-first, tiered context manager for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
-It replaces the shipped `compaction-basic` backend inside an agent preset, keeps
-the provider prefix stable between checkpoints, and carries protected facts
-across lossy summaries.
+It runs as a Host-level layer over every compatible Agent's existing compaction
+backend, keeps the provider prefix stable between checkpoints, and carries
+protected facts across lossy summaries. Selecting a dedicated Curator preset is
+not required.
 
 Version 0.4 is validated against DSH **0.3.0-rc.2** only. It uses private
 Harness contracts; widen `engines.dsh` only after the contract suite passes on
@@ -11,6 +12,11 @@ another release.
 
 ## What it does
 
+0. **Attaches automatically to every compatible mode.** The Host runtime wraps
+   each new Agent's existing compaction service once. Standard, PTC, chat,
+   minimal, cordis, plugin-creation and custom presets keep their own persona,
+   tools and policies while gaining the same curator behavior. A preset with no
+   compaction service, or one explicitly excluded, is left untouched.
 1. **Measures pressure** with `ctx.tokenMeter` before every step. Below the
    clearing pressure (or the trigger when clearing is off) it writes nothing.
 2. **Checkpoints a target-shaped safe span** when pressure reaches the trigger.
@@ -33,6 +39,35 @@ another release.
    pressure path only the priced planner can write: the shipped unconditional
    tool-result pruner is not called.
 
+## Automatic all-mode runtime
+
+The bundle installs a profile-level `curator-runtime` row. On `agent/created`, it
+resolves the Agent's scoped `compaction` service and installs one stable wrapper
+on that service instance. It does not register another compaction provider, so
+the original backend still owns locking, surface transactions and overflow
+recovery.
+
+- Existing Agents are never enumerated or changed mid-session. New Agents use
+  the runtime; this includes subagents and presets added after startup.
+- Several Agents sharing one preset/backend share one wrapper but have isolated
+  per-session policy state. Turning the live **Automatically curate every
+  compatible mode** setting off makes all runtime-owned Agents delegate to their
+  original backend; turning it on restores curation without reinstalling.
+- `excludePresets` in the runtime row can opt out specific preset ids (for
+  example a specialist preset with its own context strategy). Missing and
+  incompatible compaction backends are skipped, never patched speculatively.
+- The runtime is the only composition entry point. Model-switch, overflow and
+  manual `/compact` still enter the original backend's transaction;
+  for managed Agents their summarizer is the curator implementation, so the
+  memory ledger is preserved there as well. Their trigger selection and any
+  inherited pruning remain the base backend's policy.
+
+This integration uses DSH 0.3 runtime concepts and private compaction method
+names. `attach.js` is the only adapter that touches those instance methods and
+performs capability detection; the policy, evidence and memory modules know
+nothing about how they were attached. Contract tests run against the installed
+DSH and must pass before widening a version range.
+
 ## Summary modes and routing
 
 `summary.mode` supports:
@@ -45,8 +80,7 @@ another release.
 All three modes use the same live effective configuration, resolved once for the
 routed provider/model. A per-route policy may set `thresholdTokens`,
 `headroomTokens`, `retainTokens`, `maxTokens`, `summarizationProvider`,
-`summarizationModel`, `compactionRetries` and `maxOverflowRetries`; the
-curator-only keys are stripped before the table is passed to the base engine.
+and `summarizationModel`.
 `summarizationProvider` and `summarizationModel` must be empty together or set
 together. An incomplete live edit keeps the previous effective route and reports
 a warning instead of silently sending evidence to another provider.
@@ -61,6 +95,9 @@ a warning instead of silently sending evidence to another provider.
 | `retainToolResults` | `3` | Last N tool results kept whole, with a balanced cut. |
 | `minShadowTokens` | `60000` | Minimum useful rewrite size, clamped to half the trigger on small windows. |
 | `maxRounds` | `1` | Checkpoint writes allowed in one pressure check. Values above one are an explicit compatibility/experimentation choice. |
+| `autoAttach` | `true` | Automatically manage every compatible new Agent regardless of preset. Live-editable. |
+| `testMode` | `false` | One-click benchmark mode: temporarily uses a 65k trigger, 30k target, 24k tail and 20k minimum shadow. |
+| `excludePresets` | `[]` | Preset ids the automatic runtime must leave untouched. Config-only. |
 | `headroomTokens` | `32768` | Completion reserve subtracted from the usable window. |
 | `maxTokens` | `16384` | Effective summary output cap, further limited by the summary target's remaining context capacity. |
 | `clear.enabled` | `false` | Enables priced deterministic clearing between checkpoints. |
@@ -74,15 +111,11 @@ a warning instead of silently sending evidence to another provider.
 | `focus.includeResume` | `true` | Include the last calls before the checkpoint in the new epoch's card. |
 | `focus.includePtcDispatch` | `true` | Use PTC sub-calls; when off, use direct calls including the wrapper. |
 
-Settings edits are explicit user overrides layered over the preset. Fields the
-user never edited keep preset values; schema defaults describe the form. The
-settings page exposes memory controls and integer validation. **Reset all**
-clears overrides and returns unmodified fields to preset values (not schema
-defaults).
-
-`focus.ptcWindowEvents` and the standard 600-event scan window remain accepted
-in the config for compatibility but no longer limit the card: the incremental
-projection scans the log once per session and then only new events.
+The runtime row is also the settings document. Its parameters appear directly
+at the top of the plugin detail page, beside the approved feature illustration;
+there is no separate settings component or preset tier. The form exposes the
+automatic-mode switch, one-click test mode, memory controls and integer
+validation. **Reset all** returns fields to schema defaults.
 
 ## Cache, cost and evidence
 
@@ -153,8 +186,9 @@ dsh plugin --profile desktop add "file:$profile\vendor\hchenx-dsh-context-curato
 Use the same tarball from **Plugins → Add plugin**. The package is a real copy
 under the profile; do not install the checkout or add a `node_modules` junction
 inside it. After replacing the bundle, remove the old dependency, rebuild and
-add the new tarball. Select **整理模式** in agent-preset settings and start a new
-session.
+add the new tarball and restart DSH/start a new session. No preset change is
+needed: leave the mode you normally use selected. Existing live Agents are not
+retrofitted; after a full DSH restart, newly created/resumed Agents attach.
 
 Tests use Node's built-in runner and the installed DSH packages through
 `DSH_ROOT` (the default resolver looks in the current Windows global npm path):
@@ -166,16 +200,18 @@ npm run pack
 ```
 
 CI runs unit and upstream-contract tests on Windows and Linux with DSH
-0.3.0-rc.2, then builds the tarball. Manual `/compact` still uses the shipped
-transaction and does not include the PTC dispatch evidence or this memory
-ledger.
+0.3.0-rc.2, then builds the tarball. Manual `/compact` uses the shipped
+transaction and range selection, but for a curated Agent its summary still goes
+through the shared controller, including PTC evidence and the memory ledger.
 
 ## Layout
 
 ```text
-index.js / settings.js      host settings service and live overrides
-client.js                   locale-aware settings form
-engine.js                   curator engine on top of BasicCompactionEngine
+runtime.js / index.js       Host runtime and live settings row
+settings.js                 live form schema and config normalization
+attach.js                   private-API adapter, idempotent wrapper lifecycle
+controller.js               shared policy, evidence, memory and focus behavior
+client.js                   top-level plugin detail settings form
 config.js / policy.js       validation, effective config, budget and range math
 plan-clear.js               pure clearing planner
 clear-apply.js              atomic priced replacements
@@ -189,9 +225,13 @@ scripts/bench.mjs           offline structural replay and log aggregation
 scripts/pack.mjs            tarball helper
 ```
 
+The plugin detail page shows the approved illustration in
+[docs/DETAIL.md](docs/DETAIL.md) / [docs/DETAIL.zh.md](docs/DETAIL.zh.md). The
+full behavior contract is [docs/BEHAVIOR.md](docs/BEHAVIOR.md).
+
 Repository: <https://github.com/HChenX/dsh-context-curator>
 
 ## License
 
-[MIT](LICENSE) © 2026 HChenX. The agent-preset composition is derived from the
-DSH `ptc` preset under MIT; see [NOTICE](NOTICE).
+[MIT](LICENSE) © 2026 HChenX. Historical preset-composition attribution remains
+in [NOTICE](NOTICE).

@@ -1,17 +1,10 @@
 /**
- * DeepSeek Harness package root: the profile-level settings row.
- *
- * `dsh-client-modules` attaches a package's browser half (`./client`) to the
- * Loader row whose specifier is this bare package name, so this row keeps that
- * name; a subpath row never composes a browser half. The row provides the live
- * `ctx.curatorSettings` service the preset engine reads, and its browser half
- * opens the settings form on the Plugins page.
- *
- * The compaction engine itself lives in `./engine`; the bundle patch mounts it
- * inside each agent preset, not at profile level.
+ * Package root: the single Host runtime row. Its Config is the live settings
+ * form served on the plugin detail page, and the same bare-package row carries
+ * the browser half that renders that form.
  */
 
-export { CuratorSettings, CuratorSettings as default } from './settings.js'
+export { CuratorRuntime, CuratorRuntime as default } from './runtime.js'
 
 /** Stable Cordis plugin name used by loader diagnostics. */
-export const name = 'context-curator-settings'
+export const name = 'context-curator-runtime'

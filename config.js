@@ -31,11 +31,12 @@ export const DEFAULTS = Object.freeze({
   keepCurrentTurn: false,
   protectLastUserMessage: true,
   maxTokens: 16_384,
-  // Read the profile-level `curator-settings` row on top of this config.
-  inheritSettings: true,
-  compactionRetries: 1,
-  maxOverflowRetries: 1,
   auto: true,
+  // Host runtime: automatically curate every compatible Agent, regardless of
+  // its preset.
+  autoAttach: true,
+  testMode: false,
+  excludePresets: [],
   summarizationProvider: '',
   summarizationModel: '',
   modelPolicies: [],
@@ -81,15 +82,13 @@ export const DEFAULTS = Object.freeze({
     includeLastInstruction: true,
     includeResume: true,
     includePtcDispatch: true,
-    ptcWindowEvents: 1200,
   }),
 })
 
 const TOP_LEVEL_KEYS = new Set([
   'thresholdTokens', 'targetTokens', 'retainTokens', 'retainToolResults', 'headroomTokens',
-  'inheritSettings',
   'minShadowTokens', 'maxRounds', 'keepCurrentTurn', 'protectLastUserMessage',
-  'maxTokens', 'compactionRetries', 'maxOverflowRetries', 'auto',
+  'maxTokens', 'auto', 'autoAttach', 'testMode', 'excludePresets',
   'summarizationProvider', 'summarizationModel', 'modelPolicies',
   'clear', 'summary', 'memory', 'focus',
 ])
@@ -104,14 +103,14 @@ const MEMORY_KEYS = new Set(['enabled', 'maxTokens', 'requireCoverage'])
 
 const FOCUS_KEYS = new Set([
   'enabled', 'order', 'maxChars', 'includeGoal', 'includeTodos',
-  'includeRecentFiles', 'includeLastInstruction', 'includeResume', 'includePtcDispatch', 'ptcWindowEvents',
+  'includeRecentFiles', 'includeLastInstruction', 'includeResume', 'includePtcDispatch',
 ])
 
 const SUMMARY_MODES = new Set(['curator', 'augment', 'basic'])
 const LANGUAGES = new Set(['auto', 'en', 'zh'])
 const MODEL_POLICY_INPUT_KEYS = new Set([
   'provider', 'model', 'thresholdTokens', 'headroomTokens', 'retainTokens', 'maxTokens',
-  'summarizationProvider', 'summarizationModel', 'compactionRetries', 'maxOverflowRetries',
+  'summarizationProvider', 'summarizationModel',
 ])
 
 /** Reject a key that no configuration layer consumes. */
@@ -180,8 +179,6 @@ function modelPolicies(raw) {
     if (entry.headroomTokens !== undefined) nonNegativeInt(entry.headroomTokens, `${name}.headroomTokens`)
     if (entry.retainTokens !== undefined) nonNegativeInt(entry.retainTokens, `${name}.retainTokens`)
     if (entry.maxTokens !== undefined) positiveInt(entry.maxTokens, `${name}.maxTokens`)
-    if (entry.compactionRetries !== undefined) nonNegativeInt(entry.compactionRetries, `${name}.compactionRetries`)
-    if (entry.maxOverflowRetries !== undefined) nonNegativeInt(entry.maxOverflowRetries, `${name}.maxOverflowRetries`)
     const provider = entry.summarizationProvider
     const model = entry.summarizationModel
     if ((provider === undefined) !== (model === undefined)) {
@@ -229,9 +226,12 @@ export function resolveConfig(raw = {}) {
   const minShadowTokens = nonNegativeInt(get('minShadowTokens'), 'minShadowTokens')
   const maxRounds = positiveInt(get('maxRounds'), 'maxRounds')
   const maxTokens = positiveInt(get('maxTokens'), 'maxTokens')
-  const inheritSettings = boolean(get('inheritSettings'), 'inheritSettings')
-  const compactionRetries = nonNegativeInt(get('compactionRetries'), 'compactionRetries')
-  const maxOverflowRetries = nonNegativeInt(get('maxOverflowRetries'), 'maxOverflowRetries')
+  const autoAttach = boolean(get('autoAttach'), 'autoAttach')
+  const testMode = boolean(get('testMode'), 'testMode')
+  const excludePresets = get('excludePresets')
+  if (!Array.isArray(excludePresets) || excludePresets.some(id => typeof id !== 'string' || id.length === 0)) {
+    throw new Error('context-curator: excludePresets must be an array of non-empty preset ids')
+  }
 
   const clearEnabled = boolean(clear.enabled, 'clear.enabled')
   const clearAtTokens = positiveInt(clear.clearAtTokens, 'clear.clearAtTokens')
@@ -270,7 +270,6 @@ export function resolveConfig(raw = {}) {
   const focusMaxChars = positiveInt(focus.maxChars, 'focus.maxChars')
   const includeResume = boolean(focus.includeResume, 'focus.includeResume')
   const includePtcDispatch = boolean(focus.includePtcDispatch, 'focus.includePtcDispatch')
-  const ptcWindowEvents = positiveInt(focus.ptcWindowEvents, 'focus.ptcWindowEvents')
   for (const key of ['includeGoal', 'includeTodos', 'includeRecentFiles', 'includeLastInstruction']) {
     boolean(focus[key], `focus.${key}`)
   }
@@ -288,10 +287,10 @@ export function resolveConfig(raw = {}) {
     keepCurrentTurn: boolean(get('keepCurrentTurn'), 'keepCurrentTurn'),
     protectLastUserMessage: boolean(get('protectLastUserMessage'), 'protectLastUserMessage'),
     maxTokens,
-    inheritSettings,
-    compactionRetries,
-    maxOverflowRetries,
     auto: boolean(get('auto'), 'auto'),
+    autoAttach,
+    testMode,
+    excludePresets: [...excludePresets],
     summarizationProvider,
     summarizationModel,
     modelPolicies: modelPolicies(get('modelPolicies')),
@@ -328,7 +327,6 @@ export function resolveConfig(raw = {}) {
       includeLastInstruction: focus.includeLastInstruction,
       includeResume,
       includePtcDispatch,
-      ptcWindowEvents,
     },
   }
   if (resolved.thresholdTokens !== null && resolved.retainTokens >= resolved.thresholdTokens) {
@@ -346,15 +344,6 @@ const MODEL_OVERRIDE_KEYS = Object.freeze([
   'summarizationProvider', 'summarizationModel',
 ])
 
-/** Per-target keys consumed only by the shipped base engine. */
-const BASE_ONLY_OVERRIDE_KEYS = Object.freeze(['compactionRetries', 'maxOverflowRetries'])
-
-/** Curator and base keys accepted by the shipped per-target validation. */
-const BASE_PROJECTED_POLICY_KEYS = Object.freeze([
-  'provider', 'model', 'headroomTokens', 'retainTokens', 'maxTokens',
-  'summarizationProvider', 'summarizationModel', ...BASE_ONLY_OVERRIDE_KEYS,
-])
-
 /**
  * Merge one exact provider/model override over the resolved configuration.
  *
@@ -362,8 +351,6 @@ const BASE_PROJECTED_POLICY_KEYS = Object.freeze([
  * the same subset it can price for its own pressure decisions. Keys the curator
  * does not support per target (`targetTokens`, `minShadowTokens`, the `clear`
  * and `focus` sections) stay global so a malformed override cannot fail a turn.
- * The base engine keeps the full table for its model-switch and overflow paths.
- *
  * @param config - resolved curator configuration.
  * @param provider - routed provider id.
  * @param model - routed model id.
@@ -381,9 +368,6 @@ export function applyModelPolicy(config, provider, model) {
   for (const key of MODEL_OVERRIDE_KEYS) {
     if (match[key] !== undefined) merged[key] = match[key]
   }
-  for (const key of BASE_ONLY_OVERRIDE_KEYS) {
-    if (match[key] !== undefined) merged[key] = match[key]
-  }
   return merged
 }
 
@@ -394,34 +378,4 @@ export function deepFreeze(value) {
     Object.freeze(value)
   }
   return value
-}
-
-/**
- * Project the resolved configuration onto the base engine's accepted keys.
- * The base validates unknown keys and rejects retainRatio together with
- * retainTokens, so only the absolute retention form is passed. No
- * `thresholdRatio` is passed either: the curator's trigger is the absolute
- * `thresholdTokens`, and the base's own model-switch recovery keeps the
- * shipped default rather than a second policy number.
- * @param config - resolved curator configuration.
- * @returns the exact `BasicCompactionConfig` subset.
- */
-export function toBaseConfig(config) {
-  return {
-    headroomTokens: config.headroomTokens,
-    retainTokens: config.retainTokens,
-    maxTokens: config.maxTokens,
-    compactionRetries: config.compactionRetries,
-    maxOverflowRetries: config.maxOverflowRetries,
-    auto: config.auto,
-    summarizationProvider: config.summarizationProvider,
-    summarizationModel: config.summarizationModel,
-    modelPolicies: config.modelPolicies.map(policy => {
-      const projected = {}
-      for (const key of BASE_PROJECTED_POLICY_KEYS) {
-        if (policy[key] !== undefined) projected[key] = policy[key]
-      }
-      return projected
-    }),
-  }
 }

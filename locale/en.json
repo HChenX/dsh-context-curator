@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Context curator",
-    "description": "Cache-first context curation with priced clearing, evidence-backed checkpoints, a durable memory ledger and per-epoch focus anchors.",
+    "description": "Keeps working context compact across compatible modes, with stable caching and critical decisions preserved.",
     "detail": "docs/DETAIL.md"
   }
 }

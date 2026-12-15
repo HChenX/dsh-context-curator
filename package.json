@@ -19,21 +19,20 @@
     "context",
     "compaction"
   ],
-  "description": "Tiered context curation for DeepSeek Harness: deterministic tool-result clearing, evidence-backed checkpoints, and a tail focus card.",
+  "description": "Tiered context curation for DeepSeek Harness: automatic all-mode runtime, priced clearing, evidence-backed checkpoints and a durable memory ledger.",
   "exports": {
     ".": "./index.js",
-    "./engine": "./engine.js",
-    "./engine/locale/*.json": "./engine/locale/*.json",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "runtime.js",
+    "controller.js",
+    "attach.js",
     "client.js",
     "settings.js",
-    "engine.js",
-    "engine/locale",
     "config.js",
     "policy.js",
     "plan-clear.js",
@@ -54,7 +53,7 @@
   ],
   "scripts": {
     "pack": "node scripts/pack.mjs",
-    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/contract.test.js test/core.test.js test/memory-focus.test.js test/summarize.test.js",
+    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/contract.test.js test/core.test.js test/memory-focus.test.js test/runtime.test.js test/summarize.test.js",
     "bench": "node scripts/bench.mjs"
   },
   "engines": {

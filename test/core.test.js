@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyModelPolicy, resolveConfig, toBaseConfig } from '../config.js'
+import { applyModelPolicy, resolveConfig } from '../config.js'
 import { resolvePolicy, selectRange } from '../policy.js'
 import { mergeSettings } from '../settings.js'
 
-test('model policies keep curator keys while projecting only base-supported keys', () => {
+test('model policies apply the supported curator overrides for an exact route', () => {
   const config = resolveConfig({
     modelPolicies: [{
       provider: 'p',
@@ -15,21 +15,13 @@ test('model policies keep curator keys while projecting only base-supported keys
       maxTokens: 8_000,
       summarizationProvider: 'summary-p',
       summarizationModel: 'summary-m',
-      maxOverflowRetries: 2,
     }],
   })
-  const base = toBaseConfig(config)
-  assert.deepEqual(base.modelPolicies, [{
-    provider: 'p',
-    model: 'm',
-    headroomTokens: 4_000,
-    retainTokens: 8_000,
-    maxTokens: 8_000,
-    summarizationProvider: 'summary-p',
-    summarizationModel: 'summary-m',
-    maxOverflowRetries: 2,
-  }])
-  assert.equal(applyModelPolicy(config, 'p', 'm').thresholdTokens, 100_000)
+  const applied = applyModelPolicy(config, 'p', 'm')
+  assert.equal(applied.thresholdTokens, 100_000)
+  assert.equal(applied.headroomTokens, 4_000)
+  assert.equal(applied.summarizationProvider, 'summary-p')
+  assert.equal(applyModelPolicy(config, 'p', 'other'), config)
 })
 
 test('model policies reject duplicates and incomplete summary pairs', () => {
@@ -48,6 +40,37 @@ test('defaults use one checkpoint per pressure check and include memory controls
   const config = resolveConfig({})
   assert.equal(config.maxRounds, 1)
   assert.deepEqual(config.memory, { enabled: true, maxTokens: 8000, requireCoverage: true })
+  assert.equal(config.autoAttach, true)
+  assert.equal(config.testMode, false)
+  assert.deepEqual(config.excludePresets, [])
+})
+
+test('one-click test mode uses the former benchmark thresholds', () => {
+  const base = resolveConfig({})
+  const merged = mergeSettings(base, {
+    testMode: true,
+    thresholdTokens: 500_000,
+    targetTokens: 200_000,
+    retainTokens: 50_000,
+    minShadowTokens: 90_000,
+    maxRounds: 3,
+    memoryEnabled: false,
+  }, [])
+  assert.equal(merged.testMode, true)
+  assert.equal(merged.thresholdTokens, 65_000)
+  assert.equal(merged.targetTokens, 30_000)
+  assert.equal(merged.retainTokens, 24_000)
+  assert.equal(merged.minShadowTokens, 20_000)
+  assert.equal(merged.maxRounds, 1)
+  assert.equal(merged.memory.enabled, false, 'other settings remain effective')
+})
+
+test('runtime attach settings validate and remain live-overridable', () => {
+  assert.throws(() => resolveConfig({ excludePresets: [''] }), /excludePresets/)
+  const base = resolveConfig({ excludePresets: ['minimal'] })
+  const merged = mergeSettings(base, { autoAttach: false }, [])
+  assert.equal(merged.autoAttach, false)
+  assert.deepEqual(merged.excludePresets, ['minimal'])
 })
 
 test('settings merge validates integers, pair settings and memory', () => {

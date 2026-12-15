@@ -1,7 +1,10 @@
 # PTC mode: behavior and tuning
 
 This guide covers `run_code` sessions. The general contract and safety rules are
-in [DETAIL.md](DETAIL.md).
+in [BEHAVIOR.md](BEHAVIOR.md).
+
+The Host runtime attaches to every compatible Agent backend, including the
+ordinary PTC preset. There is no dedicated preset requirement.
 
 ## Execution model
 
@@ -33,9 +36,6 @@ The card is frozen for one checkpoint epoch. Mid-epoch file/todo changes do not
 append runtime snapshots. A successful checkpoint opens a new epoch and captures
 the calls immediately before it as resume lines. `focus.includePtcDispatch:
 false` falls back to direct calls, including the `run_code` wrapper.
-
-`focus.ptcWindowEvents` is accepted for old configurations but no longer bounds
-the incremental projection.
 
 ## Evidence and memory
 
@@ -124,5 +124,6 @@ truncating facts.
 
 Depends on DSH 0.3.0-rc.2 `tool/ptc-dispatch(-start)` events and the installed
 compaction/runtime-context contracts. Upgrade validation is mandatory.
-Automatic pressure checkpoints carry the ledger and PTC evidence; manual
-`/compact` uses the shipped transaction and does neither.
+Automatic pressure checkpoints carry the ledger and PTC evidence. Manual
+`/compact` still uses the shipped range and transaction, but for an Agent
+managed by the curator its summary also passes through the shared controller.

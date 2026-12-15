@@ -1,22 +1,12 @@
 /**
- * Live settings service for the context curator (`ctx.curatorSettings`).
+ * Live configuration schema for the single curator runtime row.
  *
- * The profile-level row is declared by `cordis.patch.yml` as `curator-settings`
- * on the bare package name — the specifier whose Loader row carries the
- * package's browser half. The Host serves this row's `Config` as the
- * `curator-settings` settings namespace; `client.js` registers the Plugins-page
- * form that reads and writes it. Every field is `.volatile()`, so a saved change
- * updates the running service in place without restarting DSH. The engine reads
- * `curatorSettings.snapshot()` on every pressure check and on every focus-card
- * render, so the menu is live.
- *
- * The snapshot exposes only the profile's explicit user overrides, not the
- * schema defaults. The preset row remains the base configuration until the user
- * edits that field, so a preset's trigger/retention/clearing values are not
- * silently replaced by this schema's defaults.
+ * The row's volatile fields are edited directly by the plugin detail page. The
+ * runtime resolves them into the internal CuratorConfig shape through
+ * `mergeSettings`; there is no hidden second settings service or preset
+ * baseline.
  */
 
-import { Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 
 const SUMMARY_MODES = new Set(['curator', 'augment', 'basic'])
@@ -34,9 +24,8 @@ const SUSPICIOUS_HEADROOM_TOKENS = 131_072
 /** A tail this large usually swallows the whole surface. */
 const SUSPICIOUS_RETAINED_TOOL_RESULTS = 10
 
-/** Live settings provider (`ctx.curatorSettings`). */
-export class CuratorSettings extends Service {
-  static Config = z.object({
+/** Loader configuration schema for the curator runtime row. */
+export const Config = z.object({
     thresholdTokens: z.number().step(1).min(0).max(10_000_000).default(300000)
       .description('Trigger in tokens; 0 compacts only at the window budget.').volatile(),
     targetTokens: z.number().step(1).min(2000).max(10_000_000).default(120000)
@@ -55,6 +44,12 @@ export class CuratorSettings extends Service {
       .description('Checkpoints one pressure check may run before leaving the rest to the next step.').volatile(),
     auto: z.boolean().default(true)
       .description('Run automatic pressure, model-switch, and overflow compaction.').volatile(),
+    autoAttach: z.boolean().default(true)
+      .description('Automatically apply the curator inside every compatible Agent preset.').volatile(),
+    testMode: z.boolean().default(false)
+      .description('One-click benchmark profile: 65k trigger, 30k target, 24k tail and 20k minimum shadow.').volatile(),
+    excludePresets: z.array(z.string()).default([])
+      .description('Preset ids the automatic runtime must leave untouched.').volatile(),
     clearEnabled: z.boolean().default(false)
       .description('Deterministically clear stale tool results before checkpointing.').volatile(),
     clearAtTokens: z.number().step(1).min(0).max(10_000_000).default(220000)
@@ -111,62 +106,13 @@ export class CuratorSettings extends Service {
       .description('Show the one-shot resume card after a checkpoint.').volatile(),
     includePtcDispatch: z.boolean().default(true)
       .description('Use PTC dispatch events for focus-card todos, files and actions.').volatile(),
-    ptcWindowEvents: z.number().step(1).min(100).max(10_000).default(1200)
-      .description('Recent event window scanned for PTC focus facts.').volatile(),
     protectLastUserMessage: z.boolean().default(true)
       .description('Keep the latest user message out of a replaced span when possible.').volatile(),
     keepCurrentTurn: z.boolean().default(false)
       .description('Never compact the current turn.').volatile(),
-  })
+})
 
-  constructor(ctx) {
-    super(ctx, 'curatorSettings')
-    this.overridesLoaded = false
-    this.overrides = undefined
-    try {
-      ctx.on('settings/document-updated', () => {
-        this.overridesLoaded = false
-        this.overrides = undefined
-      })
-    } catch {
-      // A profile without the settings service still exposes the preset row.
-    }
-  }
-
-  /**
-   * Explicit user-layer values, or undefined when the user has not overridden
-   * any field. Schema defaults intentionally do not appear here: they are
-   * display defaults, not edits, and must not replace a preset's own values.
-   * @returns a plain override object, or undefined.
-   */
-  snapshot() {
-    if (this.overridesLoaded) return this.overrides
-    let overrides
-    let loaded = false
-    try {
-      const settings = this.ctx.get?.('settings')
-      const entries = typeof settings?.describe === 'function' ? settings.describe() : undefined
-      if (Array.isArray(entries)) {
-        loaded = true
-        const entry = entries.find(candidate => (
-          candidate?.ns === 'curator-settings' || candidate?.ns === 'include:curator-settings'
-        ))
-        if (entry !== null && typeof entry?.user === 'object' && !Array.isArray(entry.user)) {
-          overrides = { ...entry.user }
-        }
-      }
-    } catch {
-      // The settings service may not be active yet; retry on the next read.
-    }
-    if (loaded) {
-      this.overridesLoaded = true
-      this.overrides = overrides !== undefined && Object.keys(overrides).length > 0 ? overrides : undefined
-    }
-    return this.overrides
-  }
-}
-
-export default CuratorSettings
+export default Config
 
 /** Clamp a number into a range, falling back when the value is not a number. */
 function numberOr(value, fallback, min, max) {
@@ -186,9 +132,9 @@ function booleanOr(value, fallback) {
 
 /**
  * Merge a live settings snapshot over a resolved preset configuration.
- * Missing or malformed values keep the preset value.
- * @param base - resolved preset config.
- * @param settings - `CuratorSettings.snapshot()`, or undefined.
+ * Missing or malformed values keep the base value.
+ * @param base - resolved default config.
+ * @param settings - live runtime row values, or undefined.
  * @param warnings - optional array receiving human-readable sanitization notes.
  * @returns the effective config.
  */
@@ -277,7 +223,11 @@ export function mergeSettings(base, settings, warnings = []) {
   if (clearEnabled && minClearTokens === 0) {
     warnings.push('minClearTokens 0 allows a cache-invalidating clearing pass for any saving at all')
   }
-  return {
+  const testMode = booleanOr(settings.testMode, base.testMode ?? false)
+  const excludePresets = Array.isArray(settings.excludePresets)
+    ? settings.excludePresets.filter(id => typeof id === 'string' && id.length > 0)
+    : base.excludePresets
+  let result = {
     ...base,
     thresholdTokens,
     targetTokens,
@@ -288,6 +238,9 @@ export function mergeSettings(base, settings, warnings = []) {
     minShadowTokens,
     maxRounds: integerOr(settings.maxRounds, base.maxRounds, 1, 10),
     auto: booleanOr(settings.auto, base.auto),
+    autoAttach: booleanOr(settings.autoAttach, base.autoAttach),
+    testMode,
+    excludePresets,
     summarizationProvider: summaryProvider,
     summarizationModel: summaryModel,
     clear: {
@@ -327,24 +280,21 @@ export function mergeSettings(base, settings, warnings = []) {
       includeLastInstruction: booleanOr(settings.includeLastInstruction, base.focus.includeLastInstruction),
       includeResume: booleanOr(settings.includeResume, base.focus.includeResume),
       includePtcDispatch: booleanOr(settings.includePtcDispatch, base.focus.includePtcDispatch),
-      ptcWindowEvents: integerOr(settings.ptcWindowEvents, base.focus.ptcWindowEvents, 100, 10_000),
     },
     protectLastUserMessage: booleanOr(settings.protectLastUserMessage, base.protectLastUserMessage),
     keepCurrentTurn: booleanOr(settings.keepCurrentTurn, base.keepCurrentTurn),
   }
-}
-
-/**
- * Read the live settings service, if it is mounted.
- * @param ctx - plugin context.
- * @returns a snapshot, or undefined.
- */
-export function readSettings(ctx) {
-  try {
-    const service = ctx.get?.('curatorSettings')
-    if (service === undefined || service === null || typeof service.snapshot !== 'function') return undefined
-    return service.snapshot()
-  } catch {
-    return undefined
+  if (testMode) {
+    // One switch replaces the removed benchmark preset. Other user choices
+    // (clearing, memory, focus, routes) stay live and intentional.
+    result = {
+      ...result,
+      thresholdTokens: 65_000,
+      targetTokens: 30_000,
+      retainTokens: 24_000,
+      minShadowTokens: 20_000,
+      maxRounds: 1,
+    }
   }
+  return result
 }

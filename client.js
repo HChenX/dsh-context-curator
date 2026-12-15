@@ -1,13 +1,10 @@
 /**
- * Browser half of the context curator's settings page.
+ * Browser half of the plugin detail page.
  *
- * The page lives on the Plugins page: `plugins.row.config` is keyed by
- * `<package name>#<row id>` with the row id the bundle's patch declares, and a
- * registered entry gives that row a configure control that opens the row's own
- * page. `ctx.configForms.get` binds the same Host settings namespace the row's
- * `Config` is served as, so every value writes through the shared form and the
- * volatile Config updates in place — the preset engine sees the change without
- * a restart.
+ * The form is registered at `plugins.bundle.config` for this package, so it
+ * appears directly on the plugin's top-level detail page rather than behind a
+ * component row. `ctx.configForms.get` binds the single runtime row's Config;
+ * every value is volatile and the runtime sees the change without a restart.
  *
  * Visible text goes through the Client locale service; the Host still owns
  * validation, but the form mirrors the schema ranges so a typo is caught before
@@ -17,8 +14,7 @@
  * same form writes are used so imported values are live immediately.
  *
  * `dsh-client-modules` attaches this file to the Loader row whose specifier is
- * the bare package name, so the bundle patch must keep the `curator-settings`
- * row on `@hchenx/dsh-context-curator` itself.
+ * the bare package name, so the runtime row uses that package root.
  */
 window.__ModuleLoader__.load({
   id: '@hchenx/dsh-context-curator',
@@ -26,10 +22,10 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
 
-    /** `<package name>#<row id>`, the key the Plugins page dispatches. */
-    const ROW_KEY = '@hchenx/dsh-context-curator#curator-settings'
-    /** Settings namespace of that row: its Loader entry id. */
-    const NAMESPACE = 'curator-settings'
+    /** Package identity key for the bundle-level settings contribution. */
+    const BUNDLE_KEY = '@hchenx/dsh-context-curator'
+    /** Settings namespace of the single runtime row: its Loader entry id. */
+    const NAMESPACE = 'curator-runtime'
     /** Client locale namespace owned by this bundle. */
     const LOCALE_NS = 'dsh-context-curator'
 
@@ -59,6 +55,8 @@ window.__ModuleLoader__.load({
         min: 1, max: 10, hintKey: 'field.maxRounds.hint',
       }),
       field('section.compaction', 'auto', 'boolean', { hintKey: 'field.auto.hint' }),
+      field('section.runtime', 'autoAttach', 'boolean', { hintKey: 'field.autoAttach.hint' }),
+      field('section.runtime', 'testMode', 'boolean', { hintKey: 'field.testMode.hint' }),
       field('section.clear', 'clearEnabled', 'boolean', { hintKey: 'field.clearEnabled.hint' }),
       field('section.clear', 'clearAtTokens', 'number', { min: 0, max: 10_000_000 }),
       field('section.clear', 'minClearTokens', 'number', { min: 0, max: 10_000_000 }),
@@ -110,12 +108,12 @@ window.__ModuleLoader__.load({
     const EN = {
       'summary': 'Live trigger, retention, clearing, summary, and focus-card settings.',
       'loading': 'Reading settings…',
-      'unavailable': 'This settings page is unavailable: the Host did not serve the curator-settings namespace, or the stored values do not match the current schema. Edit the profile cordis.patch.yml directly to recover.',
+      'unavailable': 'This settings page is unavailable: the Host did not serve the curator-runtime namespace, or the stored values do not match the current schema. Edit the profile cordis.patch.yml directly to recover.',
       'note': 'Changes apply immediately. All pressure summary modes use these effective values; model-switch and overflow recovery keep the preset baseline, and the benchmark preset keeps its 65k baseline.',
       'reset': 'Reset',
       'resetField': 'Clear the {field} override',
       'resetAll': 'Reset all',
-      'resetAllDone': 'All overrides cleared; fields without an override use their preset values.',
+      'resetAllDone': 'All overrides cleared; fields return to schema defaults.',
       'exportJson': 'Export JSON',
       'exportDone': 'Settings exported as JSON.',
       'exportFallback': 'JSON is in the import box; copy it from there.',
@@ -138,6 +136,7 @@ window.__ModuleLoader__.load({
       'outOfRange': 'Enter a whole number between {min} and {max}',
       'section.trigger': 'Trigger',
       'section.compaction': 'Compaction',
+      'section.runtime': 'All-mode runtime',
       'section.clear': 'Clearing',
       'section.summary': 'Summary',
       'section.memory': 'Memory',
@@ -157,6 +156,10 @@ window.__ModuleLoader__.load({
       'field.maxRounds.hint': 'Default 1; values above 1 allow extra checkpoint writes in one step',
       'field.auto.label': 'Automatic compaction',
       'field.auto.hint': 'Off leaves only the manual /compact command',
+      'field.autoAttach.label': 'Automatically curate every compatible mode',
+      'field.autoAttach.hint': 'Applies without selecting the Curator preset; off restores each mode\'s original compaction backend',
+      'field.testMode.label': 'Test mode (one-click 65k trigger)',
+      'field.testMode.hint': 'Temporarily uses a 65k trigger, 30k target, 24k tail and 20k minimum shadow for short verification sessions',
       'field.clearEnabled.label': 'Clear stale tool results',
       'field.clearEnabled.hint': 'Each clearing pass invalidates the prefix cache once',
       'field.clearAtTokens.label': 'Clearing start pressure (tokens)',
@@ -193,7 +196,6 @@ window.__ModuleLoader__.load({
       'field.includeLastInstruction.label': 'Include the last user instruction',
       'field.includeResume.label': 'Insert the resume card after a checkpoint',
       'field.includePtcDispatch.label': 'Use PTC dispatch facts in the focus card',
-      'field.ptcWindowEvents.label': 'PTC focus scan window (events)',
       'field.protectLastUserMessage.label': 'Protect the last user message',
       'field.keepCurrentTurn.label': 'Never compact the current turn',
       'option.summaryMode.curator': 'curator (evidence checkpoint)',
@@ -216,12 +218,12 @@ window.__ModuleLoader__.load({
     const ZH = {
       'summary': '触发阈值、保留量、清理、摘要与焦点卡的实时设置。',
       'loading': '正在读取设置…',
-      'unavailable': '该设置页暂时不可用：Host 没有提供 curator-settings 命名空间，或已存的值不符合当前 schema；可直接编辑 profile 的 cordis.patch.yml 修正。',
+      'unavailable': '该设置页暂时不可用：Host 没有提供 curator-runtime 命名空间，或已存的值不符合当前 schema；可直接编辑 profile 的 cordis.patch.yml 修正。',
       'note': '修改即时生效。压力摘要的三种模式都使用这些有效值；模型切换与溢出恢复沿用预设基线，测试模式保持 65k 基准。',
       'reset': '重置',
       'resetField': '清除「{field}」的覆盖值',
       'resetAll': '重置全部',
-      'resetAllDone': '已清除全部覆盖值；未覆盖字段将使用预设值。',
+      'resetAllDone': '已清除全部覆盖值，字段恢复为默认设置。',
       'exportJson': '导出 JSON',
       'exportDone': '设置已导出为 JSON。',
       'exportFallback': 'JSON 已放入导入框，可从那里复制保存。',
@@ -244,6 +246,7 @@ window.__ModuleLoader__.load({
       'outOfRange': '请输入 {min} 到 {max} 之间的整数',
       'section.trigger': '触发',
       'section.compaction': '压缩',
+      'section.runtime': '全模式运行时',
       'section.clear': '清理',
       'section.summary': '摘要',
       'section.memory': '记忆',
@@ -263,6 +266,10 @@ window.__ModuleLoader__.load({
       'field.maxRounds.hint': '默认 1；大于 1 允许在同一步内追加检查点写入',
       'field.auto.label': '自动压缩',
       'field.auto.hint': '关闭后只保留手动 /compact',
+      'field.autoAttach.label': '自动在所有兼容模式中启用',
+      'field.autoAttach.hint': '无需选择 Curator 预设；关闭后各模式回落到原压缩实现',
+      'field.testMode.label': '测试模式（一键切换 65k 触发）',
+      'field.testMode.hint': '临时使用 65k 触发、30k 目标、24k 保留和 20k 最小压缩区间，便于短会话验证',
       'field.clearEnabled.label': '启用工具结果清理',
       'field.clearEnabled.hint': '每次清理都会让前缀缓存失效一次',
       'field.clearAtTokens.label': '清理起始压力（tokens）',
@@ -618,7 +625,7 @@ window.__ModuleLoader__.load({
     /**
      * One settings form over the shared Host entry form.
      * @param props - the slot's owner props; `view` selects the summary line.
-     * @param form - `ctx.configForms.get('curator-settings')` controller.
+      * @param form - `ctx.configForms.get('curator-runtime')` controller.
      * @param t - Client locale translate function for this bundle.
      */
     function SettingsForm(props, form, t) {
@@ -756,7 +763,7 @@ window.__ModuleLoader__.load({
       const exportSettings = () => {
         setWriteError(undefined)
         const text = JSON.stringify(serializeSettingsDocument(value), null, 2)
-        const filename = `curator-settings-${new Date().toISOString().slice(0, 10)}.json`
+        const filename = `curator-runtime-${new Date().toISOString().slice(0, 10)}.json`
         setImportText(text)
         const downloaded = downloadJson(text, filename)
         setImportMessage({ kind: 'success', text: downloaded ? t('exportDone') : t('exportFallback') })
@@ -924,9 +931,9 @@ window.__ModuleLoader__.load({
         // The page exists only while the Host serves the namespace, and only for
         // the row key the bundle patch declares. The controller is owned by the
         // config-forms service and shared, so this effect never disposes it.
-        ctx.effect(() => ctx.configForms.whileServed([NAMESPACE], () => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
-          name: 'plugins.row.config',
-          key: ROW_KEY,
+        ctx.effect(() => ctx.configForms.whileServed([NAMESPACE], () => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config',
+          key: BUNDLE_KEY,
         }, SettingsFormBound))), 'context-curator: settings page')
       },
     }

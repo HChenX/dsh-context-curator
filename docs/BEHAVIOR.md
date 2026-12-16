@@ -1,159 +1,166 @@
 # Behavior reference
 
-This is the implementation contract for context curator 0.4.0 against DSH
-0.3.0-rc.2.
+This is the implementation contract for context curator 0.5.0 against DSH
+0.3.0-rc.2. It describes what the code currently guarantees and what it does not.
 
-## Runtime attachment
+## Composition and ownership
 
-The bundle has one Host service, `curator-runtime`. On `agent/created` it reads
-the agent's scoped `compaction` service and wraps its instance methods once.
-It does not register another compaction provider or rewrite a preset.
+`CuratorEngine` is a `CompactionEngine` service. A mode mounts it as its
+`ctx.compaction`. It registers its own `agent/pre-step`,
+`agent/request-error`, `agent/status` and `session/event` handlers and
+implements `compactIfNeeded`, `compactNow` and `compactRegion`.
 
-`attach.js` is the only module that uses private methods:
+There is no attachment to another engine instance, no captured original method
+and no fallback branch. `CuratorRuntime` holds live settings and diagnostics
+only. If a mode mounts both the basic backend and the curator, the mode is
+misconfigured: the curator does not arbitrate or suppress the other provider.
 
-- compatible methods are `compactIfNeeded`, `compactRegion`, `summarize` and
-  readable `ctx` services;
-- wrappers are installed once under a `Symbol.for` marker and keep a stable
-  reference to the current controller;
-- only agents admitted after the runtime starts use the curator; old agents keep
-  their original methods;
-- replacing a runtime swaps the controller and disposes old focus registration
-  without stacking wrappers;
-- a mode with no compatible service is skipped and logged.
+DSH 0.3 still gives the shipped presets a `compaction-basic` row. On service
+init the runtime reads the loaded preset rows from `ctx.loader.store`, edits
+their existing plugin list without changing the preset id, and calls the
+public `loader.update(id, { config })` API. Only the basic compaction row is
+replaced by the curator engine and the independent tool-result pruner is
+disabled. Function values and unrelated rows are kept by structural sharing.
+The transform is idempotent and skips a preset whose provider was already
+changed or whose declaration has an unexpected shape.
 
-`autoAttach` controls the runtime. When off, every managed agent calls the
-original backend functions. Model switch, overflow recovery and manual
-`/compact` still enter that backend's transaction and range logic.
+Existing Agents retain the mounted preset generation; they are not migrated.
+New Agents mount the edited declaration. On disposal the runtime restores an
+original declaration only when the current object is still the exact config it
+applied; a user edit made in between is never overwritten. DSH has no
+persistent per-session provider identity here: the provider is derived from
+the live mode declaration, so absence of the plugin on a later boot yields the
+original compressor. This limitation is inherent to the interception and is
+reported rather than hidden.
 
-## Working budget
+## Triggers and safety
 
-For the routed request, let `W` be `contextWindow` and `R` the request output
-limit from the durable header (or the adapter default). The runtime keeps a 5%
-safety margin and derives:
+`agent/pre-step` checks normal pressure and a proposed model switch. The switch
+uses the destination route for capacity and throws
+`MODEL_SWITCH_COMPACTION_FAILED` if curation cannot make it fit. A normal
+pressure failure propagates instead of allowing a knowingly over-limit request
+to proceed and never calls another compressor.
 
-```text
-B = W - R - floor(0.05 × W)
-trigger = floor(B × triggerPercent / 100)
-target  = floor(B × targetPercent / 100)
-retain  = floor(B × retainPercent / 100)
-minSpan = floor(B × minShadowPercent / 100)
-```
+`agent/request-error` handles `CONTEXT_WINDOW_EXCEEDED_CODE`. It asks the same
+provider for one overflow reduction and retries only after a durable surface
+replacement, up to three times. A failure without progress returns the original
+request error.
 
-Factor defaults are 53/21/4/11 percent, calibrated for a 1M window with a 384k
-output reservation (300k trigger and 119k target). A model policy may replace all four
-factors for an exact provider/model route. Validation requires `target <
-trigger`, `retain < target` and `minSpan ≤ target`. Test mode overlays
-12/5/4/3 factors; other settings are unchanged.
+`compactNow` reserves the idle agent with `runMaintenance`, serializes against
+automatic work, validates the selected span, and flushes after commit when the
+session service provides `flush`. `compactRegion` always owns its transaction;
+it never delegates to a backend.
 
-Derived token budgets:
+Pressure recalculates and checkpoints until at or below target, below the hard
+limit, or no useful range remains. If the result is still at the hard limit it
+throws `CURATION_NOT_CONVERGED`. Failures are logged; a `pressure-failed`
+record does not hand the session to another provider. During the backoff window
+normal pressure attempts fail immediately with `CURATION_BACKOFF` instead of
+calling the summary model again. The step still cannot proceed as if the
+context were safe. Model-switch and overflow recovery bypass that window so a
+critical repair is not suppressed.
 
-| Use | Derivation |
-|---|---|
-| Clearing starts | `trigger × 0.75` |
-| Standard clearing floor | `trigger × 0.13` |
-| PTC clearing floor | `trigger × 0.007` |
-| Summary output cap | `max(512, target × 0.12)` |
-| Memory block | `max(512, target × 0.06)` |
-| Evidence sheet | `max(256, target × 0.015)` |
+## Durable transaction
 
-The summary output cap is also limited by the selected summary model's remaining
-input capacity. `resolvePolicy()` returns these values once; range selection,
-clearing, summary, evidence and memory consume the same resolved object.
+`coordinator.js` validates a balanced inclusive range outside the system head.
+It appends `compaction/start`, takes a priced selection snapshot, calls the
+curator summarizer, revalidates that the selected nodes are unchanged, and
+rejects a framed summary that is not smaller than the shadowed route-priced
+span.
 
-## Checkpoint range
+On success, `compaction/summary`, the replacement `user/message` (which cites
+the summary and all shadowed nodes) and
+`compaction/end` are passed to one `session.append` batch. Optional clearing
+pairs are planned immediately before that batch and appended between the
+replacement and the close marker; their targets are outside the shadowed span.
+Readers see either none or all of those events. On failure or cancellation an
+end marker with its diagnostic is appended, or remains unmatched if that close
+also fails. The surface is unchanged.
 
-Before each request the engine measures the header with `ctx.tokenMeter`. Below
-`trigger × 0.75` it does nothing.
+Automatic, overflow, manual and model-switch entry points are serialized per
+session through a promise queue. Before any mutating task the queue acquires a
+per-session filesystem lease under the curator state directory. `mkdir` is the
+atomic winner boundary across processes; the owner records its process id and
+a random release token. A live owner is never evicted for taking a long time.
+A dead owner is moved to a unique quarantine name and removed, and a process
+that crashes between creating the directory and writing its owner file is
+recovered after five seconds. The durable compaction marker remains the
+authoritative session-log lock: a live marker is busy and a start before the
+newest lifecycle seed is stale. The lease is advisory and depends on a shared,
+atomic filesystem; a deployment whose hosts use unrelated local state
+directories still must not open the same session concurrently.
 
-Candidate ranges start after the system head and stop before the protected recent
-work. The newest tool result is always kept whole. Earlier tool results are added
-in reverse order only while their priced total fits `retain`; there is no fixed
-number of results. The last direct user message is protected when doing so still
-leaves at least `minSpan` tokens to remove.
+## Summary, clearing and budgets
 
-A candidate must:
+The summary replay, deterministic evidence and capacity check follow the
+existing route policy. Input that fits is summarized directly for prefix-cache
+reuse. If it exceeds the summary model's input capacity, the curator groups
+complete tool-call/result units, summarizes them in stages, reduces their notes
+when the final request still does not fit, and then asks the same route for the
+single final checkpoint. An oversized individual unit is represented by a
+clipped text rendering for that auxiliary request; the durable source log is
+not changed. No other model or compaction backend is selected. The ordinary cap
+retry remains one doubled attempt within capacity and the 100k ceiling; staged
+calls reserve their output space before splitting.
 
-- leave at least `minSpan` tokens shadowed;
-- keep assistant tool calls and results paired;
-- fit the rooted `target` after accounting for the estimated summary size.
+Clearing remains opt-in. When enabled during pressure it is part of the
+checkpoint batch. The standalone planner still has the same stale-read,
+duplicate-call, poll and identical read-only PTC rules. Savings floors apply to
+the replacements that will actually be selected.
 
-When the rooted target produces too few tokens, the runtime falls back to the
-retained-tail boundary if that removes at least `minSpan`. No range means no
-write. One pressure check performs one checkpoint.
+Budgets are factors of the working window as documented in the README. They do
+not yet price tool schemas and system framing independently: the token meter's
+measurement is authoritative, with the fixed 5% margin as the only envelope
+allowance. The summary output cap does not include memory appended afterwards;
+that block is separately bounded by `memoryTokens`, but both compete in the
+committed checkpoint.
 
-## Clearing
+## Memory journal
 
-Clearing is off by default. When enabled, the planner may replace:
+`journal.js` writes a private per-session JSON document atomically through a
+fsynced temporary file and rename. It stores stable identities for directives,
+the latest active goal, open todos, unresolved errors and recent files. Directives
+are deduplicated by a digest of their exact text, so a model repeating a
+user's words in a checkpoint does not create a second entry. The journal is
+the source for the deterministic `<context-ledger>` block in new checkpoints.
+It also stores a durable session-log cursor: a refresh folds only events after
+that cursor, carries the previous recent-file set forward and leaves earlier
+facts intact. A journal without a cursor or one whose cursor exceeds the
+current log rebuilds from the start of the source log.
 
-- reads superseded by a later complete read of the same file;
-- duplicate successful read-only calls;
-- outdated poll results;
-- successful read-only PTC programs whose code and result are identical.
+The journal is refreshed and persisted before a checkpoint summary. The
+generated summary does not edit entries, and model citation checks are bypassed
+when this external journal supplies the block. A fixed resident set is chosen
+by kind and recency. Facts that do not fit stay active in the journal and are
+omitted only from that checkpoint; absence is logged. Active facts are not
+deleted. The model-facing read-only `context_recall` tool searches the current
+session journal by words, kind and limit, including active facts omitted from
+the resident set and archived superseded facts. It materializes a current view
+in memory for the answer without writing or changing facts. The file can also
+be read by an operator.
 
-The standard and PTC floors are checked against the savings that will actually be
-written under the 40-replacement cap. A category that does not clear its floor is
-dropped. Every replacement is written as an atomic pair: a `compaction/prune`
-marker and a `tool/result` replacement citing the shadowed sequence.
+Schema version 1 is required. A malformed journal is an explicit failure; it is
+not overwritten with an empty one. There is no migration from pre-0.5 inline
+ledgers beyond extracting directives naturally from the remaining log.
 
-## Summary and evidence
+## Focus
 
-The model receives the replayed conversation prefix plus a final instruction;
-the original prefix remains intact for provider cache reuse. The runtime builds
-a deterministic evidence sheet from the removed span: user instructions,
-failures, commands and touched files. Evidence is fitted with `tokenMeter`
-rather than a character ratio.
+Focus is runtime context, not a session message. Each render folds only new
+events into a weak per-session projection and renders the current goal, open
+todos, recent verified actions, latest user instruction and touched files. It
+is not frozen to a checkpoint epoch. The first line is the last event included,
+so a reader never has to infer how fresh it is. A render before any fact is
+empty. The projection is rebuilt from the log after restart.
 
-The only production summary form is the evidence-backed checkpoint. A truncated
-summary is rejected; one retry uses twice the cap up to the model's available
-capacity and the 100k ceiling. A summary that exceeds the available input fails
-with `SUMMARY_INPUT_TOO_LARGE` and writes nothing.
+## Diagnostics and verification
 
-## Memory
+Structured `[context-curator]` records include `checkpoint`, `clear`,
+`memory-archived`, `pressure-failed` and `overflow-failed`. They include the
+measured before/after pressure where available. They are diagnostic logs, not
+a promise that a provider accepted the next request.
 
-With `memoryEnabled`, the runtime replays the session log and merges protected
-facts into the existing memory block: full user directives, open todos,
-unresolved errors, the active goal and file paths. The generated summary must
-cite each protected item by its `[ID]`. A missing item triggers one corrective
-retry, then `MEMORY_COVERAGE`; overflow beyond the memory budget triggers
-`LEDGER_OVERFLOW` before commit. Protected facts are never dropped silently.
-
-## Focus card
-
-The focus contribution is registered once per backend service. It contains the
-active goal, open todos, recently touched files, the latest direct user
-instruction and resume actions. The newest PTC dispatch facts are preferred for
-resume when a PTC dispatch exists; direct calls are used otherwise.
-
-The card is frozen for one checkpoint epoch. File or todo changes inside an epoch
-do not append another runtime message. A successful checkpoint starts a new epoch
-and refreshes the card with resume data. The first empty render is not frozen.
-
-## PTC
-
-PTC exposes only `run_code`; nested read, grep, glob and shell calls are log
-events and do not appear as model-visible tool results. The curator therefore:
-
-- reads `tool/ptc-dispatch-start` and `tool/ptc-dispatch` for evidence and focus;
-- clears only older successful read-only `run_code` results with identical code
-  and identical output;
-- uses the same model-capacity factors as direct tool modes. PTC decides which
-  facts and results are available, not the token budget.
-
-## Failure and diagnostics
-
-Pressure failures back off for 30 seconds, doubling to 15 minutes; a successful
-checkpoint clears the backoff. No background timer is started. An active
-compaction lock or an unusable factor set returns without writing.
-
-Structured `[context-curator] {"event":...}` records include `checkpoint`,
-`clear` and `pressure-failed`; `checkpoint` includes before/after pressure,
-target, target attainment, shadowed tokens, predicted and estimated summary
-size, duration and provider usage when reported. Policy errors are logged once
-per distinct message.
-
-## Tests
-
-`npm test` runs unit tests and DSH contract tests; `npm run pack` builds the
-installable tarball. `npm run bench` is a structural replay and does not measure
-provider quality, cache hits or prices. Real cache and quality decisions need
-matched session traces on the target model.
+Component tests cover transaction success, failure and cancellation ordering,
+journal persistence and bounded residency, clearing floors, policy math, focus
+freshness, recall of omitted/archived facts and direct plus staged summarization. No end-to-end real-provider soak, model-switch
+trace, multi-process conflict test or cache-price measurement has been run for
+this version. Those remain acceptance gaps, not hidden guarantees.

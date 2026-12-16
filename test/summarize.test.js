@@ -24,7 +24,7 @@ class SummarySession {
   }
 }
 
-function ctxWith(outputs, calls = []) {
+function ctxWith(outputs, calls = [], window = 100_000) {
   let index = 0
   return {
     calls,
@@ -41,7 +41,7 @@ function ctxWith(outputs, calls = []) {
     },
     llm: {
       async resolveModelInfo() {
-        return { context: { contextWindow: 100_000 }, defaultMaxTokens: 4096 }
+        return { context: { contextWindow: window }, defaultMaxTokens: 4096 }
       },
       async *stream(options) {
         calls.push(options)
@@ -169,4 +169,24 @@ test('summary retry respects both the doubled cap and available context capacity
   assert.ok(calls[0].maxTokens < 20_000)
   assert.ok(calls[1].maxTokens <= 18_000)
   assert.ok(calls[1].maxTokens >= calls[0].maxTokens)
+})
+
+test('an input larger than the summary model is staged inside the curator and still forms one checkpoint', async () => {
+  const config = resolveConfig({ memory: { enabled: false } })
+  const calls = []
+  const ctx = ctxWith(['staged factual note.'], calls, 3_000)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const messages = Array.from({ length: 20 }, (_, index) => ({
+    role: 'user',
+    content: [{ type: 'text', text: `Instruction ${index}: ${'important detail '.repeat(20)}` }],
+  }))
+  const result = await summarizeCurator(ctx, config, { messages }, {
+    session,
+    options: {},
+  })
+  assert.ok(calls.length > 1, 'oversized input must be split instead of failing the summary route')
+  assert.match(calls[0].messages.at(-1).content[0].text, /Condense part/)
+  assert.match(calls.at(-1).messages[1].content[0].text, /condensed in stages|PARTIAL NOTES/)
+  assert.match(result.summary.map(block => block.text).join('\n'), /staged factual note/)
 })

@@ -1,73 +1,109 @@
 # Context curator for DeepSeek Harness
 
-Context curator extends the compaction service that a mode already uses. It
-shortens long conversations, keeps a small memory of important instructions and
-decisions, and leaves current work intact. It works with standard, PTC, chat,
-minimal, custom and subagent sessions; each mode keeps its own tools, prompt and
-compaction backend.
+Context curator is a complete compaction provider for DeepSeek Harness. When a
+mode selects it, the curator owns automatic pressure checks, model-switch
+checks, context-overflow recovery, manual compaction, range selection,
+summarization, clearing and the durable checkpoint transaction. It does not
+wrap or call another compaction backend.
 
-Version 0.4.0 targets DSH 0.3.0-rc.2.
+Version 0.5.0 targets DSH 0.3.0-rc.2.
 
-## What it does
+## Ownership
 
-- Starts when the routed model's working budget reaches a configured percentage.
-  Budgets scale with the model window instead of using fixed token counts.
-- Replaces an older conversation span with a checkpoint. The newest tool result
-  is kept whole; older tool results are kept while they fit the retention budget.
-- Caps checkpoint overhead with evidence extracted from the removed span: user
-  instructions, failures, commands and touched files.
-- Optionally appends a memory block containing full user constraints, open
-  todos, unresolved errors, the current goal and file paths. If protected items
-  do not fit, the checkpoint fails instead of dropping them.
-- Adds a short focus card that stays fixed until the next checkpoint, so it does
-  not leave a new runtime message after every file or todo change.
-- Optionally clears stale tool results. This is off by default because every
-  rewrite invalidates the provider's cached prefix.
+DSH composes one `ctx.compaction` service per agent scope. A mode using the
+curator must mount `@hchenx/dsh-context-curator/engine` in place of
+`@deepseek-ai/dsh-compaction-basic`; it must not mount both. The curator never
+selects another provider when it fails, loses its eligibility, meets a model
+switch, recovers an overflow or restarts. A failed attempt closes its own
+transaction and returns an explicit error.
 
-The runtime attaches to agents created after it starts. Existing live agents are
-not changed. A mode without a compatible compaction service is skipped.
+The package root is only the settings and health service. It does not attach to
+or replace providers at runtime. This explicit composition is required because
+DSH 0.3 places automatic scheduling and transaction handling inside the basic
+backend rather than in a provider-neutral coordinator.
+
+The Host runtime edits the already-loaded mode declarations through the public
+`loader.update()` service. It replaces only the `compaction-basic` row inside
+each mode's compaction group with `@hchenx/dsh-context-curator/engine` and
+disables the independently acting tool-result pruner. Mode ids stay unchanged;
+no duplicate modes are declared. Existing Agents keep the preset generation
+they already mounted, so sessions already running under the previous provider
+are not switched mid-life. New sessions compose the edited declaration and get
+the curator as their only compressor.
+
+On plugin disposal the runtime restores the declarations it edited, unless a
+user changed them in the meantime. This binding is live process state, not a
+new persistent field in DSH session storage. If the plugin is absent on a later
+restart, DSH composes its original mode again and the session resumes with the
+shipped compressor; the curator does not control that outcome. A stable
+per-session provider binding needs a DSH contract, which this plugin does not
+modify.
 
 ## Install
 
-Install a packed copy, not a linked checkout:
+Build and install a packed copy, not a linked checkout:
 
 ```powershell
-$profile = "$env:USERPROFILE\.dsh\profiles\desktop"
 npm run pack
+$profile = "$env:USERPROFILE\.dsh\profiles\desktop"
 New-Item -ItemType Directory -Force "$profile\vendor" | Out-Null
-Copy-Item .\dist\hchenx-dsh-context-curator-0.4.0.tgz "$profile\vendor\"
-dsh plugin --profile desktop add "file:$profile\vendor\hchenx-dsh-context-curator-0.4.0.tgz"
+Copy-Item .\dist\hchenx-dsh-context-curator-0.5.0.tgz "$profile\vendor\"
+dsh plugin --profile desktop add "file:$profile\vendor\hchenx-dsh-context-curator-0.5.0.tgz"
 ```
 
-You can use the same tarball from **Plugins → Add plugin**. Replace the package
-by removing the old dependency, adding the new tarball and restarting DSH. No
-preset needs to be selected or changed.
+The tarball can also be added from **Plugins → Add plugin**. Restart DSH and
+create a new session. Existing mode names are kept; their new compositions use
+the curator. An already-open Agent is not migrated.
+
+## Behavior
+
+- The curator measures the routed request against its model window. Normal
+  pressure starts at the configured factor and continues until the request is
+  below the safe hard limit or no smaller valid plan exists. A model switch is
+  checked against the destination route before the new request is admitted.
+- A checkpoint protects the system head and recent work, keeps tool calls and
+  results paired, and commits the summary, replacement and closing marker as
+  one validated append batch. A failed or cancelled summary closes the durable
+  marker without changing the visible history.
+- Clearing is off by default. When enabled, prune pairs are planned after the
+  summary and committed in the same batch as the checkpoint. Targets inside the
+  checkpoint's shadowed span are excluded.
+- Memory is stored in a separate per-session JSON journal. It deduplicates
+  directives, keeps the latest open todo snapshot, archives resolved errors and
+  superseded todos, and never depends on a generated summary for truth. Each
+  checkpoint carries only a bounded resident set; omitted entries stay active
+  in the journal and can be retrieved with the read-only `context_recall` tool.
+- The focus contribution is derived incrementally from the session log and is
+  rendered from current facts rather than frozen to a checkpoint epoch. It
+  states the event it is true for.
+
+The journal defaults to `$DSH_HOME/context-curator/sessions` (or
+`~/.dsh/context-curator/sessions`). `stateDir` can override it in the internal
+configuration. Treat journal files as private conversation data.
 
 ## Settings
 
-Settings are the fields of the `curator-runtime` row and appear at the top of
-the plugin detail page.
+The root `curator-runtime` row serves the settings shown on the plugin detail
+page. The mounted engine reads the same live settings.
 
 | Field | Default | Meaning |
 |---|---:|---|
-| Organize conversations automatically | on | Use the curator when the mode provides compaction |
-| Short-session test | off | Overlay lower factors for quick checks |
-| Clear stale tool results | off | Remove superseded or duplicate tool output |
-| Keep key memory | on | Append and validate the memory block |
-| Show the context card | on | Add the focus card to runtime context |
-| Start at (%) | 53 | Share of the working budget before a checkpoint |
-| Target after a checkpoint (%) | 21 | Desired share used after rewriting a span |
+| Start at (%) | 53 | Share of working budget before automatic curation |
+| Target after a checkpoint (%) | 21 | Desired share after rewriting |
 | Recent work kept (%) | 4 | Verbatim tail protected from rewriting |
-| Smallest span to rewrite (%) | 11 | Minimum amount removed by one checkpoint |
+| Smallest span to rewrite (%) | 11 | Minimum tokens removed by one checkpoint |
+| Clear stale tool results | off | Include safe tool-output pruning in a checkpoint |
+| Keep key memory | on | Persist the memory journal and include its resident set |
+| Show the context card | on | Add the focus card to runtime context |
 | Summary language | auto | `auto`, `zh` or `en` |
-| Summary provider / model | empty | Optional route for summary requests |
+| Summary provider / model | empty | Optional exact route for summary requests |
 
-Test mode uses the factors 12% trigger, 5% target, 4% retained and 3% minimum
-span. Turn it off for normal work.
+Automatic attachment and short-session test overlays have been removed: there
+is no runtime switch that hands a session to another compressor.
 
-## Budget factors
+## Budgets
 
-For a model with context window `W` and an `R`-token output reservation:
+For a model window `W`, output reservation `R` and a 5% safety margin:
 
 ```text
 safety    = 5% of W
@@ -78,38 +114,26 @@ retain    = available × recent%
 minSpan   = available × minimum%
 ```
 
-The same factors apply to every mode. Clearing floors, summary output, evidence
-and memory sizes are derived from the trigger or target as percentages; they are
-not separate token settings. Changing the model or output reservation changes
-the token values, not the stored factors.
+Derived limits scale from the trigger or target. Per-route `modelPolicies` can
+replace all four factors for one exact provider/model route. A summary call
+also checks its own route capacity.
 
-The defaults are calibrated for a 1M window with a 384k output reservation:
-566k working budget, a 300k trigger, 119k target, 22.6k recent tail and 62k
-minimum span. Other model windows scale by the same formulas.
+## Verification and limits
 
-Per-route `modelPolicies` may override all four factors. They must set all four
-together and use the same percentage fields. `excludePresets` can skip specific
-presets by id.
+`npm test` exercises policy math, clearing, durable batch ordering, failure and
+cancellation behavior, journal persistence and bounded resident memory, focus
+projection and summarization. These are component checks, not a claim about
+provider quality or cache economics. `npm run bench` replays structural
+workloads only.
 
-## Run and test
-
-```powershell
-npm test
-npm run bench
-```
-
-`npm test` covers policy math, clearing, memory, focus, summarization and DSH
-integration contracts. `npm run bench` replays structural workloads; it does not
-measure provider quality or real cache prices.
-
-## Documentation
-
-- [Behavior reference](docs/BEHAVIOR.md): runtime, budgets, clearing, checkpoints, PTC and failure rules.
-- Plugin detail image: [English](docs/DETAIL.md) / [Chinese](docs/DETAIL.zh.md).
-
-Repository: <https://github.com/HChenX/dsh-context-curator>
+The live mode binding depends on the `loader.update()` API in the targeted DSH
+release and is not a stable provider-selection contract. The per-session
+binding is not persisted independently of the plugin. The curator's process
+and filesystem writer leases protect its own writers on a shared atomic state
+directory, but they cannot replace the host storage contract.
+The package therefore must not be presented as meeting the full industrial
+contract until those are addressed.
 
 ## License
 
-[MIT](LICENSE) © 2026 HChenX. Historical preset-composition attribution remains
-in [NOTICE](NOTICE).
+[MIT](LICENSE) © 2026 HChenX. Historical attribution remains in [NOTICE](NOTICE).

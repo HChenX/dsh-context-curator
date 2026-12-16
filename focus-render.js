@@ -66,7 +66,7 @@ export function renderFocus(state, maxChars) {
     }
   }
   if (Array.isArray(state.resume) && state.resume.length > 0) {
-    lines.push('Resume after checkpoint:')
+    lines.push('Recent verified actions:')
     for (const item of state.resume.slice(0, 3)) lines.push(`- ${singleLine(item)}`)
   }
   if (typeof state.lastInstruction === 'string' && state.lastInstruction.length > 0) {
@@ -77,6 +77,9 @@ export function renderFocus(state, maxChars) {
       .map(file => `${singleLine(file.path)} (${singleLine(file.op)})`).join(', '))
   }
   if (lines.length === 0) return ''
+  if (Number.isSafeInteger(state.asOf) && state.asOf >= 0) {
+    lines.unshift(`Focus as of event ${state.asOf}; newer events are not reflected above it.`)
+  }
 
   let text = lines.join('\n')
   if (text.length <= maxChars) return text

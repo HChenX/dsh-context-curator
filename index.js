@@ -5,6 +5,7 @@
  */
 
 export { CuratorRuntime, CuratorRuntime as default } from './runtime.js'
+export { CuratorEngine } from './engine.js'
 
 /** Stable Cordis plugin name used by loader diagnostics. */
 export const name = 'context-curator-runtime'

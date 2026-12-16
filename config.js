@@ -3,24 +3,14 @@
 export const READ_ONLY_TOOLS = Object.freeze(['read', 'grep', 'glob'])
 export const POLL_TOOLS = Object.freeze(['job_output', 'job_list', 'schedule_list', 'schedule_view'])
 
-/** Short-session test overlay. These are factors, not fixed token counts. */
-export const TEST_FACTORS = Object.freeze({
-  triggerPercent: 12,
-  targetPercent: 5,
-  retainPercent: 4,
-  minShadowPercent: 3,
-})
-
 export const DEFAULTS = Object.freeze({
   triggerPercent: 53,
   targetPercent: 21,
   retainPercent: 4,
   minShadowPercent: 11,
-  autoAttach: true,
-  testMode: false,
-  excludePresets: [],
   summarizationProvider: '',
   summarizationModel: '',
+  stateDir: '',
   modelPolicies: [],
   clear: Object.freeze({ enabled: false }),
   summary: Object.freeze({ language: 'auto' }),
@@ -31,8 +21,7 @@ export const DEFAULTS = Object.freeze({
 const FACTORS = ['triggerPercent', 'targetPercent', 'retainPercent', 'minShadowPercent']
 const LANGUAGES = new Set(['auto', 'zh', 'en'])
 const TOP_KEYS = new Set([
-  ...FACTORS, 'autoAttach', 'testMode', 'excludePresets',
-  'summarizationProvider', 'summarizationModel', 'modelPolicies',
+  ...FACTORS, 'summarizationProvider', 'summarizationModel', 'stateDir', 'modelPolicies',
   'clear', 'summary', 'memory', 'focus',
 ])
 
@@ -112,11 +101,6 @@ function validatePolicies(raw) {
 
 function validateConfig(config) {
   for (const key of FACTORS) intInRange(config[key], 1, 100, key)
-  boolean(config.autoAttach, 'autoAttach')
-  boolean(config.testMode, 'testMode')
-  if (!Array.isArray(config.excludePresets) || config.excludePresets.some(id => typeof id !== 'string' || id.length === 0)) {
-    throw new Error('context-curator: excludePresets must be an array of non-empty preset ids')
-  }
   if (!LANGUAGES.has(config.summary.language)) {
     throw new Error('context-curator: summary.language must be auto, zh or en')
   }
@@ -126,6 +110,7 @@ function validateConfig(config) {
   if ((config.summarizationProvider.length === 0) !== (config.summarizationModel.length === 0)) {
     throw new Error('context-curator: summarizationProvider and summarizationModel must be set together')
   }
+  if (typeof config.stateDir !== 'string') throw new Error('context-curator: stateDir must be a string')
   const problem = factorProblem(config)
   if (problem !== undefined) throw new Error(`context-curator: ${problem}`)
   config.modelPolicies = validatePolicies(config.modelPolicies)
@@ -142,11 +127,9 @@ export function resolveConfig(raw = {}) {
   }
   const config = structuredClone(DEFAULTS)
   for (const key of FACTORS) if (raw[key] !== undefined) config[key] = raw[key]
-  config.autoAttach = raw.autoAttach ?? config.autoAttach
-  config.testMode = raw.testMode ?? config.testMode
-  config.excludePresets = raw.excludePresets ?? config.excludePresets
   config.summarizationProvider = raw.summarizationProvider ?? config.summarizationProvider
   config.summarizationModel = raw.summarizationModel ?? config.summarizationModel
+  config.stateDir = raw.stateDir ?? config.stateDir
   config.modelPolicies = raw.modelPolicies ?? []
   if (raw.clear !== undefined) {
     if (raw.clear === null || typeof raw.clear !== 'object') throw new Error('context-curator: clear must be an object')
@@ -172,7 +155,6 @@ export function resolveConfig(raw = {}) {
   config.clear.enabled = boolean(config.clear.enabled, 'clear.enabled')
   config.memory.enabled = boolean(config.memory.enabled, 'memory.enabled')
   config.focus.enabled = boolean(config.focus.enabled, 'focus.enabled')
-  if (config.testMode) Object.assign(config, TEST_FACTORS)
   return deepFreeze(config)
 }
 
@@ -190,12 +172,6 @@ export function mergeSettings(base, settings, warnings = []) {
   config.targetPercent = int('targetPercent', base.targetPercent)
   config.retainPercent = int('retainPercent', base.retainPercent)
   config.minShadowPercent = int('minShadowPercent', base.minShadowPercent)
-  config.autoAttach = typeof settings.autoAttach === 'boolean' ? settings.autoAttach : base.autoAttach
-  config.testMode = typeof settings.testMode === 'boolean' ? settings.testMode : base.testMode
-  config.excludePresets = Array.isArray(settings.excludePresets)
-    ? settings.excludePresets.filter(id => typeof id === 'string' && id.length > 0)
-    : base.excludePresets
-  if (config.testMode) Object.assign(config, TEST_FACTORS)
   const problem = factorProblem(config)
   if (problem !== undefined) {
     warnings.push(`${problem}; keeping the previous factor set`)
@@ -215,6 +191,7 @@ export function mergeSettings(base, settings, warnings = []) {
   }
   config.summarizationProvider = provider
   config.summarizationModel = model
+  if (typeof settings.stateDir === 'string') config.stateDir = settings.stateDir
   config.clear.enabled = typeof settings.clearEnabled === 'boolean' ? settings.clearEnabled : base.clear.enabled
   config.memory.enabled = typeof settings.memoryEnabled === 'boolean' ? settings.memoryEnabled : base.memory.enabled
   config.focus.enabled = typeof settings.focusEnabled === 'boolean' ? settings.focusEnabled : base.focus.enabled

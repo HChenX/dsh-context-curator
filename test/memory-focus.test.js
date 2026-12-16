@@ -160,7 +160,7 @@ test('ledger budget drops unprotected paths but fails closed on protected overfl
   )
 })
 
-test('focus anchor stays frozen within one checkpoint epoch and refreshes with resume data later', () => {
+test('focus reflects new facts immediately and still advances its projection incrementally', () => {
   const session = new FakeSession([
     user('finish the migration carefully'),
     call('read', { file_path: 'a.js' }, 'r1'),
@@ -179,12 +179,14 @@ test('focus anchor stays frozen within one checkpoint epoch and refreshes with r
   session.push(call('read', { file_path: 'c.js' }, 'r3').type, call('read', { file_path: 'c.js' }, 'r3').data)
   session.push(result('c', 'r3').type, result('c', 'r3').data)
   const unchanged = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
-  assert.equal(unchanged, first, 'a mid-epoch change must not append a new runtime snapshot')
+  assert.notEqual(unchanged, first, 'a new committed file action must be visible without waiting for compaction')
+  assert.match(unchanged, /Focus as of event 8/)
+  assert.match(unchanged, /c\.js/)
 
   session.push(summary.type, summary.data)
   const afterCheckpoint = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
   assert.notEqual(afterCheckpoint, first)
-  assert.match(afterCheckpoint, /Resume after checkpoint:/)
+  assert.match(afterCheckpoint, /Recent verified actions:/)
   assert.match(afterCheckpoint, /read c\.js/)
 
   const beforeReads = session.reads
@@ -192,7 +194,7 @@ test('focus anchor stays frozen within one checkpoint epoch and refreshes with r
   assert.equal(session.reads, beforeReads, 'an unchanged epoch must not rescan events')
 })
 
-test('an empty pre-admission render does not freeze the first real focus card', () => {
+test('focus is empty without facts and immediately shows the first real instruction', () => {
   const session = new FakeSession()
   const ctx = { get: () => undefined }
   const agent = { session, id: 'agent' }
@@ -201,7 +203,9 @@ test('an empty pre-admission render does not freeze the first real focus card', 
   const first = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
   assert.match(first, /Last user instruction: Say hi/)
   session.push(user('Another note').type, user('Another note').data)
-  assert.equal(focusAnchorText(ctx, agent, FOCUS_OPTIONS), first)
+  const next = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
+  assert.notEqual(next, first)
+  assert.match(next, /Last user instruction: Another note/)
 })
 
 test('untrusted focus fields are kept on one display line', () => {

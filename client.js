@@ -38,8 +38,6 @@ window.__ModuleLoader__.load({
     })
 
     const FIELDS = [
-      field('section.runtime', 'autoAttach', 'boolean', { hintKey: 'field.autoAttach.hint' }),
-      field('section.runtime', 'testMode', 'boolean', { hintKey: 'field.testMode.hint' }),
       field('section.runtime', 'clearEnabled', 'boolean', { hintKey: 'field.clearEnabled.hint' }),
       field('section.runtime', 'memoryEnabled', 'boolean'),
       field('section.runtime', 'focusEnabled', 'boolean'),
@@ -96,10 +94,6 @@ window.__ModuleLoader__.load({
       'section.runtime': 'Runtime',
       'section.ratio': 'Budget factors',
       'section.summary': 'Summary',
-      'field.autoAttach.label': 'Organize conversations automatically',
-      'field.autoAttach.hint': 'Works without choosing a preset. Off returns each mode to its own compaction.',
-      'field.testMode.label': 'Short-session test',
-      'field.testMode.hint': 'Uses a lower trigger and target for quick checks. Turn it off for normal use.',
       'field.clearEnabled.label': 'Clear stale tool results',
       'field.clearEnabled.hint': 'Each clearing pass invalidates the prefix cache once',
       'field.memoryEnabled.label': 'Keep key memory',
@@ -155,10 +149,6 @@ window.__ModuleLoader__.load({
       'section.runtime': '运行',
       'section.ratio': '预算比例',
       'section.summary': '摘要',
-      'field.autoAttach.label': '自动整理对话',
-      'field.autoAttach.hint': '无需另选预设。关闭后各模式使用自己的压缩实现。',
-      'field.testMode.label': '短会话测试',
-      'field.testMode.hint': '使用更低的触发点和目标，方便快速查看效果。日常使用请关闭。',
       'field.clearEnabled.label': '清理过期的工具结果',
       'field.clearEnabled.hint': '每次清理都会让前缀缓存失效一次',
       'field.memoryEnabled.label': '保留关键记忆',

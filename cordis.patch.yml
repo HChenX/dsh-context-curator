@@ -1,6 +1,6 @@
-# The bundle's only Host row. It owns the all-mode runtime and serves the live
-# settings schema shown at the top of this plugin's detail page. The bare
-# package name is required so dsh-client-modules composes the browser half.
+# The settings service also binds loaded preset declarations to the curator at
+# runtime. Shipped mode ids stay the same; existing sessions keep the mounted
+# provider revision they already have.
 - insert:
     - id: curator-runtime
       name: '@hchenx/dsh-context-curator'

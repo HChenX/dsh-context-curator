@@ -1,6 +1,6 @@
 {
   "name": "@hchenx/dsh-context-curator",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "license": "MIT",
   "author": "HChenX <HChen_LXi@outlook.com>",
@@ -22,6 +22,7 @@
   "description": "Shortens long conversations in DeepSeek Harness while keeping instructions, decisions, and recent work.",
   "exports": {
     ".": "./index.js",
+    "./engine": "./engine.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
@@ -29,9 +30,13 @@
   "files": [
     "index.js",
     "runtime.js",
-    "controller.js",
-    "attach.js",
+    "engine.js",
+    "coordinator.js",
     "client.js",
+    "journal.js",
+    "lease.js",
+    "mode-binding.js",
+    "recall-tool.js",
     "settings.js",
     "config.js",
     "policy.js",
@@ -53,7 +58,7 @@
   ],
   "scripts": {
     "pack": "node scripts/pack.mjs",
-    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/contract.test.js test/core.test.js test/memory-focus.test.js test/runtime.test.js test/summarize.test.js",
+    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/contract.test.js test/coordinator.test.js test/core.test.js test/journal.test.js test/lease.test.js test/memory-focus.test.js test/mode-binding.test.js test/runtime.test.js test/summarize.test.js",
     "bench": "node scripts/bench.mjs"
   },
   "engines": {

@@ -37,42 +37,38 @@ test('model policies reject duplicates and incomplete summary pairs', () => {
   }), /must be set together/)
 })
 
-test('defaults use factor budgets and keep only the live switches', () => {
+test('defaults keep factor budgets and contain no delegation switch', () => {
   const config = resolveConfig({})
   assert.equal(config.triggerPercent, 53)
   assert.equal(config.targetPercent, 21)
   assert.equal(config.retainPercent, 4)
   assert.equal(config.minShadowPercent, 11)
   assert.deepEqual(config.memory, { enabled: true })
-  assert.equal(config.autoAttach, true)
-  assert.equal(config.testMode, false)
-  assert.deepEqual(config.excludePresets, [])
+  assert.equal('autoAttach' in config, false)
+  assert.equal('testMode' in config, false)
+  assert.equal('excludePresets' in config, false)
 })
 
-test('test mode overlays factors and leaves other settings effective', () => {
+test('settings update only explicit policies and never enable a fallback mode', () => {
   const base = resolveConfig({})
   const merged = mergeSettings(base, {
-    testMode: true,
     triggerPercent: 80,
     targetPercent: 40,
     retainPercent: 10,
     minShadowPercent: 20,
     memoryEnabled: false,
   }, [])
-  assert.equal(merged.testMode, true)
-  assert.equal(merged.triggerPercent, 12)
-  assert.equal(merged.targetPercent, 5)
-  assert.equal(merged.retainPercent, 4)
-  assert.equal(merged.minShadowPercent, 3)
+  assert.equal(merged.triggerPercent, 80)
+  assert.equal(merged.targetPercent, 40)
+  assert.equal(merged.retainPercent, 10)
+  assert.equal(merged.minShadowPercent, 20)
   assert.equal(merged.memory.enabled, false, 'other settings remain effective')
 })
 
-test('runtime attach settings validate and remain live-overridable', () => {
-  assert.throws(() => resolveConfig({ excludePresets: [''] }), /excludePresets/)
-  const base = resolveConfig({ excludePresets: ['minimal'] })
-  const merged = mergeSettings(base, { autoAttach: false }, [])
-  assert.equal(merged.autoAttach, false)
-  assert.deepEqual(merged.excludePresets, ['minimal'])
+test('removed routing switches are rejected instead of silently ignored', () => {
+  for (const key of ['autoAttach', 'testMode', 'excludePresets']) {
+    assert.throws(() => resolveConfig({ [key]: true }), /unknown config key/)
+  }
 })
 
 test('settings merge validates integers, pair settings and memory', () => {
@@ -91,13 +87,14 @@ test('settings merge validates integers, pair settings and memory', () => {
   assert.ok(warnings.some(line => line.includes('set together')))
 })
 
-test('old fixed-token settings are rejected and the form lists only factor fields', () => {
+test('old fixed-token settings are rejected and the form has no delegation switches', () => {
   assert.throws(() => resolveConfig({ thresholdTokens: 300_000 }), /unknown config key/)
   const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   const listed = [...source.matchAll(/field\('section\./g)]
-  assert.equal(listed.length, 12)
+  assert.equal(listed.length, 10)
   assert.match(source, /'triggerPercent'/)
   assert.doesNotMatch(source, /'thresholdTokens'|'retainToolResults'|'summaryMode'/)
+  assert.doesNotMatch(source, /'autoAttach'|'testMode'/)
 })
 
 function nodes(count, tokens = 10_000) {

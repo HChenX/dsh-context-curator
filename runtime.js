@@ -1,40 +1,64 @@
 /**
- * Host-level automatic curation runtime.
+ * Host-level settings and health service.
  *
- * The runtime does not mount another compaction provider. On each new Agent it
- * finds that Agent's existing scoped compaction service and installs one
- * stable controller wrapper. This covers shipped, custom and future presets
- * without copying their tool, persona or isolation composition.
+ * Context ownership belongs to CuratorEngine, which each mode mounts in place
+ * of its compaction provider. This service deliberately knows nothing about
+ * another engine and never attaches, wraps, or delegates to one.
  */
 
 import { Service } from '@deepseek-ai/cordis'
 import { resolveConfig } from './config.js'
-import { attachRuntime, detachRuntime } from './attach.js'
 import { Config, mergeSettings } from './settings.js'
-
-let runtimeSequence = 0
+import { bindLoadedPresets, restoreLoadedPresets } from './mode-binding.js'
 
 export class CuratorRuntime extends Service {
-  static inject = ['agents']
   static Config = Config
+  static inject = ['loader']
 
   constructor(ctx, config = {}) {
     super(ctx, 'curatorRuntime')
     this.initialConfig = config
     this.defaults = resolveConfig({})
     this.warningKey = ''
-    this.ownerId = `curator-runtime-${++runtimeSequence}`
-    this.controllers = new Map()
-    this.skipped = new Map()
-    this.listening = false
+    this.health = new Map()
+    this.modeBindings = new Map()
+    this.modeLoader = undefined
+    this.bindTimer = undefined
+    this.bindPromise = undefined
     this.ctx.effect(() => () => this.teardown(), 'context-curator.runtime')
   }
 
-  /**
-   * Resolve the live Loader row into the controller's internal config shape.
-   * The object passed to the constructor is Loader-owned; volatile edits mutate
-   * its fields, so every read reflects the current form value.
-   */
+  async [Service.init]() {
+    const loader = this.ctx.get?.('loader') ?? this.ctx.loader
+    this.modeLoader = loader
+    // Do not await loader.await() inside this service init: the loader is
+    // waiting for this init to settle, so that would deadlock plugin boot.
+    // Bind after init returns, when loader.await() can drain normally.
+    this.bindTimer = setTimeout(() => {
+      this.bindTimer = undefined
+      this.bindPromise = this.bindModes().catch(error => {
+        this.health.set('modes', {
+          bound: [],
+          error: error instanceof Error ? error.message : String(error),
+        })
+      })
+    }, 0)
+  }
+
+  async bindModes() {
+    const loader = this.modeLoader
+    this.modeBindings = await bindLoadedPresets(loader, (event, fields) => {
+      try {
+        this.ctx.logger?.info?.(
+          `[context-curator] ${JSON.stringify({ event, at: new Date().toISOString(), ...fields })}`,
+        )
+      } catch {
+        // Mode binding diagnostics are best-effort.
+      }
+    })
+    this.health.set('modes', { bound: [...this.modeBindings.keys()] })
+  }
+
   currentConfig() {
     const warnings = []
     const live = {}
@@ -58,92 +82,32 @@ export class CuratorRuntime extends Service {
     return result
   }
 
-  async [Service.init]() {
-    if (this.listening) return
-    this.listening = true
-    this.ctx.on('agent/created', ({ agent }) => {
-      this.consider(agent)
+  /** Engines publish their last observed state; this is diagnostic only. */
+  publish(scope, state) {
+    this.health.set(scope, state)
+  }
+
+  async teardown() {
+    if (this.bindTimer !== undefined) {
+      clearTimeout(this.bindTimer)
+      this.bindTimer = undefined
+    }
+    try {
+      await this.bindPromise
+    } catch {
+      // A failed bind has no applied declarations to restore.
+    }
+    await restoreLoadedPresets(this.modeLoader, this.modeBindings, (event, fields) => {
+      try {
+        this.ctx.logger?.info?.(
+          `[context-curator] ${JSON.stringify({ event, at: new Date().toISOString(), ...fields })}`,
+        )
+      } catch {
+        // Restore diagnostics are best-effort.
+      }
     })
-  }
-
-  /** Preset identity for logs and exclusions; null when the host cannot tell. */
-  presetOf(agent) {
-    try {
-      const presets = this.ctx.get?.('agentPresets')
-      const composition = presets?.inspectCompositions?.(agent.ctx)?.[0]
-      if (typeof composition?.id === 'string') return composition.id
-      const recorded = presets?.presetForSession?.(agent.session)
-      return typeof recorded === 'string' ? recorded : null
-    } catch {
-      return null
-    }
-  }
-
-  /** Record a skip once per preset/reason instead of every new Agent. */
-  skip(reason, presetId, agent) {
-    const key = `${presetId ?? 'unknown'}\u0000${reason}`
-    if (!this.skipped.has(key)) {
-      this.skipped.set(key, true)
-      this.record('runtime-skip', { preset: presetId, reason })
-    }
-    return { ok: false, reason, preset: presetId, agent }
-  }
-
-  /** Attach one newly created Agent. Existing Agents are never enumerated. */
-  consider(agent) {
-    const presetId = this.presetOf(agent)
-    if (presetId !== null && this.currentConfig().excludePresets.includes(presetId)) {
-      return this.skip('excluded-preset', presetId, agent)
-    }
-    let engine
-    try {
-      engine = agent?.ctx?.get?.('compaction')
-    } catch {
-      engine = undefined
-    }
-    if (engine === undefined || engine === null) return this.skip('no-compaction-service', presetId, agent)
-
-    let result
-    try {
-      result = attachRuntime(engine, () => this.currentConfig(), { agent, ownerId: this.ownerId })
-    } catch (error) {
-      this.record('runtime-skip', {
-        preset: presetId,
-        reason: 'attach-failed',
-        error: error instanceof Error ? error.message : String(error),
-      })
-      return { ok: false, reason: 'attach-failed', preset: presetId, agent }
-    }
-    if (result.ok !== true) return this.skip(result.reason, presetId, agent)
-
-    const known = this.controllers.get(engine)
-    if (known !== result.controller) {
-      this.controllers.set(engine, result.controller)
-    }
-    this.record(result.reused ? 'runtime-admit' : 'runtime-attach', {
-      preset: presetId,
-      owner: result.controller.ownerId,
-    })
-    return result
-  }
-
-  record(event, fields) {
-    try {
-      this.ctx.logger?.info?.(
-        `[context-curator] ${JSON.stringify({ event, at: new Date().toISOString(), ...fields })}`,
-      )
-    } catch {
-      // Runtime diagnostics are best-effort.
-    }
-  }
-
-  /** Disable all controllers owned by this runtime and restore delegation. */
-  teardown() {
-    for (const [engine, controller] of this.controllers) {
-      detachRuntime(engine, controller)
-      this.record('runtime-detach', { owner: controller.ownerId })
-    }
-    this.controllers.clear()
+    this.modeBindings.clear()
+    this.health.clear()
   }
 }
 

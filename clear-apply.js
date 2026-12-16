@@ -110,6 +110,34 @@ function snapshotResults(session) {
  * @returns applied count, removed characters, and the estimated token saving.
  */
 export function applyClear(ctx, session, budgets, options = {}) {
+  const plan = planClearInputs(ctx, session, budgets, options)
+  if (plan.entries.length === 0) return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
+  try {
+    // The whole pass is one validated append. A rejection leaves no prefix of
+    // the pass on the visible surface.
+    session.append(plan.inputs)
+  } catch (error) {
+    try {
+      ctx.logger?.warn?.(
+        `[context-curator] clearing pass was rejected: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    } catch {
+      // Logging is best-effort.
+    }
+    return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
+  }
+  return {
+    applied: plan.entries.length,
+    charsRemoved: plan.entries.reduce((sum, entry) => sum + entry.charsBefore - entry.replacementLength, 0),
+    estimatedTokens: plan.estimatedTokens,
+  }
+}
+
+/**
+ * Plan the exact prune/replacement pairs without writing. The caller can make
+ * these part of the same append batch as its checkpoint.
+ */
+export function planClearInputs(ctx, session, budgets, options = {}) {
   const turn = currentTurnOf(session)
   const rules = {
     ...CLEAR_RULES,
@@ -122,10 +150,12 @@ export function applyClear(ctx, session, budgets, options = {}) {
     rules,
     currentTurn: turn,
   })
-  if (candidates.length === 0) return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
+  const excluded = options.excludeSeqs instanceof Set ? options.excludeSeqs : new Set()
+  const eligibleCandidates = candidates.filter(candidate => !excluded.has(candidate.seq))
+  if (eligibleCandidates.length === 0) return { inputs: [], entries: [], estimatedTokens: 0 }
 
   const planned = []
-  for (const candidate of candidates) {
+  for (const candidate of eligibleCandidates) {
     const event = session.eventAt(SessionSeq(candidate.seq))
     if (event?.type !== 'tool/result') continue
     const original = session.deriveEventMessage(event)
@@ -176,20 +206,12 @@ export function applyClear(ctx, session, budgets, options = {}) {
     }
     for (const category of dropped) eligible.delete(category)
   }
-  if (selected.length === 0) {
-    return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
-  }
+  if (selected.length === 0) return { inputs: [], entries: [], estimatedTokens: 0 }
 
-  let applied = 0
-  let appliedChars = 0
-  let appliedTokens = 0
+  const entries = []
+  const inputs = []
   for (const entry of selected) {
-    // The shadow-price marker and its replacement are one atomic batch: the
-    // session validates every event before committing, so a rejected
-    // replacement cannot leave a prune marker that prices a node still on the
-    // surface.
-    try {
-      session.append([
+    const pair = [
         ['compaction/prune', {
           shadowedRange: { start: entry.event.seq, end: entry.event.seq },
           shadowedSeqs: [entry.event.seq],
@@ -199,23 +221,20 @@ export function applyClear(ctx, session, budgets, options = {}) {
           surfaceOp: { op: 'replace', startSeq: entry.event.seq, endSeq: entry.event.seq },
           sourceEventSeqs: [entry.event.seq],
         }],
-      ])
-    } catch (error) {
-      // A rejected batch commits neither event; earlier batches remain
-      // durable. Stop the pass so the next pressure check re-measures.
-      try {
-        ctx.logger?.warn?.(
-          `[context-curator] clearing stopped at seq ${entry.event.seq}: `
-          + `${error instanceof Error ? error.message : String(error)}`,
-        )
-      } catch {
-        // Logging is best-effort.
-      }
-      break
-    }
-    applied += 1
-    appliedChars += entry.charsBefore - entry.replacementLength
-    appliedTokens += entry.tokensBefore - entry.tokensAfter
+    ]
+    inputs.push(...pair)
+    entries.push({
+      seq: entry.event.seq,
+      charsBefore: entry.charsBefore,
+      replacementLength: entry.replacementLength,
+      tokensBefore: entry.tokensBefore,
+      tokensAfter: entry.tokensAfter,
+      inputs: pair,
+    })
   }
-  return { applied, charsRemoved: appliedChars, estimatedTokens: appliedTokens }
+  return {
+    inputs,
+    entries,
+    estimatedTokens: entries.reduce((sum, entry) => sum + entry.tokensBefore - entry.tokensAfter, 0),
+  }
 }

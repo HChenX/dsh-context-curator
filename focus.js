@@ -52,7 +52,6 @@ function newProjection() {
     resumePtc: [],
     resumeDirect: [],
     hasPtcDispatch: false,
-    anchor: null,
   }
 }
 
@@ -171,7 +170,14 @@ function selectResume(projection, options) {
 }
 
 function currentState(ctx, agent, projection, options) {
-  const state = { goal: null, todos: [], files: [], lastInstruction: null, resume: [] }
+  const state = {
+    asOf: Math.max(0, projection.cursor - 1),
+    goal: null,
+    todos: [],
+    files: [],
+    lastInstruction: null,
+    resume: [],
+  }
   if (options.includeGoal) {
     try {
       const goals = ctx.get?.('goals')
@@ -190,36 +196,18 @@ function currentState(ctx, agent, projection, options) {
   return state
 }
 
-function anchorKey(projection, options) {
-  return [
-    projection.epochSeq,
-    options.maxChars,
-    options.includeGoal === true,
-    options.includeTodos === true,
-    options.includeRecentFiles === true,
-    options.includeLastInstruction === true,
-    options.includeResume !== false,
-    options.includePtcDispatch !== false,
-  ].join('|')
-}
-
 /**
- * Return the frozen focus text for the current checkpoint epoch. The first
- * call scans the session once; later calls fold only appended events.
+ * Return the focus text for the current committed state. The projection is
+ * incremental, but the card is never frozen to a compaction epoch: a new user
+ * instruction or todo state must be visible before the next checkpoint.
+ * `asOf` lets the reader tell which event the statement is true for.
  */
 export function focusAnchorText(ctx, agent, options) {
   const session = agent?.session
   if (!session) return ''
   const projection = updateProjection(session)
-  const key = anchorKey(projection, options)
-  // An empty first render is not an anchor. At the start of a turn the loop
-  // assembles before the claimed user message is appended to the session; if
-  // that empty result were frozen, the epoch would never get a useful card.
-  if (projection.anchor?.key !== key || projection.anchor.text.length === 0) {
-    const state = currentState(ctx, agent, projection, options)
-    projection.anchor = { key, state, text: renderFocus(state, options.maxChars) }
-  }
-  return projection.anchor.text
+  const state = currentState(ctx, agent, projection, options)
+  return renderFocus(state, options.maxChars)
 }
 
 /**
@@ -227,9 +215,8 @@ export function focusAnchorText(ctx, agent, options) {
  * state. It follows the same epoch freeze as the rendered card.
  */
 export function collectFocusState(ctx, agent, options) {
-  focusAnchorText(ctx, agent, options)
-  return PROJECTIONS.get(agent.session)?.anchor?.state
-    ?? { goal: null, todos: [], files: [], lastInstruction: null, resume: [] }
+  const projection = updateProjection(agent.session)
+  return currentState(ctx, agent, projection, options)
 }
 
 /**

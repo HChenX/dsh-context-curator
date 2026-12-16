@@ -17,8 +17,8 @@ const WINDOWS = [128_000, 256_000, 1_000_000, 2_000_000]
 const STEPS = 400
 const RESERVED = 16_384
 
-function run(window, { growth, testMode = false }) {
-  const config = resolveConfig({ testMode })
+function run(window, { growth }) {
+  const config = resolveConfig({})
   const policy = resolvePolicy(config, { context: { contextWindow: window }, defaultMaxTokens: RESERVED }, {
     config: { maxTokens: RESERVED },
   })
@@ -121,6 +121,5 @@ console.log('Offline structural replay (no provider price or cache-hit inference
 for (const window of WINDOWS) {
   const direct = run(window, { growth: 4_000 })
   const ptc = run(window, { growth: 1_000 })
-  const test = run(window, { growth: 4_000, testMode: true })
-  console.log(JSON.stringify({ window, direct, ptc, test }))
+  console.log(JSON.stringify({ window, direct, ptc }))
 }

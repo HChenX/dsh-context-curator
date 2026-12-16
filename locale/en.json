@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Context curator",
-    "description": "Shortens long conversations while keeping instructions, decisions, and recent work.",
+    "description": "Standalone compaction provider with durable checkpoint recovery and truthful memory and focus. Requires an explicitly curated composition; installing alone does not replace native compaction.",
     "detail": "docs/DETAIL.md"
   }
 }

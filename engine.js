@@ -8,7 +8,7 @@
  */
 
 import { CompactionEngine, ManualCompactionError, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { Service } from '@deepseek-ai/cordis'
 import { resolveConfig, applyModelPolicy } from './config.js'
@@ -20,8 +20,16 @@ import { registerFocus } from './focus.js'
 import { neutralizeSummary, summarizeCurator } from './summarize.js'
 import { refreshJournal, workingSet } from './journal.js'
 import { registerRecallTool } from './recall-tool.js'
+import { registerStatusTool } from './status-tool.js'
 import { acquireSessionLease } from './lease.js'
-import { SessionSerializer, compactRangeDurable, lockIsLive } from './coordinator.js'
+import { reduceOversizedResults } from './recovery.js'
+import { imageOffloadProjection, offloadOldestImages } from './image-recovery.js'
+import {
+  SessionSerializer,
+  compactRangeDurable,
+  lockIsLive,
+  recoverCompactionState,
+} from './coordinator.js'
 
 const MAX_PRESSURE_ROUNDS = 6
 const MAX_OVERFLOW_RETRIES = 3
@@ -78,27 +86,56 @@ export class CuratorEngine extends CompactionEngine {
     this.overflowAgents = new WeakMap()
     this.summaryBudgets = new WeakMap()
     this.agentRoutes = new WeakMap()
+    this.unsettledCommits = new WeakSet()
+    this.sessionHealth = new Map()
     this.focusDisposer = () => {}
     this.recallDisposer = () => {}
+    this.statusDisposer = () => {}
+    this.imageProjectionDisposer = () => {}
+    this.imageProjectionRegistered = false
     this.started = false
   }
 
   /** The Host settings service is authoritative when the bundle is installed. */
   effective() {
-    try {
-      const runtime = this.ctx.get?.('curatorRuntime')
-      if (runtime !== undefined && runtime !== null && typeof runtime.currentConfig === 'function') {
-        return runtime.currentConfig()
-      }
-    } catch {
-      // A directly composed engine uses its row configuration.
+    const runtime = this.ctx.get?.('curatorRuntime')
+    if (runtime !== undefined && runtime !== null && typeof runtime.currentConfig === 'function') {
+      // Invalid live settings propagate as an explicit configuration error. A
+      // quiet fallback to engine defaults would make the UI and behaviour lie.
+      return runtime.currentConfig()
     }
-    return mergeSettings(this.defaults, this.initialConfig ?? {})
+    const raw = this.initialConfig ?? {}
+    const nested = ['memory', 'focus', 'clear', 'summary', 'modelPolicies'].some(key => raw[key] !== undefined)
+    if (!nested) return mergeSettings(this.defaults, raw)
+    // A directly composed engine row may use the nested internal config form
+    // (memory/focus objects) or the flat settings form. Resolve nested fields
+    // first, then apply any flat overrides that accompany them.
+    const structured = {}
+    for (const key of [
+      'triggerPercent', 'targetPercent', 'retainPercent', 'minShadowPercent',
+      'summarizationProvider', 'summarizationModel', 'stateDir', 'modelPolicies',
+      'clear', 'summary', 'memory', 'focus',
+    ]) {
+      if (raw[key] !== undefined) structured[key] = raw[key]
+    }
+    return mergeSettings(resolveConfig(structured), raw)
   }
 
   async [Service.init]() {
     if (this.started) return
     this.started = true
+    const owner = typeof this.ctx.get === 'function'
+      ? this.ctx.get('compaction')
+      : this.ctx.compaction
+    // Cordis may hand back a reactive wrapper around this same service, so
+    // object identity is not a valid ownership test. The serializer is unique
+    // for this engine instance; a different compaction implementation or a
+    // second curator engine has a different (or absent) one.
+    if (owner !== undefined && owner !== null && owner.serializer !== this.serializer) {
+      const error = new Error('context-curator: another compaction owner is active in this context')
+      error.code = 'CONTEXT_OWNER_CONFLICT'
+      throw error
+    }
     try {
       this.focusDisposer = registerFocus(this.ctx, () => this.effective(), () => true)
     } catch {
@@ -111,15 +148,79 @@ export class CuratorEngine extends CompactionEngine {
         error: error instanceof Error ? error.message : String(error),
       })
     }
+    try {
+      this.statusDisposer = registerStatusTool(
+        this.ctx,
+        session => this.sessionHealth.get(String(session.id ?? 'session')) ?? { phase: 'idle' },
+      )
+    } catch (error) {
+      this.log('status-tool-unavailable', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+    try {
+      if (typeof this.ctx.sessions?.registerMessageProjection === 'function') {
+        const dispose = this.ctx.sessions.registerMessageProjection(imageOffloadProjection)
+        this.imageProjectionDisposer = typeof dispose === 'function' ? dispose : () => {}
+        this.imageProjectionRegistered = true
+      }
+    } catch (error) {
+      this.log('image-projection-unavailable', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
     const { ctx } = this
     ctx.on('agent/pre-step', async ({ agent, signal, modelSelection }, next) => {
       if (signal.aborted) return next()
       const switched = switchedHeader(agent.session.requestHeader(), modelSelection)
       if (switched !== undefined) {
+        const backoff = this.failureBackoff.get(agent.session)
+        if (backoff !== undefined && Date.now() < backoff.until) {
+          // A destination that still fits is allowed to proceed without
+          // paying for the same known-unsuccessful rewrite every turn. An
+          // unsafe destination bypasses this shortcut and retries the repair.
+          const safety = await this.withinAdmission(agent.session, switched, signal).catch(() => null)
+          if (safety?.safe === true) {
+            this.publishHealth(agent.session, {
+              phase: 'idle',
+              provider: safety.target.provider,
+              model: safety.target.model,
+              totalTokens: safety.total,
+              triggerAt: safety.policy.trigger,
+              target: safety.policy.target,
+              admission: safety.policy.admission,
+            })
+            this.log('pressure-deferred', {
+              reason: 'switch-backoff-inside-safety-envelope',
+              total: safety.total,
+              trigger: safety.policy.trigger,
+              admission: safety.policy.admission,
+              provider: safety.target.provider,
+              model: safety.target.model,
+            })
+            return next()
+          }
+        }
         try {
-          await this.serializer.run(agent.session, () => this.pressure(agent, switched, signal, true))
+          await this.serializer.run(agent.session, () => this.pressure(agent, switched, signal))
+          this.failureBackoff.delete(agent.session)
         } catch (error) {
           signal.throwIfAborted()
+          const safety = await this.withinAdmission(agent.session, switched, signal).catch(() => null)
+          if (safety?.safe === true) {
+            this.noteFailure(agent.session, error)
+            this.log('pressure-deferred', {
+              reason: 'switch-attempt-failed-inside-safety-envelope',
+              total: safety.total,
+              trigger: safety.policy.trigger,
+              admission: safety.policy.admission,
+              error: error instanceof Error ? error.message : String(error),
+              errorCode: error?.code,
+              provider: safety.target.provider,
+              model: safety.target.model,
+            })
+            return next()
+          }
           throw new LlmError(
             `Cannot switch to ${modelSelection.provider}/${modelSelection.model}: context curation failed: `
               + `${error instanceof Error ? error.message : String(error)}. Retry or select a model with a larger context window.`,
@@ -156,6 +257,13 @@ export class CuratorEngine extends CompactionEngine {
       this.overflowRetries.set(agent, retries + 1)
       return { kind: 'retry' }
     })
+    ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+      if (failure?.code !== IMAGE_OFFLOAD_REQUIRED_CODE || failure.offloadImages === undefined || signal.aborted) {
+        return next()
+      }
+      if (!offloadOldestImages(agent.session, agent.session.surface.nodes, failure.offloadImages)) return next()
+      return { kind: 'retry' }
+    })
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle') this.overflowRetries.delete(agent)
     })
@@ -177,6 +285,26 @@ export class CuratorEngine extends CompactionEngine {
     }
   }
 
+  publishHealth(session, patch) {
+    try {
+      const id = String(session.id ?? 'session')
+      const previous = this.sessionHealth.get(id) ?? { owner: 'curator', phase: 'idle' }
+      const next = {
+        ...previous,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      }
+      this.sessionHealth.delete(id)
+      this.sessionHealth.set(id, next)
+      while (this.sessionHealth.size > 32) {
+        this.sessionHealth.delete(this.sessionHealth.keys().next().value)
+      }
+      this.ctx.get?.('curatorRuntime')?.publish?.('sessions', Object.fromEntries(this.sessionHealth))
+    } catch {
+      // Diagnostics must never change a transaction.
+    }
+  }
+
   infoFor(target, signal) {
     const key = `${target.provider}\u0000${target.model}`
     if (this.modelInfo.has(key)) return this.modelInfo.get(key)
@@ -184,6 +312,73 @@ export class CuratorEngine extends CompactionEngine {
       this.modelInfo.set(key, info)
       return info
     })
+  }
+
+  async withinAdmission(session, header, signal) {
+    const target = routeOf(header)
+    if (target === null) return null
+    const info = await this.infoFor(target, signal)
+    const policy = resolvePolicy(
+      applyModelPolicy(this.effective(), target.provider, target.model),
+      info,
+      header,
+    )
+    const measurement = this.ctx.tokenMeter.measure(session, header)
+    return {
+      safe: measurement.totalTokens <= policy.admission,
+      total: measurement.totalTokens,
+      policy,
+      target,
+    }
+  }
+
+  noteFailure(session, error) {
+    const previous = this.failureBackoff.get(session)
+    const failures = (previous?.failures ?? 0) + 1
+    const retryAfterMs = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(5, failures - 1))
+    this.failureBackoff.set(session, {
+      failures,
+      until: Date.now() + retryAfterMs,
+      route: session.requestHeader()?.config?.model,
+      message: error instanceof Error ? error.message : String(error),
+    })
+    return { failures, retryAfterMs }
+  }
+
+  async flushSession(session) {
+    if (typeof this.ctx.sessions?.flush !== 'function') return
+    await this.ctx.sessions.flush(session)
+  }
+
+  committedFlush(session) {
+    return async () => {
+      try {
+        await this.flushSession(session)
+        this.unsettledCommits.delete(session)
+      } catch (error) {
+        this.unsettledCommits.add(session)
+        throw error
+      }
+    }
+  }
+
+  /**
+   * Called under the session serializer. A previous commit whose durability
+   * barrier failed is settled first. An orphaned marker is closed only after
+   * this writer has established ownership.
+   */
+  async prepareSession(session) {
+    if (this.unsettledCommits.has(session)) {
+      await this.flushSession(session)
+      this.unsettledCommits.delete(session)
+    }
+    if (lockIsLive(session)) {
+      const recovered = recoverCompactionState(session)
+      if (recovered !== null) {
+        this.log('transaction-recovered', recovered)
+        await this.flushSession(session)
+      }
+    }
   }
 
   async summarizeRegion(input, agent, signal) {
@@ -203,8 +398,28 @@ export class CuratorEngine extends CompactionEngine {
       }
       const journal = refreshJournal(this.ctx, config, agent)
       const fit = workingSet(this.ctx, journal, maxTokens)
+      if (fit.mandatoryOverflow !== null) {
+        const error = new Error(
+          `context-curator: active goal, todo, or error ${fit.mandatoryOverflow} does not fit the `
+          + `${maxTokens}-token resident memory allowance; raise the working budget or reduce the memory set`,
+        )
+        error.code = 'MEMORY_RESIDENT_OVERFLOW'
+        throw error
+      }
       if (fit.omitted > 0) {
-        this.log('memory-archived', { included: fit.included, omitted: fit.omitted, active: fit.active })
+        this.log('memory-omitted', {
+          included: fit.included,
+          omitted: fit.omitted,
+          active: fit.active,
+          omittedIds: fit.omittedIds,
+        })
+      }
+      if (journal.retention?.lastExpired > 0) {
+        this.log('memory-retention', {
+          expiredNow: journal.retention.lastExpired,
+          forgottenTotal: journal.retention.forgotten,
+          maxArchived: journal.retention.maxArchived,
+        })
       }
       enriched = { ...input, memoryBlock: fit.block }
     }
@@ -219,9 +434,11 @@ export class CuratorEngine extends CompactionEngine {
    * The model-backed trigger can bypass the normal pressure threshold, but it
    * still must produce a smaller, stable replacement.
    */
-  async pressure(agent, header, signal, requireBelowThreshold, force = false) {
+  async pressure(agent, header, signal, options = {}) {
+    const { ignoreTrigger = false, recordBackoff = false } = options
     const session = agent.session
     if (header === undefined) return null
+    await this.prepareSession(session)
     const target = routeOf(header)
     if (target === null) return null
     const config = applyModelPolicy(this.effective(), target.provider, target.model)
@@ -229,90 +446,217 @@ export class CuratorEngine extends CompactionEngine {
     const policy = resolvePolicy(config, info, header)
     this.summaryBudgets.set(session, policy)
     let measurement = this.ctx.tokenMeter.measure(session, header)
-    if (!force && measurement.totalTokens < policy.hard) return null
+    if (!ignoreTrigger && measurement.totalTokens < policy.trigger) {
+      this.publishHealth(session, {
+        phase: 'idle',
+        provider: target.provider,
+        model: target.model,
+        totalTokens: measurement.totalTokens,
+        triggerAt: policy.trigger,
+        target: policy.target,
+        admission: policy.admission,
+      })
+      return null
+    }
     if (lockIsLive(session)) {
       throw new ManualCompactionError('busy', 'context curation is already active for this session')
     }
-
-    let last = null
-    for (let round = 0; round < MAX_PRESSURE_ROUNDS; round += 1) {
-      if (force && round > 0) break
-      const before = measurement.totalTokens
-      let range
-      try {
-        range = selectRange({
-          nodes: measurement.nodes,
-          surface: session.surface.nodes,
-          systemHeadSeq: systemHeadSeq(session),
-          isBalancedBefore: seq => toolPairingBalancedBefore(session, seq),
-          retainTokens: force ? 0 : policy.retain,
-          isToolResult: seq => session.eventAt(seq)?.type === 'tool/result',
-          minShadowTokens: force ? 1 : policy.minShadowTokens,
-          protectedIndex: protectedIndex(session),
-          targetTokens: force ? 0 : policy.target,
-          summaryTokenEstimate: 0,
-        })
-      } catch (error) {
-        this.log('pressure-failed', { error: error instanceof Error ? error.message : String(error) })
-        throw error
-      }
-      if (range === null) {
-        if (last === null) {
-          const error = new Error('no safe balanced range can reduce the current context')
-          error.code = 'NO_BALANCED_RANGE'
-          throw error
-        }
-        break
-      }
-      last = await compactRangeDurable({
-        ctx: this.ctx,
-        session,
-        agent,
-        start: session.surface.nodes[range.startIdx],
-        end: session.surface.nodes[range.endIdx],
-        summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort),
-        signal,
-        header,
-        extras: config.clear.enabled
-          ? current => {
-            const shadowed = new Set(session.surface.nodes.slice(range.startIdx, range.endIdx + 1))
-            const plan = planClearInputs(this.ctx, current, policy, {
-              duplicateTools: READ_ONLY_TOOLS,
-              pollTools: POLL_TOOLS,
-              excludeSeqs: shadowed,
-            })
-            return plan.inputs
-          }
-          : undefined,
-      })
-      measurement = this.ctx.tokenMeter.measure(session, header)
-      this.log('checkpoint', {
-        before,
-        after: measurement.totalTokens,
-        hard: policy.hard,
-        target: policy.target,
-        shadowed: last.shadowedSeqs.length,
-        round,
-        cleared: config.clear.enabled,
-      })
-      if (measurement.totalTokens <= policy.target) break
-      if (measurement.totalTokens < policy.hard) break
-      if (measurement.totalTokens >= before) {
-        const error = new Error('checkpoint did not reduce measured context pressure')
-        error.code = 'NO_PROGRESS'
-        throw error
-      }
-    }
-    const final = this.ctx.tokenMeter.measure(session, header)
-    if (final.totalTokens >= policy.hard) {
+    const backoff = this.failureBackoff.get(session)
+    if (recordBackoff && backoff !== undefined && Date.now() < backoff.until) {
       const error = new Error(
-        `context is still at ${final.totalTokens} tokens, above the safe limit ${policy.hard}; `
-        + 'the remaining content could not be reduced safely',
+        `context curation is waiting until ${new Date(backoff.until).toISOString()} after `
+        + `${backoff.failures} failure(s): ${backoff.message}`,
       )
-      error.code = 'CURATION_NOT_CONVERGED'
+      error.code = 'CURATION_BACKOFF'
       throw error
     }
-    return last
+
+    let last = null
+    this.publishHealth(session, {
+      phase: 'compressing',
+      trigger: ignoreTrigger ? 'recovery' : 'pressure',
+      provider: target.provider,
+      model: target.model,
+      totalTokens: measurement.totalTokens,
+      triggerAt: policy.trigger,
+      target: policy.target,
+      admission: policy.admission,
+    })
+    try {
+      for (let round = 0; round < MAX_PRESSURE_ROUNDS; round += 1) {
+        signal?.throwIfAborted()
+        const before = measurement.totalTokens
+        let range
+        try {
+          range = selectRange({
+            nodes: measurement.nodes,
+            surface: session.surface.nodes,
+            systemHeadSeq: systemHeadSeq(session),
+            isBalancedBefore: seq => toolPairingBalancedBefore(session, seq),
+            // A critical repair may ignore the proactive trigger. It never
+            // discards the normal recent-work protection or safety checks.
+            retainTokens: policy.retain,
+            isToolResult: seq => session.eventAt(seq)?.type === 'tool/result',
+            minShadowTokens: policy.minShadowTokens,
+            protectedIndex: protectedIndex(session),
+            targetTokens: policy.target,
+            summaryTokenEstimate: 0,
+          })
+        } catch (error) {
+          this.log('pressure-failed', {
+            error: error instanceof Error ? error.message : String(error),
+            errorCode: error?.code,
+            trigger: ignoreTrigger ? 'recovery' : 'pressure',
+            provider: target.provider,
+            model: target.model,
+          })
+          throw error
+        }
+        if (range === null) {
+          if (last === null) {
+            if (ignoreTrigger) {
+              const reduction = reduceOversizedResults(this.ctx, session)
+              if (reduction !== null) {
+                await this.committedFlush(session)
+                measurement = this.ctx.tokenMeter.measure(session, header)
+                this.log('emergency-reduction', {
+                  transactionId: reduction.transactionId,
+                  replaced: reduction.replaced,
+                  savedTokens: reduction.savedTokens,
+                  total: measurement.totalTokens,
+                  admission: policy.admission,
+                })
+                if (measurement.totalTokens <= policy.admission) {
+                  this.publishHealth(session, {
+                    phase: 'idle',
+                    totalTokens: measurement.totalTokens,
+                    lastEmergencyReduction: reduction,
+                  })
+                  return { emergencyReduction: reduction }
+                }
+                continue
+              }
+            }
+            if (measurement.totalTokens > policy.admission || ignoreTrigger) {
+              const error = new Error('no safe balanced range can reduce the current context')
+              error.code = 'NO_BALANCED_RANGE'
+              throw error
+            }
+            // The request is still inside the hard safety envelope. Failing to
+            // obtain the proactive target must not make a healthy request fail.
+            this.log('pressure-deferred', {
+              reason: 'no-balanced-range',
+              total: measurement.totalTokens,
+              trigger: policy.trigger,
+              admission: policy.admission,
+            })
+            return null
+          }
+          break
+        }
+        const roundStartedAt = Date.now()
+        last = await compactRangeDurable({
+          ctx: this.ctx,
+          session,
+          agent,
+          start: session.surface.nodes[range.startIdx],
+          end: session.surface.nodes[range.endIdx],
+          summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort),
+          signal,
+          header,
+          flush: this.committedFlush(session),
+          extras: config.clear.enabled
+            ? current => {
+              const shadowed = new Set(session.surface.nodes.slice(range.startIdx, range.endIdx + 1))
+              const plan = planClearInputs(this.ctx, current, policy, {
+                duplicateTools: READ_ONLY_TOOLS,
+                pollTools: POLL_TOOLS,
+                excludeSeqs: shadowed,
+              })
+              return plan.inputs
+            }
+            : undefined,
+        })
+        measurement = this.ctx.tokenMeter.measure(session, header)
+        this.log('checkpoint', {
+          trigger: ignoreTrigger ? 'recovery' : 'pressure',
+          compactionId: last.compactionId,
+          provider: target.provider,
+          model: target.model,
+          before,
+          after: measurement.totalTokens,
+          triggerAt: policy.trigger,
+          target: policy.target,
+          admission: policy.admission,
+          durationMs: Date.now() - roundStartedAt,
+          shadowed: last.shadowedSeqs.length,
+          round,
+          cleared: config.clear.enabled,
+          targetMet: measurement.totalTokens <= policy.target,
+        })
+        this.publishHealth(session, {
+          phase: 'idle',
+          totalTokens: measurement.totalTokens,
+          lastCheckpoint: {
+            compactionId: last.compactionId,
+            at: new Date().toISOString(),
+            before,
+            after: measurement.totalTokens,
+            durationMs: Date.now() - roundStartedAt,
+          },
+          lastFailure: null,
+        })
+        if (measurement.totalTokens <= policy.target) break
+        if (!ignoreTrigger && measurement.totalTokens < policy.trigger) break
+        if (measurement.totalTokens >= before) {
+          if (measurement.totalTokens > policy.admission) {
+            const error = new Error('checkpoint did not reduce measured context pressure')
+            error.code = 'NO_PROGRESS'
+            throw error
+          }
+          this.log('pressure-deferred', {
+            reason: 'no-progress-inside-safety-envelope',
+            total: measurement.totalTokens,
+            trigger: policy.trigger,
+            admission: policy.admission,
+          })
+          break
+        }
+      }
+      const final = this.ctx.tokenMeter.measure(session, header)
+      if (final.totalTokens > policy.admission) {
+        const error = new Error(
+          `context is still at ${final.totalTokens} tokens, above the admission limit ${policy.admission}; `
+          + 'the remaining content could not be reduced safely',
+        )
+        error.code = 'CURATION_NOT_CONVERGED'
+        throw error
+      }
+      if (recordBackoff) this.failureBackoff.delete(session)
+      this.publishHealth(session, { phase: 'idle', totalTokens: final.totalTokens })
+      return last
+    } catch (error) {
+      this.publishHealth(session, {
+        phase: 'failed',
+        lastFailure: {
+          at: new Date().toISOString(),
+          code: error?.code,
+          message: error instanceof Error ? error.message : String(error),
+        },
+      })
+      if (recordBackoff && signal?.aborted !== true) {
+        const { failures, retryAfterMs } = this.noteFailure(session, error)
+        this.log('pressure-failed', {
+          failures,
+          retryAfterMs,
+          error: error instanceof Error ? error.message : String(error),
+          errorCode: error?.code,
+          provider: target.provider,
+          model: target.model,
+        })
+      }
+      throw error
+    }
   }
 
   async compactIfNeeded(agent, trigger, signal) {
@@ -322,34 +666,35 @@ export class CuratorEngine extends CompactionEngine {
       throw new Error(`context-curator: unsupported compaction trigger ${String(trigger)}`)
     }
     return this.serializer.run(session, async () => {
-      if (trigger === 'context-overflow') return this.pressure(agent, session.requestHeader(), signal, false, true)
-      const backoff = this.failureBackoff.get(session)
-      if (backoff !== undefined && Date.now() < backoff.until) {
-        const error = new Error(
-          `context curation is waiting until ${new Date(backoff.until).toISOString()} after `
-          + `${backoff.failures} failure(s): ${backoff.message}`,
-        )
-        error.code = 'CURATION_BACKOFF'
-        throw error
+      if (trigger === 'context-overflow') {
+        return this.pressure(agent, session.requestHeader(), signal, { ignoreTrigger: true })
       }
       try {
-        const result = await this.pressure(agent, session.requestHeader(), signal, false)
-        this.failureBackoff.delete(session)
-        return result
+        return await this.pressure(agent, session.requestHeader(), signal, { recordBackoff: true })
       } catch (error) {
-        const failures = (backoff?.failures ?? 0) + 1
-        const delay = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(5, failures - 1))
-        this.failureBackoff.set(session, {
-          failures,
-          until: Date.now() + delay,
-          route: session.requestHeader()?.config?.model,
-          message: error instanceof Error ? error.message : String(error),
-        })
-        this.log('pressure-failed', {
-          failures,
-          retryAfterMs: delay,
-          error: error instanceof Error ? error.message : String(error),
-        })
+        if (signal?.aborted) throw error
+        // A failed proactive rewrite is a degraded state, not proof that the
+        // current request is unsafe. Admit it only after a fresh measurement
+        // against the hard envelope; the failure and retry time remain visible.
+        let safety = null
+        try {
+          safety = await this.withinAdmission(session, session.requestHeader(), signal)
+        } catch {
+          safety = null
+        }
+        if (safety?.safe === true) {
+          this.log('pressure-deferred', {
+            reason: 'attempt-failed-inside-safety-envelope',
+            total: safety.total,
+            trigger: safety.policy.trigger,
+            admission: safety.policy.admission,
+            error: error instanceof Error ? error.message : String(error),
+            errorCode: error?.code,
+            provider: safety.target.provider,
+            model: safety.target.model,
+          })
+          return null
+        }
         throw error
       }
     })
@@ -357,21 +702,25 @@ export class CuratorEngine extends CompactionEngine {
 
   async overflow(agent, signal) {
     return this.serializer.run(agent.session, () => this.pressure(
-      agent, agent.session.requestHeader(), signal, false, true,
+      agent, agent.session.requestHeader(), signal, { ignoreTrigger: true },
     ))
   }
 
   async compactRegion(start, end, agent, signal) {
-    return this.serializer.run(agent.session, () => compactRangeDurable({
-      ctx: this.ctx,
-      session: agent.session,
-      agent,
-      start,
-      end,
-      summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort),
-      signal,
-      header: agent.session.requestHeader(),
-    }))
+    return this.serializer.run(agent.session, async () => {
+      await this.prepareSession(agent.session)
+      return compactRangeDurable({
+        ctx: this.ctx,
+        session: agent.session,
+        agent,
+        start,
+        end,
+        summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort),
+        signal,
+        header: agent.session.requestHeader(),
+        flush: this.committedFlush(agent.session),
+      })
+    })
   }
 
   async compactNow(agent, signal, sourceCommandId) {
@@ -382,6 +731,7 @@ export class CuratorEngine extends CompactionEngine {
         try {
           operationSignal.throwIfAborted()
           return await this.serializer.run(agent.session, async () => {
+            await this.prepareSession(agent.session)
             const header = agent.session.requestHeader()
             const target = routeOf(header) ?? routeOf(agent.options)
             if (target === null) return null
@@ -412,9 +762,7 @@ export class CuratorEngine extends CompactionEngine {
               header,
               owner: null,
               sourceCommandId,
-              flush: async () => {
-                if (typeof this.ctx.sessions?.flush === 'function') await this.ctx.sessions.flush(agent.session)
-              },
+              flush: this.committedFlush(agent.session),
             })
           })
         } catch (error) {
@@ -434,6 +782,8 @@ export class CuratorEngine extends CompactionEngine {
   async cleanup() {
     this.focusDisposer?.()
     this.recallDisposer?.()
+    this.statusDisposer?.()
+    this.imageProjectionDisposer?.()
   }
 }
 

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { compactRangeDurable, lockIsLive } from '../coordinator.js'
+import { compactRangeDurable, lockIsLive, recoverCompactionState } from '../coordinator.js'
 
 class FakeSession {
   constructor() {
@@ -199,4 +199,57 @@ test('an orphaned opening marker from a previous lifecycle does not deadlock the
   })
   assert.equal(session.eventAt(result.endSeq).type, 'compaction/end')
   assert.equal(session.surface.nodes.length, 4)
+})
+
+test('a persisted replacement without its close marker is recovered as one committed checkpoint', async () => {
+  const { session, ctx } = setup()
+  const start = session.surface.nodes[1]
+  const end = session.surface.nodes[2]
+  const result = await compactRangeDurable({
+    ctx,
+    session,
+    agent: { session },
+    start,
+    end,
+    summarize: async () => summary,
+    signal: new AbortController().signal,
+  })
+  const committedSurface = [...session.surface.nodes]
+  session.events.pop() // Simulate persistence stopping before compaction/end.
+  assert.equal(lockIsLive(session), true)
+  const recovered = recoverCompactionState(session)
+  assert.deepEqual(recovered, { compactionId: result.compactionId, committed: true })
+  assert.equal(lockIsLive(session), false)
+  assert.deepEqual(session.surface.nodes, committedSurface)
+  assert.equal(session.events.at(-1).data.error, undefined)
+})
+
+test('an opening marker without a replacement is closed as failed without touching the surface', () => {
+  const { session } = setup()
+  const before = [...session.surface.nodes]
+  session.append('compaction/start', { compactionId: 'interrupted', turn: 1 })
+  session.append('compaction/summary', { compactionId: 'interrupted', summary: [{ type: 'text', text: 'partial' }] })
+  assert.equal(lockIsLive(session), true)
+  const recovered = recoverCompactionState(session)
+  assert.deepEqual(recovered, { compactionId: 'interrupted', committed: false })
+  assert.equal(lockIsLive(session), false)
+  assert.deepEqual(session.surface.nodes, before)
+  assert.match(session.events.at(-1).data.error, /before surface replacement/)
+})
+
+test('cancellation before acquiring a transaction writes no opening marker', async () => {
+  const { session, ctx } = setup()
+  const controller = new AbortController()
+  controller.abort(new Error('cancelled before start'))
+  const count = session.events.length
+  await assert.rejects(compactRangeDurable({
+    ctx,
+    session,
+    agent: { session },
+    start: session.surface.nodes[1],
+    end: session.surface.nodes[2],
+    summarize: async () => summary,
+    signal: controller.signal,
+  }), error => error.message === 'cancelled before start')
+  assert.equal(session.events.length, count)
 })

@@ -14,7 +14,7 @@ export const DEFAULTS = Object.freeze({
   modelPolicies: [],
   clear: Object.freeze({ enabled: false }),
   summary: Object.freeze({ language: 'auto' }),
-  memory: Object.freeze({ enabled: true }),
+  memory: Object.freeze({ enabled: true, maxActiveDirectives: 64, maxArchived: 2000 }),
   focus: Object.freeze({ enabled: true }),
 })
 
@@ -143,8 +143,18 @@ export function resolveConfig(raw = {}) {
   }
   if (raw.memory !== undefined) {
     if (raw.memory === null || typeof raw.memory !== 'object') throw new Error('context-curator: memory must be an object')
-    for (const key of Object.keys(raw.memory)) if (key !== 'enabled') throw new Error(`context-curator: unknown memory key ${JSON.stringify(key)}`)
+    for (const key of Object.keys(raw.memory)) {
+      if (!['enabled', 'maxActiveDirectives', 'maxArchived'].includes(key)) {
+        throw new Error(`context-curator: unknown memory key ${JSON.stringify(key)}`)
+      }
+    }
     if (raw.memory.enabled !== undefined) config.memory.enabled = raw.memory.enabled
+    if (raw.memory.maxActiveDirectives !== undefined) {
+      config.memory.maxActiveDirectives = intInRange(raw.memory.maxActiveDirectives, 1, 1024, 'memory.maxActiveDirectives')
+    }
+    if (raw.memory.maxArchived !== undefined) {
+      config.memory.maxArchived = intInRange(raw.memory.maxArchived, 0, 100_000, 'memory.maxArchived')
+    }
   }
   if (raw.focus !== undefined) {
     if (raw.focus === null || typeof raw.focus !== 'object') throw new Error('context-curator: focus must be an object')
@@ -159,10 +169,11 @@ export function resolveConfig(raw = {}) {
 }
 
 /**
- * Merge the live flat settings row over defaults. Invalid relations revert to
- * the base factors with an explicit warning; valid factors stay as entered.
+ * Merge the live flat settings row over defaults. Invalid combinations are
+ * rejected instead of displaying one value while using another. Validation is
+ * all-or-nothing so a failed settings write cannot leave a half-valid budget.
  */
-export function mergeSettings(base, settings, warnings = []) {
+export function mergeSettings(base, settings) {
   if (settings === null || settings === undefined) return base
   const config = structuredClone(base)
   const int = (key, fallback) => Number.isFinite(settings[key])
@@ -174,20 +185,17 @@ export function mergeSettings(base, settings, warnings = []) {
   config.minShadowPercent = int('minShadowPercent', base.minShadowPercent)
   const problem = factorProblem(config)
   if (problem !== undefined) {
-    warnings.push(`${problem}; keeping the previous factor set`)
-    for (const key of FACTORS) config[key] = base[key]
+    throw new Error(`context-curator: ${problem}`)
   }
 
-  let provider = typeof settings.summarizationProvider === 'string'
+  const provider = typeof settings.summarizationProvider === 'string'
     ? settings.summarizationProvider.trim()
     : base.summarizationProvider
-  let model = typeof settings.summarizationModel === 'string'
+  const model = typeof settings.summarizationModel === 'string'
     ? settings.summarizationModel.trim()
     : base.summarizationModel
   if ((provider.length === 0) !== (model.length === 0)) {
-    warnings.push('summarizationProvider and summarizationModel must be set together; keeping the previous route')
-    provider = base.summarizationProvider
-    model = base.summarizationModel
+    throw new Error('context-curator: summarizationProvider and summarizationModel must be set together')
   }
   config.summarizationProvider = provider
   config.summarizationModel = model

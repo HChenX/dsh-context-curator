@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, readdirSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { resolveConfig } from '../config.js'
 import { summarizeCurator } from '../summarize.js'
 
@@ -189,4 +192,79 @@ test('an input larger than the summary model is staged inside the curator and st
   assert.match(calls[0].messages.at(-1).content[0].text, /Condense part/)
   assert.match(calls.at(-1).messages[1].content[0].text, /condensed in stages|PARTIAL NOTES/)
   assert.match(result.summary.map(block => block.text).join('\n'), /staged factual note/)
+})
+
+test('a route with less output headroom than the configured cap stages before any oversized call', async () => {
+  const config = resolveConfig({ memory: { enabled: false } })
+  const calls = []
+  const ctx = ctxWith(['partial factual note'], calls, 7_000)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 2048
+  const messages = Array.from({ length: 12 }, (_, index) => ({
+    role: 'user',
+    content: [{ type: 'text', text: `Section ${index}: ${'evidence '.repeat(150)}` }],
+  }))
+  const result = await summarizeCurator(ctx, config, { messages }, {
+    session,
+    options: {},
+  }, undefined, {
+    summaryTokens: 2_000,
+    evidenceTokens: 100,
+    memoryTokens: 100,
+    target: 9_555,
+  })
+  assert.ok(calls.length > 1, 'the direct route could not return the configured summary and must not be attempted')
+  assert.match(calls[0].messages.at(-1).content[0].text, /Condense part/)
+  assert.match(result.summary.map(block => block.text).join('\n'), /partial factual note/)
+})
+
+test('the default summary route is the last route that answered, not a newly selected route that overflowed', async () => {
+  const config = resolveConfig({ memory: { enabled: false } })
+  const calls = []
+  const ctx = ctxWith(['answered-route summary'], calls)
+  const events = [
+    userEvent,
+    {
+      type: 'assistant/message',
+      seq: 1,
+      data: { message: { source: { provider: 'answered-p', model: 'answered-m' }, content: [] } },
+    },
+  ]
+  const session = new SummarySession(events)
+  session.config = { provider: 'new-p', model: 'new-m', maxTokens: 4096 }
+  await summarizeCurator(ctx, config, {
+    messages: [{ role: 'user', content: userEvent.data.content }],
+  }, { session, options: {} })
+  assert.equal(calls[0].provider, 'answered-p')
+  assert.equal(calls[0].model, 'answered-m')
+})
+
+test('completed staged notes survive a failed attempt and are reused without repeating consumed batches', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-staging-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const messages = Array.from({ length: 80 }, (_, index) => ({
+    role: 'user',
+    content: [{ type: 'text', text: `Instruction ${index}: ${'important detail '.repeat(20)}` }],
+  }))
+  const failingCalls = []
+  const failingCtx = ctxWith(['first persisted note', new Error('route unavailable')], failingCalls, 3_000)
+  await assert.rejects(summarizeCurator(failingCtx, config, { messages }, {
+    session,
+    options: {},
+  }), /route unavailable/)
+  assert.equal(failingCalls.length, 2)
+  assert.equal(readdirSync(path.join(root, 'staging')).length, 1)
+
+  const retryCalls = []
+  const retryCtx = ctxWith(['continued note', 'final note'], retryCalls, 3_000)
+  const result = await summarizeCurator(retryCtx, config, { messages }, {
+    session,
+    options: {},
+  })
+  assert.ok(retryCalls.length > 0)
+  assert.match(retryCalls[0].messages.at(-1).content[0].text, /Condense part 2/)
+  assert.match(result.summary.map(block => block.text).join('\n'), /final note/)
+  assert.deepEqual(readdirSync(path.join(root, 'staging')), [])
 })

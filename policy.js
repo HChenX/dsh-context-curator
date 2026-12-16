@@ -37,11 +37,11 @@ export function resolvePolicy(config, info, header) {
     )
   }
   const pct = value => Math.floor(available * value / 100)
-  const hard = pct(config.triggerPercent)
+  const trigger = pct(config.triggerPercent)
   const target = pct(config.targetPercent)
   const retain = pct(config.retainPercent)
   const minShadowTokens = pct(config.minShadowPercent)
-  if (target <= retain || hard <= target) {
+  if (target <= retain || trigger <= target) {
     throw new Error('context-curator: factor shares do not produce valid token budgets for this model')
   }
   return Object.freeze({
@@ -49,13 +49,16 @@ export function resolvePolicy(config, info, header) {
     reserved,
     safety,
     available,
-    hard,
+    /** The request envelope's hard admission limit. */
+    admission: available,
+    /** Start proactive curation here. Reaching it is not itself unsafe. */
+    trigger,
     target,
     retain,
     minShadowTokens,
-    clearAt: Math.floor(hard * DERIVED.clearAt),
-    minClearTokens: Math.max(1, Math.floor(hard * DERIVED.standardClear)),
-    ptcMinClearTokens: Math.max(1, Math.floor(hard * DERIVED.ptcClear)),
+    clearAt: Math.floor(trigger * DERIVED.clearAt),
+    minClearTokens: Math.max(1, Math.floor(trigger * DERIVED.standardClear)),
+    ptcMinClearTokens: Math.max(1, Math.floor(trigger * DERIVED.ptcClear)),
     summaryTokens: Math.max(512, Math.floor(target * DERIVED.summary)),
     memoryTokens: Math.max(512, Math.floor(target * DERIVED.memory)),
     evidenceTokens: Math.max(256, Math.floor(target * DERIVED.evidence)),

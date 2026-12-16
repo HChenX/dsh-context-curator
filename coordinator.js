@@ -18,6 +18,7 @@ import {
 } from '@deepseek-ai/dsh-compaction'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
+import { collectPtcFacts, renderPtcEvidence } from './ptc.js'
 
 const CHECKPOINT_PREAMBLE =
   'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. '
@@ -40,7 +41,7 @@ export class SessionSerializer {
       try {
         return await task()
       } finally {
-        lease?.release?.()
+        await lease?.release?.()
       }
     })
     this.queues.set(session, next)
@@ -109,6 +110,40 @@ export function lockIsLive(session) {
     && (state.latestSeed === undefined || state.latestSeed < state.unmatchedStart.seq)
 }
 
+/**
+ * Close a transaction whose opening marker survived without its closing event.
+ * The caller must already own the session writer. A batch that made the
+ * replacement durable is completed; one that stopped before replacing the
+ * surface is explicitly failed and leaves that surface untouched.
+ */
+export function recoverCompactionState(session) {
+  const entry = inspectEntryState(session)
+  if (entry.unmatchedStart === undefined) return null
+  if (entry.latestSeed !== undefined && entry.latestSeed > entry.unmatchedStart.seq) return null
+  const start = entry.unmatchedStart
+  const compactionId = start.data?.compactionId
+  let replaced = false
+  for (let seq = Number(start.seq) + 1; seq < Number(session.seq); seq += 1) {
+    const event = session.eventAt(SessionSeq(seq))
+    if (event?.type !== 'user/message') continue
+    if (event.data?.source?.kind === 'compact-checkpoint'
+      && event.data?.source?.compactionId === compactionId
+      && event.sourceEventSeqs?.includes(start.seq)) {
+      replaced = true
+      break
+    }
+  }
+  const lifecycle = {
+    compactionId,
+    ...(start.data?.sourceCommandId === undefined ? {} : { sourceCommandId: start.data.sourceCommandId }),
+    turn: start.data?.turn ?? null,
+  }
+  session.append('compaction/end', replaced
+    ? lifecycle
+    : { ...lifecycle, error: 'curator recovered an interrupted checkpoint before surface replacement' })
+  return { compactionId, committed: replaced }
+}
+
 function validateRegion(session, start, end) {
   const nodes = session.surface.nodes
   const startIdx = nodes.indexOf(start)
@@ -135,9 +170,20 @@ function buildInput(session, shadowedSeqs) {
   const region = shadowedSeqs
     .map(seq => session.deriveEventMessage(eventAt(session, seq)))
     .filter(message => message !== null && message !== undefined)
+  let ptcEvidence = ''
+  try {
+    const firstSeq = Math.min(...shadowedSeqs)
+    const lastSeq = Math.max(...shadowedSeqs)
+    ptcEvidence = renderPtcEvidence(collectPtcFacts(session, { startSeq: firstSeq, endSeq: lastSeq }))
+  } catch {
+    // PTC evidence is additive. A malformed log must not make the core
+    // checkpoint impossible; the selected messages remain authoritative.
+  }
   return {
     ...(header?.tools === undefined ? {} : { tools: header.tools }),
     messages: system === null ? region : [system, ...region],
+    playbackSeqs: [...(head === undefined ? [] : [head]), ...shadowedSeqs],
+    ...(ptcEvidence.length === 0 ? {} : { ptcEvidence }),
   }
 }
 
@@ -187,6 +233,9 @@ export async function compactRangeDurable(options) {
     )
   }
   const selection = validateRegion(session, start, end)
+  // Cancellation before the durable opening marker must leave no trace. Once
+  // the marker exists the catch path below owns closing it.
+  signal?.throwIfAborted()
   if (owner === null) {
     if (entry.openTurn !== null) {
       throw new ManualCompactionError('busy', 'manual compaction: the session already has an open turn')
@@ -297,6 +346,13 @@ export async function compactRangeDurable(options) {
       try {
         await flush()
       } catch (error) {
+        try {
+          if (error !== null && typeof error === 'object' && error.code === undefined) {
+            error.code = 'CURATION_PERSISTENCE_UNCERTAIN'
+          }
+        } catch {
+          // An immutable host error still keeps its original cause and message.
+        }
         if (owner === null) {
           throw new ManualCompactionError('persistence', 'manual compaction durability checkpoint failed', { cause: error })
         }

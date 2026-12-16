@@ -6,6 +6,7 @@ import {
   fitLedger,
   mergeLedger,
   missingCoverage,
+  projectContent,
   renderLedgerBlock,
 } from '../memory.js'
 import { FOCUS_OPTIONS, focusAnchorText } from '../focus.js'
@@ -94,6 +95,39 @@ test('replaying the append-only log resolves older ledger facts updated outside 
   assert.equal(merged.items.filter(item => item.kind === 'error').length, 0)
 })
 
+test('a successful call only resolves the operation with identical arguments', () => {
+  const session = new FakeSession([
+    call('grep', { pattern: 'needle', path: 'a.js' }, 'g1'),
+    result('ENOENT a.js', 'g1', true),
+    call('grep', { pattern: 'needle', path: 'b.js' }, 'g2'),
+    result('match in b.js', 'g2'),
+  ])
+  const facts = collectSpanFacts(session, 0, session.seq - 1)
+  const ledger = mergeLedger(null, facts, { available: false, goal: null })
+  assert.equal(ledger.items.filter(item => item.kind === 'error').length, 1)
+  assert.match(ledger.items.find(item => item.kind === 'error').text, /ENOENT a\.js/)
+})
+
+test('text plus attachment user messages and attachment-only messages retain durable references', () => {
+  const session = new FakeSession([{
+    type: 'user/message',
+    data: {
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: 'Read the attached specification.' },
+        { type: 'file', attachment: { attachmentId: 'att-1', name: 'spec.md', bytes: 42 } },
+        { type: 'image', attachment: { attachmentId: 'att-2', mediaType: 'image/png', bytes: 9, width: 2, height: 3 } },
+      ],
+    },
+  }])
+  const facts = collectSpanFacts(session, 0, 0)
+  assert.equal(facts.directives.length, 1)
+  assert.match(facts.directives[0].text, /Read the attached specification/)
+  assert.match(facts.directives[0].text, /file spec\.md, 42 bytes; attachment att-1/)
+  assert.match(facts.directives[0].text, /image att-2 2x3 image\/png/)
+  assert.match(projectContent([{ type: 'file', attachment: { attachmentId: 'x', name: 'only.txt', bytes: 1 } }]), /file only\.txt/)
+})
+
 test('ledger blocks round-trip untrusted text and preserve protected IDs across merges', () => {
   const previous = {
     version: 1,
@@ -180,18 +214,51 @@ test('focus reflects new facts immediately and still advances its projection inc
   session.push(result('c', 'r3').type, result('c', 'r3').data)
   const unchanged = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
   assert.notEqual(unchanged, first, 'a new committed file action must be visible without waiting for compaction')
-  assert.match(unchanged, /Focus as of event 8/)
+  assert.match(unchanged, /Focus projection through event 8/)
   assert.match(unchanged, /c\.js/)
 
   session.push(summary.type, summary.data)
   const afterCheckpoint = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
   assert.notEqual(afterCheckpoint, first)
-  assert.match(afterCheckpoint, /Recent verified actions:/)
+  assert.match(afterCheckpoint, /Recent actions:/)
   assert.match(afterCheckpoint, /read c\.js/)
 
   const beforeReads = session.reads
   assert.equal(focusAnchorText(ctx, agent, FOCUS_OPTIONS), afterCheckpoint)
   assert.equal(session.reads, beforeReads, 'an unchanged epoch must not rescan events')
+})
+
+test('focus keeps failed or pending calls out of committed todos and files', () => {
+  const session = new FakeSession([
+    call('todo_write', { todos: [{ content: 'should not appear', status: 'open' }] }, 't1'),
+    result('permission denied', 't1', true),
+  ])
+  const ctx = { get: () => undefined }
+  const agent = { session, id: 'agent' }
+  const failed = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
+  assert.doesNotMatch(failed, /should not appear/)
+  assert.match(failed, /todo_write \(error\)/)
+  session.push(call('todo_write', { todos: [{ content: 'real next step', status: 'open' }] }, 't2').type,
+    call('todo_write', { todos: [{ content: 'real next step', status: 'open' }] }, 't2').data)
+  assert.match(focusAnchorText(ctx, agent, FOCUS_OPTIONS), /todo_write \(pending\)/)
+  session.push(result('ok', 't2').type, result('ok', 't2').data)
+  const committed = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
+  assert.match(committed, /real next step/)
+  assert.doesNotMatch(committed, /todo_write \(pending\)/)
+})
+
+test('focus keeps actions committed after the newest checkpoint visible', () => {
+  const session = new FakeSession([
+    call('read', { file_path: 'before.js' }, 'r1'),
+    result('before', 'r1'),
+    summary,
+    call('edit', { file_path: 'after.js' }, 'e1'),
+    result('ok', 'e1'),
+  ])
+  const text = focusAnchorText({ get: () => undefined }, { session, id: 'agent' }, FOCUS_OPTIONS)
+  assert.match(text, /edit after\.js/)
+  assert.match(text, /after\.js \(edit\)/)
+  assert.doesNotMatch(text, /Recent verified actions/)
 })
 
 test('focus is empty without facts and immediately shows the first real instruction', () => {

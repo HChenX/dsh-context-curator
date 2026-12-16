@@ -43,7 +43,8 @@ test('defaults keep factor budgets and contain no delegation switch', () => {
   assert.equal(config.targetPercent, 21)
   assert.equal(config.retainPercent, 4)
   assert.equal(config.minShadowPercent, 11)
-  assert.deepEqual(config.memory, { enabled: true })
+  assert.deepEqual(config.memory, { enabled: true, maxActiveDirectives: 64, maxArchived: 2_000 })
+  assert.throws(() => resolveConfig({ memory: { maxArchived: -1 } }), /memory\.maxArchived/)
   assert.equal('autoAttach' in config, false)
   assert.equal('testMode' in config, false)
   assert.equal('excludePresets' in config, false)
@@ -73,18 +74,26 @@ test('removed routing switches are rejected instead of silently ignored', () => 
 
 test('settings merge validates integers, pair settings and memory', () => {
   const base = resolveConfig({})
-  const warnings = []
   const merged = mergeSettings(base, {
     triggerPercent: 60.9,
+    summarizationProvider: 'provider',
+    summarizationModel: 'model',
+    memoryEnabled: false,
+  })
+  assert.equal(merged.triggerPercent, 61)
+  assert.equal(merged.summarizationProvider, 'provider')
+  assert.equal(merged.summarizationModel, 'model')
+  assert.equal(merged.memory.enabled, false)
+  assert.throws(() => mergeSettings(base, {
     summarizationProvider: 'only-provider',
     summarizationModel: '',
-    memoryEnabled: false,
-  }, warnings)
-  assert.equal(merged.triggerPercent, 61)
-  assert.equal(merged.summarizationProvider, '')
-  assert.equal(merged.summarizationModel, '')
-  assert.equal(merged.memory.enabled, false)
-  assert.ok(warnings.some(line => line.includes('set together')))
+  }), /set together/)
+  assert.throws(() => mergeSettings(base, {
+    triggerPercent: 50,
+    targetPercent: 50,
+    retainPercent: 10,
+    minShadowPercent: 10,
+  }), /targetPercent must be below triggerPercent/)
 })
 
 test('old fixed-token settings are rejected and the form has no delegation switches', () => {
@@ -151,10 +160,11 @@ test('resolvePolicy keeps target inside the usable budget on small windows', () 
     config: { maxTokens: 16_384 },
   })
   assert.equal(policy.available, 105_216)
-  assert.equal(policy.hard, 55_764)
+  assert.equal(policy.trigger, 55_764)
+  assert.equal(policy.admission, 105_216)
   assert.equal(policy.target, 22_095)
   assert.equal(policy.retain, 4_208)
-  assert.ok(policy.clearAt < policy.hard)
+  assert.ok(policy.clearAt < policy.trigger)
   assert.ok(policy.summaryTokens < policy.target)
 })
 
@@ -166,7 +176,7 @@ test('the same factors scale with the model working budget', () => {
     })
     const available = window - 16_384 - Math.floor(window * 0.05)
     assert.equal(policy.available, available)
-    assert.equal(policy.hard, Math.floor(available * 0.53))
+    assert.equal(policy.trigger, Math.floor(available * 0.53))
     assert.equal(policy.target, Math.floor(available * 0.21))
     assert.equal(policy.retain, Math.floor(available * 0.04))
     assert.equal(policy.minShadowTokens, Math.floor(available * 0.11))
@@ -179,7 +189,7 @@ test('defaults are calibrated for a 1M window with a 384k output reservation', (
     defaultMaxTokens: 384_000,
   }, { config: { maxTokens: 384_000 } })
   assert.equal(policy.available, 566_000)
-  assert.equal(policy.hard, 299_980)
+  assert.equal(policy.trigger, 299_980)
   assert.equal(policy.target, 118_860)
   assert.equal(policy.retain, 22_640)
   assert.equal(policy.minShadowTokens, 62_260)

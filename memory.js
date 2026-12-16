@@ -21,6 +21,40 @@ function textOf(content) {
     .join('')
 }
 
+/**
+ * Materialise every user-visible content block as deterministic text. File and
+ * image blocks carry durable references; dropping them because they have no
+ * `text` property silently loses user instructions and evidence.
+ */
+export function projectContent(content) {
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const block of content) {
+    if (block?.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text)
+      continue
+    }
+    const attachment = block?.attachment
+    if (block?.type === 'image' && attachment !== null && typeof attachment === 'object') {
+      const name = typeof attachment.name === 'string' && attachment.name.length > 0
+        ? attachment.name
+        : String(attachment.attachmentId ?? 'image')
+      const dimensions = Number.isFinite(attachment.width) && Number.isFinite(attachment.height)
+        ? ` ${attachment.width}x${attachment.height}`
+        : ''
+      parts.push(`[image ${name}${dimensions} ${String(attachment.mediaType ?? 'unknown')}${Number.isFinite(attachment.bytes) ? `, ${attachment.bytes} bytes` : ''}; attachment ${String(attachment.attachmentId ?? 'unknown')}]`)
+      continue
+    }
+    if (block?.type === 'file' && attachment !== null && typeof attachment === 'object') {
+      const name = typeof attachment.name === 'string' && attachment.name.length > 0
+        ? attachment.name
+        : 'file'
+      parts.push(`[file ${name}${Number.isFinite(attachment.bytes) ? `, ${attachment.bytes} bytes` : ''}; attachment ${String(attachment.attachmentId ?? 'unknown')}]`)
+    }
+  }
+  return parts.join('\n')
+}
+
 function objectArgs(value) {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value
   return parseArgs(value)
@@ -49,7 +83,17 @@ function targetOf(name, args) {
 }
 
 function errorKey(name, args) {
-  return `${name}\u0000${targetOf(name, args)}`
+  // Use the complete normalised arguments. A successful read at another
+  // offset, or a grep with the same pattern on another path, cannot resolve an
+  // unrelated failure just because one display target happens to match.
+  const canonical = value => {
+    if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
+    if (value !== null && typeof value === 'object') {
+      return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
+    }
+    return JSON.stringify(value) ?? 'null'
+  }
+  return `${name}\u0000${canonical(args)}`
 }
 
 function hasNonText(content) {
@@ -83,7 +127,7 @@ export function collectSpanFacts(session, startSeq, endSeq) {
   }
 
   const addDirective = (seq, content) => {
-    const text = textOf(content)
+    const text = projectContent(content)
     if (text.trim().length === 0) return
     result.directives.push({
       id: `U-${seq}`,
@@ -98,21 +142,19 @@ export function collectSpanFacts(session, startSeq, endSeq) {
     const key = errorKey(name, args)
     if (isError === true) {
       const text = textOf(content)
-      if (text.trim().length > 0) {
-        result.errorOps.push({
-          op: 'error',
-          item: {
-            id: `E-${seq}`,
-            kind: 'error',
-            text: `[${name}] ${explicitClip(text, 1600)}`,
-            tool: name,
-            target,
-            key,
-            sourceSeq: seq,
-            protected: true,
-          },
-        })
-      }
+      result.errorOps.push({
+        op: 'error',
+        item: {
+          id: `E-${seq}`,
+          kind: 'error',
+          text: `[${name}] ${text.trim().length > 0 ? explicitClip(text, 1600) : '(failed without diagnostic text)'}`,
+          tool: name,
+          target,
+          key,
+          sourceSeq: seq,
+          protected: true,
+        },
+      })
       return
     }
     if (hasNonText(content)) return

@@ -1,6 +1,6 @@
 {
   "name": "@hchenx/dsh-context-curator",
-  "version": "0.5.0",
+  "version": "0.7.0",
   "type": "module",
   "license": "MIT",
   "author": "HChenX <HChen_LXi@outlook.com>",
@@ -34,12 +34,17 @@
     "coordinator.js",
     "client.js",
     "journal.js",
+    "image-recovery.js",
+    "memory-admin.js",
     "lease.js",
-    "mode-binding.js",
+    "staging.js",
     "recall-tool.js",
+    "recovery.js",
+    "status-tool.js",
     "settings.js",
     "config.js",
     "policy.js",
+    "provisioning.js",
     "plan-clear.js",
     "clear-apply.js",
     "evidence.js",
@@ -53,12 +58,17 @@
     "docs",
     "scripts/pack.mjs",
     "scripts/bench.mjs",
+    "scripts/memory.mjs",
+    "scripts/provision.mjs",
+    "scripts/verify-web.mjs",
     "icon.svg",
     "NOTICE"
   ],
   "scripts": {
     "pack": "node scripts/pack.mjs",
-    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/contract.test.js test/coordinator.test.js test/core.test.js test/journal.test.js test/lease.test.js test/memory-focus.test.js test/mode-binding.test.js test/runtime.test.js test/summarize.test.js",
+    "provision": "node scripts/provision.mjs",
+    "verify:web": "node scripts/verify-web.mjs",
+    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/contract.test.js test/coordinator.test.js test/core.test.js test/engine.test.js test/image-recovery.test.js test/journal.test.js test/lease.test.js test/memory-admin.test.js test/memory-focus.test.js test/provisioning.test.js test/recovery.test.js test/runtime.test.js test/status-tool.test.js test/summarize.test.js",
     "bench": "node scripts/bench.mjs"
   },
   "engines": {
@@ -76,5 +86,8 @@
         "@deepseek-ai/dsh-client-ui-settings"
       ]
     }
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
   }
 }

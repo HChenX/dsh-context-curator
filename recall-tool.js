@@ -34,6 +34,10 @@ export function registerRecallTool(ctx, readConfig) {
         type: 'number',
         description: 'Maximum entries to return, 1 through 20. Defaults to 8.',
       },
+      offset: {
+        type: 'number',
+        description: 'Zero-based result offset for paging through matches.',
+      },
     },
     output: OUTPUT,
     execute(args, exec) {
@@ -47,9 +51,30 @@ export function registerRecallTool(ctx, readConfig) {
       }
       try {
         const saved = readJournal(config, agent.session)
-        const current = ingestJournal(saved, ctx, agent)
+        const current = ingestJournal(saved, ctx, agent, config.memory ?? {})
         const result = recallEntries(current, args)
-        return Promise.resolve({ text: renderRecall(result) })
+        const maxTokens = 4096
+        const measure = text => {
+          try {
+            return ctx.tokenMeter.estimateMessage({ role: 'user', content: [{ type: 'text', text }] })
+          } catch {
+            return Math.ceil(text.length / 4)
+          }
+        }
+        let text = renderRecall(result)
+        while (result.items.length > 1 && measure(text) > maxTokens) {
+          result.items.pop()
+          result.nextOffset = result.offset + result.items.length
+          text = renderRecall(result)
+        }
+        if (result.items.length === 1 && measure(text) > maxTokens) {
+          const item = result.items[0]
+          return Promise.resolve({
+            text: `Fact ${item.id} is too large for a ${maxTokens}-token recall response. `
+              + 'Narrow the query or inspect the private journal with an operator rather than receiving a truncated fact.',
+          })
+        }
+        return Promise.resolve({ text })
       } catch (error) {
         return Promise.resolve({
           text: `Context recall could not read its durable journal: ${error instanceof Error ? error.message : String(error)}`,

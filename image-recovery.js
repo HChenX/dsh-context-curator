@@ -1,0 +1,108 @@
+/**
+ * Curator-owned image offload protocol.
+ *
+ * The DSH provider can reject a request with IMAGE_OFFLOAD_REQUIRED. The
+ * curator records durable `image/offload` decisions itself and projects tagged
+ * image blocks to provider placeholders. Original attachment blocks remain in
+ * the append-only log; only the active projection marks them offloaded.
+ */
+
+const isIndex = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
+const isRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+export function offloadMessageImages(message, indexes) {
+  let imageIndex = 0
+  let selected = 0
+  const visit = blocks => {
+    let next
+    for (const [index, block] of blocks.entries()) {
+      let projected = block
+      if (block?.type === 'image') {
+        if (imageIndex === indexes[selected]) {
+          if (block.offloaded === true) throw new Error(`image/offload: image index ${imageIndex} is already offloaded`)
+          projected = { ...block, offloaded: true }
+          selected += 1
+        }
+        imageIndex += 1
+      }
+      if (projected !== block) next ??= blocks.slice(0, index)
+      next?.push(projected)
+    }
+    return next ?? blocks
+  }
+  const content = visit(Array.isArray(message.content) ? message.content : [])
+  if (selected !== indexes.length) throw new Error(`image/offload: image index ${indexes[selected]} does not exist`)
+  return { ...message, content }
+}
+
+export const imageOffloadProjection = {
+  type: 'image/offload',
+  project(event, context) {
+    const data = event?.data
+    if (!isRecord(data) || Object.keys(data).length !== 1 || !Array.isArray(data.targets) || data.targets.length === 0) {
+      throw new Error('image/offload: data must contain a nonempty targets array')
+    }
+    const messages = new Map()
+    const nodes = new Set(context.nodes)
+    for (const target of data.targets) {
+      if (!isRecord(target) || Object.keys(target).length !== 2 || !isIndex(target.seq)
+        || !Array.isArray(target.imageIndexes) || target.imageIndexes.length === 0) {
+        throw new Error('image/offload: each target must contain a seq and nonempty imageIndexes')
+      }
+      const seq = target.seq
+      if (messages.has(seq)) throw new Error(`image/offload: duplicate target seq ${seq}`)
+      if (!nodes.has(seq)) throw new Error(`image/offload: target seq ${seq} is not a current surface node`)
+      const source = context.events[seq - context.baseSeq]
+      if (source?.type !== 'user/message' && source?.type !== 'tool/result') {
+        throw new Error(`image/offload: target seq ${seq} must be user/message or tool/result`)
+      }
+      let previous = -1
+      for (const index of target.imageIndexes) {
+        if (!isIndex(index) || index <= previous) {
+          throw new Error('image/offload: imageIndexes must be strictly increasing non-negative safe integers')
+        }
+        previous = index
+      }
+      const message = context.messages.get(seq) ?? (source.type === 'user/message' ? source.data : source.data.message)
+      messages.set(seq, offloadMessageImages(message, target.imageIndexes))
+    }
+    return messages
+  },
+}
+
+/**
+ * Record omission of the oldest retained input-image occurrences. Image indexes
+ * count all image occurrences (including already offloaded ones) per message.
+ */
+export function offloadOldestImages(session, sourceEventSeqs, requested) {
+  let remaining = Number.isSafeInteger(requested) && requested > 0 ? requested : 0
+  if (remaining === 0) return false
+  const targets = []
+  for (const seq of sourceEventSeqs ?? []) {
+    if (remaining === 0) break
+    const event = session.eventAt(seq)
+    if (event?.type !== 'user/message' && event?.type !== 'tool/result') continue
+    const message = session.deriveEventMessage(event)
+    const blocks = Array.isArray(message?.content) ? message.content : []
+    const imageIndexes = []
+    let imageIndex = 0
+    for (const block of blocks) {
+      if (remaining === 0) break
+      if (block?.type === 'image') {
+        if (block.offloaded !== true) {
+          imageIndexes.push(imageIndex)
+          remaining -= 1
+        }
+        imageIndex += 1
+      }
+    }
+    if (imageIndexes.length > 0) targets.push({ seq, imageIndexes })
+  }
+  if (targets.length === 0) return false
+  try {
+    session.append('image/offload', { targets })
+  } catch {
+    return false
+  }
+  return true
+}

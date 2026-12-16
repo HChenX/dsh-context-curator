@@ -11,11 +11,13 @@
  * transaction.
  */
 
-import { BlockAssembler, LlmError, contentHasImage } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, contentHasImage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { applyModelPolicy, deepFreeze } from './config.js'
 import { buildEvidence, detectLanguage, escapeCheckpointTags, textOf } from './evidence.js'
 import { resolvePolicy } from './policy.js'
+import { clearStagingNotes, loadStagingNotes, saveStagingNotes, stagingKey } from './staging.js'
+import { offloadOldestImages } from './image-recovery.js'
 import {
   collectSpanFacts,
   currentGoal,
@@ -58,11 +60,29 @@ function hasPriorCheckpoint(messages) {
  * Merge deterministic evidence and log-only PTC facts under one budget.
  * The emitted text is escaped again because PTC error text is untrusted.
  */
-export function mergeEvidence(evidence, ptcEvidence, maxTokens) {
-  const merged = [evidence, typeof ptcEvidence === 'string' ? ptcEvidence : '']
+export function mergeEvidence(evidence, ptcEvidence, maxTokens, measure = undefined) {
+  const parts = [evidence, typeof ptcEvidence === 'string' ? ptcEvidence : '']
     .filter(part => part.length > 0)
-    .join('\n\n')
+    .map(part => escapeCheckpointTags(part))
+  const merged = parts.join('\n\n')
   if (merged.length === 0) return ''
+  if (typeof measure === 'function') {
+    const limit = Math.max(0, maxTokens ?? 0)
+    if (limit === 0) return ''
+    if (measure(merged) <= limit) return merged
+    const marker = '\n[evidence truncated to the summary route budget]'
+    const safeMarker = measure(marker) <= limit ? marker : ''
+    const available = limit - measure(safeMarker)
+    let low = 0
+    let high = [...merged].length
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2)
+      const candidate = [...merged].slice(0, middle).join('')
+      if (measure(candidate) <= available) low = middle
+      else high = middle - 1
+    }
+    return `${[...merged].slice(0, low).join('')}${safeMarker}`
+  }
   const maxChars = Math.max(400, (maxTokens ?? 1500) * 4)
   const capped = merged.length <= maxChars
     ? merged
@@ -159,7 +179,7 @@ function finishError(finish) {
  * @returns the selected target.
  * @throws when no source names both fields.
  */
-export function resolveSummaryTarget(config, header, options = {}) {
+export function resolveSummaryTarget(config, header, options = {}, answered = undefined) {
   const configuredProvider = typeof config.summarizationProvider === 'string' ? config.summarizationProvider : ''
   const configuredModel = typeof config.summarizationModel === 'string' ? config.summarizationModel : ''
   const configured = configuredProvider.length > 0 && configuredModel.length > 0
@@ -174,7 +194,7 @@ export function resolveSummaryTarget(config, header, options = {}) {
     && typeof options.model === 'string' && options.model.length > 0
     ? { provider: options.provider, model: options.model }
     : undefined
-  const target = configured ?? latest ?? agentTarget
+  const target = configured ?? answered ?? latest ?? agentTarget
   if (target === undefined) {
     throw new Error(
       'no provider/model available for summarization: configure summarizationProvider/summarizationModel '
@@ -202,6 +222,29 @@ export function resolveCuratorTarget(config, header, options = {}) {
     : undefined
   const effective = routed === undefined ? config : applyModelPolicy(config, routed.provider, routed.model)
   return resolveSummaryTarget(effective, header, options)
+}
+
+/**
+ * The route that actually produced the newest assistant message. A first
+ * request that overflowed never produced an answer on that route and must not
+ * become the default summarizer for the history it rejected.
+ */
+function answeredRoute(session) {
+  for (let seq = Number(session?.seq ?? 0) - 1; seq >= 0; seq -= 1) {
+    let event
+    try {
+      event = session.eventAt(SessionSeq(seq))
+    } catch {
+      return undefined
+    }
+    if (event?.type !== 'assistant/message') continue
+    const source = event.data?.message?.source
+    if (typeof source?.provider === 'string' && source.provider.length > 0
+      && typeof source?.model === 'string' && source.model.length > 0) {
+      return { provider: source.provider, model: source.model }
+    }
+  }
+  return undefined
 }
 
 /**
@@ -328,7 +371,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
   // different provider/model; applying that target's policy a second time used
   // to overwrite the routed cap and silently change the configured semantics.
   const effective = routed === undefined ? config : applyModelPolicy(config, routed.provider, routed.model)
-  const target = resolveSummaryTarget(effective, header, agent.options)
+  const target = resolveSummaryTarget(effective, header, agent.options, answeredRoute(agent.session))
   if (budgets === undefined) {
     if (routed === undefined) throw new Error('context-curator: no routed model is available for budget calculation')
     const info = await ctx.llm.resolveModelInfo(routed.provider, routed.model, signal)
@@ -365,6 +408,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     }),
     input.ptcEvidence,
     budgets.evidenceTokens,
+    text => ctx.tokenMeter.estimateMessage({ role: 'user', content: [{ type: 'text', text }] }),
   )
   const ledgerText = ledgerFit === null ? '' : renderLedgerInstruction(ledgerFit)
   if (ledgerText.length > 0) {
@@ -391,8 +435,27 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       purpose: 'compaction',
       ...signal === undefined ? {} : { signal },
     }
-    const assembler = new BlockAssembler()
-    for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk)
+    let assembler = new BlockAssembler()
+    let imageRetries = 0
+    for (;;) {
+      try {
+        for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk)
+        break
+      } catch (error) {
+        const wantsImages = error?.code === IMAGE_OFFLOAD_REQUIRED_CODE
+          && Number.isSafeInteger(error.failure?.offloadImages)
+          && error.failure.offloadImages > 0
+        if (!wantsImages || imageRetries >= 3 || !Array.isArray(input.playbackSeqs) || signal?.aborted) throw error
+        if (!offloadOldestImages(agent.session, input.playbackSeqs, error.failure.offloadImages)) throw error
+        const instruction = options.messages.at(-1)
+        const refreshed = input.playbackSeqs
+          .map(seq => agent.session.deriveEventMessage(agent.session.eventAt(SessionSeq(seq))))
+          .filter(message => message !== null && message !== undefined)
+        options.messages = [...refreshed, instruction]
+        assembler = new BlockAssembler()
+        imageRetries += 1
+      }
+    }
     const error = finishError(assembler.finish)
     if (error !== undefined) throw error
 
@@ -499,8 +562,19 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     }
 
     const chunkInitial = Math.max(256, Math.min(outputCeiling, Math.floor(window * 0.08)))
-    const notes = []
-    for (let index = 0; index < batches.length; index += 1) {
+    const stageKey = stagingKey({
+      sessionId: agent.session.id,
+      target,
+      messages: input.messages,
+      tools: input.tools,
+      instruction,
+      budgets,
+    })
+    const cached = loadStagingNotes(config, agent.session.id, stageKey)
+    const usableCache = cached.consumed > 0 && cached.consumed <= batches.length && cached.notes.length > 0
+    const notes = usableCache ? [...cached.notes] : []
+    let consumed = usableCache ? cached.consumed : 0
+    for (let index = consumed; index < batches.length; index += 1) {
       signal?.throwIfAborted()
       const chunkMessages = [
         ...leader,
@@ -509,6 +583,8 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       ]
       const partial = await requestWithRetry(chunkInitial, outputCeiling, chunkMessages)
       notes.push(escapeCheckpointTags(noteText(partial)))
+      consumed = index + 1
+      saveStagingNotes(config, agent.session.id, stageKey, notes, consumed)
     }
 
     const notesMessage = list => ({
@@ -555,6 +631,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
           const room = Math.max(32, estimateMessages([wrapped]) - excess - 32)
           const clipped = clipToBudget(ctx, 'user', existing, Math.max(64, room))
           notes.splice(0, notes.length, textOf(clipped.content))
+          saveStagingNotes(config, agent.session.id, stageKey, notes, consumed)
           continue
         }
         const merged = []
@@ -567,6 +644,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
           merged.push(escapeCheckpointTags(noteText(partial)))
         }
         notes.splice(0, notes.length, ...merged)
+        saveStagingNotes(config, agent.session.id, stageKey, notes, consumed)
       }
       const error = new Error('context-curator: staged summary notes did not converge within the summary model capacity')
       error.code = 'SUMMARY_INPUT_TOO_LARGE'
@@ -592,13 +670,19 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       error.code = 'SUMMARY_INPUT_TOO_LARGE'
       throw error
     }
-    return requestWithRetry(outputCeiling, outputCeiling, finalMessages)
+    const finalResult = await requestWithRetry(outputCeiling, outputCeiling, finalMessages)
+    clearStagingNotes(config, agent.session.id, stageKey)
+    return finalResult
   }
 
   let result
   let usedHierarchy = false
   let activeCap = firstCap
-  const needsHierarchy = capacity.window !== undefined && capacityCap < Math.min(cap, 512)
+  // Direct generation is valid only when the model can receive the complete
+  // prompt and still return the full configured summary. The previous 512-token
+  // cliff left an unusable band where a direct call was guaranteed to truncate
+  // and hierarchical summarization was never attempted.
+  const needsHierarchy = capacity.window !== undefined && capacityCap < cap
   if (needsHierarchy) {
     usedHierarchy = true
     result = await summarizeHierarchically()
@@ -617,7 +701,16 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       // avoids failing the transaction for a checkpoint that was nearly done.
       if (error?.code === 'MAX_TOKENS' && firstCap < Math.min(capacityCap, MAX_SUMMARY_TOKENS)) {
         activeCap = Math.min(firstCap * 2, capacityCap, MAX_SUMMARY_TOKENS)
-        result = await attempt(activeCap)
+        try {
+          result = await attempt(activeCap)
+        } catch (retryError) {
+          if (retryError?.code === 'MAX_TOKENS' && capacity.window !== undefined) {
+            usedHierarchy = true
+            result = await summarizeHierarchically()
+          } else {
+            throw retryError
+          }
+        }
       } else {
         throw error
       }
@@ -656,6 +749,25 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     result = {
       ...result,
       summary: [...result.summary, { type: 'text', text: ledgerFit.block }],
+    }
+  }
+  if (budgets !== undefined) {
+    let committedSummaryTokens
+    try {
+      committedSummaryTokens = ctx.tokenMeter.estimateMessage({
+        role: 'assistant',
+        content: result.summary,
+      })
+    } catch {
+      committedSummaryTokens = undefined
+    }
+    const allowed = budgets.summaryTokens + (externalMemory || ledgerFit !== null ? budgets.memoryTokens : 0)
+    if (Number.isFinite(committedSummaryTokens) && committedSummaryTokens > allowed) {
+      const error = new Error(
+        `context-curator: checkpoint content needs ${committedSummaryTokens} tokens, above its ${allowed}-token allocation`,
+      )
+      error.code = 'SUMMARY_BUDGET_EXCEEDED'
+      throw error
     }
   }
   return result

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Context, Service } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import { CuratorRuntime } from '../runtime.js'
 
 function root() {
@@ -10,10 +10,14 @@ function root() {
   return { ctx, logs }
 }
 
-test('the runtime reflects live settings and publishes mode health', async () => {
+test('the runtime reflects live settings and exposes a detached health view', async () => {
   const { ctx } = root()
   const runtime = new CuratorRuntime(ctx, {})
   runtime.health.set('scope', { owner: 'curator' })
+  const view = runtime.snapshot()
+  assert.deepEqual(view, { scope: { owner: 'curator' } })
+  view.scope.owner = 'changed'
+  assert.equal(runtime.health.get('scope').owner, 'curator')
   assert.equal(runtime.currentConfig().memory.enabled, true)
   const original = runtime.initialConfig
   runtime.initialConfig = { ...original, memoryEnabled: false }
@@ -22,18 +26,16 @@ test('the runtime reflects live settings and publishes mode health', async () =>
   assert.equal(runtime.health.size, 0)
 })
 
-test('invalid paired summary routes keep the previous route and explain why', () => {
+test('invalid paired summary routes are rejected instead of silently changing the effective route', () => {
   const { ctx } = root()
   const runtime = new CuratorRuntime(ctx, {
     summarizationProvider: 'provider-only',
     summarizationModel: '',
   })
-  const config = runtime.currentConfig()
-  assert.equal(config.summarizationProvider, '')
-  assert.equal(config.summarizationModel, '')
+  assert.throws(() => runtime.currentConfig(), /set together/)
 })
 
-test('service initialization does not wait on the loader that is waiting for it', async () => {
+test('the settings service never edits a loader or preset declaration', async () => {
   const { ctx } = root()
   const original = {
     id: 'standard',
@@ -45,25 +47,18 @@ test('service initialization does not wait on the loader that is waiting for it'
     }],
   }
   const entry = { options: { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: original } }
-  let releaseLoader
-  const loaderReady = new Promise(resolve => { releaseLoader = resolve })
+  let updated = false
   const loader = {
     store: { 'preset-standard': entry },
-    await() { return loaderReady },
-    async update(_id, options) { entry.options.config = options.config },
+    await() { return Promise.resolve() },
+    async update() { updated = true },
   }
   ctx.provide('loader', loader)
   const runtime = new CuratorRuntime(ctx, {})
-  await Promise.race([
-    runtime[Service.init](),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('service init deadlocked')), 300)),
-  ])
-  assert.equal(entry.options.config, original, 'binding starts only after init yields')
-  releaseLoader()
   await new Promise(resolve => setTimeout(resolve, 10))
-  await runtime.bindPromise
-  assert.equal(entry.options.config.plugins[0].config[0].name, '@hchenx/dsh-context-curator/engine')
-  assert.deepEqual(runtime.health.get('modes'), { bound: ['preset-standard'] })
+  assert.equal(updated, false)
+  assert.equal(entry.options.config, original)
+  assert.equal(runtime.health.has('modes'), false)
   await runtime.teardown()
   assert.equal(entry.options.config, original)
 })

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { readJournal, recallEntries, refreshJournal, workingSet } from '../journal.js'
+import { readJournal, recallEntries, renderRecall, refreshJournal, workingSet } from '../journal.js'
 
 class FactsSession {
   constructor() {
@@ -50,9 +50,9 @@ test('the memory journal is durable, independent and idempotent across repeated 
   const stored = readJournal({ stateDir }, session)
   assert.equal(stored.version, 1)
   assert.match(stored.entries[0].text, /public API stable/)
-  const files = readdirSync(stateDir).filter(name => name.endsWith('.json'))
+  const files = readdirSync(path.join(stateDir, 'sessions')).filter(name => name.endsWith('.json'))
   assert.equal(files.length, 1)
-  const raw = readFileSync(path.join(stateDir, files[0]), 'utf8')
+  const raw = readFileSync(path.join(stateDir, 'sessions', files[0]), 'utf8')
   assert.match(raw, /public API stable/)
 })
 
@@ -91,4 +91,57 @@ test('a later successful operation archives the unresolved error it repaired', (
   assert.equal(recalled.items.length, 1)
   assert.equal(recalled.items[0].status, 'archived')
   assert.match(recalled.items[0].text, /disk unavailable/)
+})
+
+test('an oversized user fact has an explicit resident preview while its full text remains searchable', () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-'))
+  const session = new FactsSession()
+  const long = `Keep every public symbol intact. ${'detail '.repeat(700)}`
+  session.addUser(long)
+  const journal = refreshJournal(ctx, { stateDir }, { session })
+  const fit = workingSet(ctx, journal, 500)
+  assert.equal(fit.mandatoryOverflow, null)
+  assert.equal(fit.included, 1)
+  assert.match(fit.block, /residency preview; full stored text via context_recall/)
+  const recalled = recallEntries(journal, { query: 'public symbol' })
+  assert.equal(recalled.items[0].text, long)
+})
+
+test('an essential todo that cannot fit is reported rather than silently omitted', () => {
+  const journal = {
+    entries: [{
+      id: 'T-1', kind: 'todo', status: 'active', text: `Finish audit ${'x'.repeat(5000)}`,
+      protected: true, sourceSeq: 1, revision: 1,
+    }],
+  }
+  const fit = workingSet(ctx, journal, 5)
+  assert.equal(fit.included, 0)
+  assert.equal(fit.mandatoryOverflow, 'T-1')
+})
+
+test('recall pages results and renders the continuation offset', () => {
+  const entries = Array.from({ length: 5 }, (_, index) => ({
+    id: `U-${index}`, kind: 'directive', status: 'active', text: `common fact ${index}`,
+    sourceSeq: index, revision: 1,
+  }))
+  const page = recallEntries({ entries }, { query: 'common', limit: 2, offset: 2 })
+  assert.equal(page.total, 5)
+  assert.equal(page.nextOffset, 4)
+  assert.match(renderRecall(page), /offset 4/)
+})
+
+test('archive retention is configurable, bounded and explicit when old archived facts expire', () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-retention-'))
+  const session = new FactsSession()
+  for (let index = 0; index < 5; index += 1) session.addUser(`Instruction number ${index}`)
+  const journal = refreshJournal(ctx, {
+    stateDir,
+    memory: { enabled: true, maxActiveDirectives: 2, maxArchived: 2 },
+  }, { session })
+  assert.equal(journal.entries.filter(item => item.status === 'active').length, 2)
+  assert.equal(journal.entries.filter(item => item.status === 'archived').length, 2)
+  assert.equal(journal.retention.forgotten, 1)
+  assert.match(renderRecall(recallEntries(journal, {})), /1 older archived fact\(s\) expired/)
+  const stored = readJournal({ stateDir, memory: { enabled: true } }, session)
+  assert.equal(stored.retention.forgotten, 1)
 })

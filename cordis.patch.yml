@@ -1,6 +1,7 @@
-# The settings service also binds loaded preset declarations to the curator at
-# runtime. Shipped mode ids stay the same; existing sessions keep the mounted
-# provider revision they already have.
+# The root service only contributes settings and health. Context ownership is a
+# declarative composition decision: a mode that selects the curator engine
+# mounts it as its one compaction provider. Installing this bundle alone never
+# edits mode declarations.
 - insert:
     - id: curator-runtime
       name: '@hchenx/dsh-context-curator'

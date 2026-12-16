@@ -62,6 +62,20 @@ window.__ModuleLoader__.load({
       }),
     ]
 
+    // Values a cleared override reverts to with the empty runtime row.
+    const SCHEMA_DEFAULTS = Object.freeze({
+      clearEnabled: false,
+      memoryEnabled: true,
+      focusEnabled: true,
+      triggerPercent: 53,
+      targetPercent: 21,
+      retainPercent: 4,
+      minShadowPercent: 11,
+      summaryLanguage: 'auto',
+      summarizationProvider: '',
+      summarizationModel: '',
+    })
+
     const EN = {
       'summary': 'Budget factors and switches. They apply to every model and mode.',
       'loading': 'Reading settings…',
@@ -87,6 +101,7 @@ window.__ModuleLoader__.load({
       'importRangeError': 'Import failed: "{field}" must be between {min} and {max}.',
       'importIntegerError': 'Import failed: "{field}" must be a whole number.',
       'importOptionError': 'Import failed: "{field}" is not an allowed option.',
+      'importPoliciesError': 'Import failed: "modelPolicies" must be an array of valid route policies with complete factor sets and paired summary routes.',
       'importFileError': 'Could not read the selected file.',
       'writeFailed': 'Could not save “{field}”: {reason}',
       'rejected': 'the Host rejected this value; check the allowed range',
@@ -114,7 +129,7 @@ window.__ModuleLoader__.load({
       'warning.targetAboveTrigger': 'Target {target}% must be below trigger {trigger}%.',
       'warning.retainAboveTarget': 'Recent work {retain}% must be below target {target}%.',
       'warning.shadowAboveTarget': 'Smallest span {shadow}% must not exceed target {target}%.',
-      'warning.summaryPair': 'Summary provider and model must be empty together or set together; the previous route stays effective.',
+      'warning.summaryPair': 'Summary provider and model must be empty together or set together.',
     }
 
     const ZH = {
@@ -169,7 +184,8 @@ window.__ModuleLoader__.load({
       'warning.targetAboveTrigger': '目标 {target}% 必须低于触发点 {trigger}%。',
       'warning.retainAboveTarget': '最近内容保留量 {retain}% 必须低于目标 {target}%。',
       'warning.shadowAboveTarget': '最小整理比例 {shadow}% 不能大于目标 {target}%。',
-      'warning.summaryPair': '摘要 provider 与 model 必须同时为空或同时填写；当前继续使用原路由。',
+      'warning.summaryPair': '摘要 provider 与 model 必须同时为空或同时填写。',
+      'importPoliciesError': '导入失败："modelPolicies" 必须是有效的路由策略数组，比例因子必须完整成组，摘要 provider/model 必须成对填写。',
     }
 
     /** Settings combinations worth surfacing before a write reaches the engine. */
@@ -192,6 +208,35 @@ window.__ModuleLoader__.load({
       const model = typeof value.summarizationModel === 'string' ? value.summarizationModel.trim() : ''
       if ((provider.length === 0) !== (model.length === 0)) warnings.push(t('warning.summaryPair'))
       return warnings
+    }
+
+    function validModelPolicies(value) {
+      if (!Array.isArray(value)) return false
+      const factors = ['triggerPercent', 'targetPercent', 'retainPercent', 'minShadowPercent']
+      const allowed = new Set(['provider', 'model', ...factors, 'summarizationProvider', 'summarizationModel'])
+      const seen = new Set()
+      for (const policy of value) {
+        if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return false
+        if (Object.keys(policy).some(key => !allowed.has(key))) return false
+        if (typeof policy.provider !== 'string' || policy.provider.length === 0
+          || typeof policy.model !== 'string' || policy.model.length === 0) return false
+        const route = `${policy.provider}\u0000${policy.model}`
+        if (seen.has(route)) return false
+        seen.add(route)
+        if (factors.some(key => policy[key] !== undefined)) {
+          if (!factors.every(key => Number.isSafeInteger(policy[key]) && policy[key] >= 1 && policy[key] <= 100)) return false
+          if (policy.targetPercent >= policy.triggerPercent
+            || policy.retainPercent >= policy.targetPercent
+            || policy.minShadowPercent > policy.targetPercent) return false
+        }
+        const hasProvider = policy.summarizationProvider !== undefined
+        const hasModel = policy.summarizationModel !== undefined
+        if (hasProvider !== hasModel) return false
+        if (hasProvider && (typeof policy.summarizationProvider !== 'string'
+          || typeof policy.summarizationModel !== 'string'
+          || (policy.summarizationProvider.length === 0) !== (policy.summarizationModel.length === 0))) return false
+      }
+      return true
     }
 
     /** @type {Map<string, object>} */
@@ -242,6 +287,11 @@ window.__ModuleLoader__.load({
       const values = {}
       const unknown = []
       for (const [key, value] of Object.entries(source)) {
+        if (key === 'modelPolicies') {
+          if (!validModelPolicies(value)) return importFailure('policies')
+          values[key] = value
+          continue
+        }
         const def = FIELD_BY_KEY.get(key)
         if (def === undefined) {
           unknown.push(key)
@@ -263,6 +313,9 @@ window.__ModuleLoader__.load({
       const values = {}
       for (const def of FIELDS) {
         if (value[def.key] !== undefined) values[def.key] = value[def.key]
+      }
+      if (Array.isArray(value.modelPolicies) && value.modelPolicies.length > 0) {
+        values.modelPolicies = value.modelPolicies
       }
       return {
         format: 'dsh-context-curator/settings',
@@ -477,8 +530,14 @@ window.__ModuleLoader__.load({
 
       const value = snapshot.value
       const disabled = snapshot.writable === false || busy !== undefined
+      const rejectedRelation = (candidate) => warningsFor(candidate, t)
       const write = (field, next, label) => {
         setWriteError(undefined)
+        const relation = rejectedRelation({ ...value, [field]: next })
+        if (relation.length > 0) {
+          setWriteError({ field, message: relation.join(' ') })
+          return
+        }
         form.set(field, next).then((accepted) => {
           if (!accepted) {
             setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
@@ -495,6 +554,12 @@ window.__ModuleLoader__.load({
       }
       const reset = (field, label) => {
         setWriteError(undefined)
+        const restored = snapshot.base?.[field] ?? SCHEMA_DEFAULTS[field]
+        const relation = rejectedRelation({ ...value, [field]: restored })
+        if (relation.length > 0) {
+          setWriteError({ field, message: relation.join(' ') })
+          return
+        }
         form.unset(field).then((accepted) => {
           if (!accepted) {
             setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
@@ -526,6 +591,7 @@ window.__ModuleLoader__.load({
           return t('importRangeError', { field, min: error.params?.min, max: error.params?.max })
         }
         if (error.code === 'option') return t('importOptionError', { field })
+        if (error.code === 'policies') return t('importPoliciesError')
         return t('importShapeError')
       }
 
@@ -533,8 +599,32 @@ window.__ModuleLoader__.load({
         setBusy('write')
         setWriteError(undefined)
         setImportMessage(undefined)
+        const candidate = { ...value }
+        for (const action of actions) {
+          candidate[action.field] = action.op === 'unset'
+            ? (snapshot.base?.[action.field] ?? SCHEMA_DEFAULTS[action.field])
+            : action.value
+        }
+        const relation = rejectedRelation(candidate)
+        if (relation.length > 0) {
+          setImportMessage({ kind: 'error', text: relation.join(' ') })
+          setBusy(undefined)
+          return false
+        }
         let currentAction
         try {
+          if (typeof form.mutate === 'function') {
+            const operations = actions.map(action => action.op === 'unset'
+              ? { op: 'unset', path: [action.field] }
+              : { op: 'set', path: [action.field], value: action.value })
+            const accepted = await form.mutate(operations)
+            if (!accepted) {
+              setImportMessage({ kind: 'error', text: t('writeFailed', { field: '', reason: t('rejected') }) })
+              return false
+            }
+            setImportMessage({ kind: 'success', text: successText })
+            return true
+          }
           for (const action of actions) {
             currentAction = action
             const accepted = action.op === 'unset'
@@ -561,7 +651,7 @@ window.__ModuleLoader__.load({
       }
 
       const resetAll = () => applyBatch(
-        FIELDS.map(item => ({ op: 'unset', field: item.key })),
+        [...FIELDS.map(item => ({ op: 'unset', field: item.key })), { op: 'unset', field: 'modelPolicies' }],
         t('resetAllDone'),
       )
 

@@ -134,8 +134,13 @@ export function collectPtcFacts(session, options = {}) {
   for (const call of ordered) {
     const args = call.args
     if (args === null) continue
-    if (call.isError && call.text.length > 0) {
-      errors.push({ name: call.name, text: clip(call.text, 220), seq: call.seq })
+    if (call.isError) {
+      const reason = call.text.trim().length > 0 ? clip(call.text, 220) : '(failed without diagnostic text)'
+      errors.push({ name: call.name, text: reason, seq: call.seq })
+      continue
+    }
+    if (!call.settled) {
+      errors.push({ name: call.name, text: '(dispatch did not settle)', seq: call.seq })
       continue
     }
     if ((call.name === 'read' || call.name === 'edit' || call.name === 'write')

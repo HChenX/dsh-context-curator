@@ -19,6 +19,9 @@ jobs:
       - name: Install local dependencies
         shell: bash
         run: npm install --no-package-lock --ignore-scripts --no-audit --no-fund
+      - name: Install pnpm for profile installation checks
+        shell: bash
+        run: npm install -g pnpm
       - name: Install the supported DSH release for contract tests
         shell: bash
         run: |

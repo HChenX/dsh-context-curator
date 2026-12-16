@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-/**
- * Optional real-host verification. Uses a throwaway DSH_HOME, never the
- * caller's profile, and requires the `dsh` CLI plus the already-built tarball.
- */
+/** Optional real-host smoke check using a throwaway DSH profile. */
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -21,47 +18,46 @@ const profile = 'curator-verify'
 const run = (command, args, shell = process.platform === 'win32') => {
   const quote = value => `"${String(value).replaceAll('"', '""')}"`
   const executable = shell ? [command, ...args].map(quote).join(' ') : command
-  const result = spawnSync(executable, shell ? [] : args, {
-    encoding: 'utf8',
-    env,
-    shell,
-  })
+  const result = spawnSync(executable, shell ? [] : args, { encoding: 'utf8', env, shell })
   if (result.status !== 0) {
     throw new Error(`${command} ${args.join(' ')} failed: ${(result.stderr || result.stdout || '').trim().slice(0, 800)}`)
   }
   return result.stdout
 }
 const dump = () => run('dsh', ['--profile', profile, '--dump-config'])
-const activeNative = (text) => {
-  const lines = text.split(/\r?\n/)
-  let active = 0
-  for (let index = 0; index < lines.length; index += 1) {
-    if (!/name: '@deepseek-ai\/dsh-compaction-(?:basic|tool-result-pruner|image-offload)'/.test(lines[index])) continue
-    const window = lines.slice(index + 1, index + 12).join('\n')
-    if (!/^\s+disabled: true/m.test(window)) active += 1
-  }
-  return active
-}
 const engines = text => (text.match(/name: '@hchenx\/dsh-context-curator\/engine'/g) ?? []).length
+const rootRow = (text, id) => {
+  const lines = text.split(/\r?\n/)
+  const start = lines.findIndex(line => line === `- id: ${id}`)
+  if (start < 0) return ''
+  const next = lines.findIndex((line, index) => index > start && /^- /.test(line))
+  return lines.slice(start, next < 0 ? undefined : next).join('\n')
+}
 
 try {
   run('dsh', ['--profile', profile, '--from-default-profile', 'web', '--dump-config'])
   const patch = path.join(home, 'profiles', profile, 'cordis.patch.yml')
   const original = readFileSync(patch, 'utf8')
   run('dsh', ['plugin', '--profile', profile, 'add', `file:${path.resolve(tarball)}`])
-  run(process.execPath, [path.join(root, 'scripts', 'provision.mjs'), 'attach', '--profile', profile, '--dsh-home', home], false)
-  const attached = dump()
-  if (engines(attached) === 0) throw new Error('attach produced no curator engine')
-  if (activeNative(attached) !== 0) throw new Error('an enabled native context mutator remains after attach')
-  run(process.execPath, [path.join(root, 'scripts', 'provision.mjs'), 'detach', '--profile', profile, '--dsh-home', home], false)
-  if (engines(dump()) !== 0) throw new Error('curator engine remains after detach')
-  if (readFileSync(patch, 'utf8') !== original) throw new Error('detach did not restore the original profile patch')
+  if (readFileSync(patch, 'utf8') !== original) throw new Error('plugin installation edited the manual profile layer')
+  const installed = dump()
+  if (engines(installed) === 0) throw new Error('installation did not insert a curator engine')
+  const curatorRoot = rootRow(installed, 'curator-compaction')
+  if (!curatorRoot.includes('@hchenx/dsh-context-curator/engine') || /^\s+disabled: true/m.test(curatorRoot)) {
+    throw new Error('curator root provider is missing or disabled')
+  }
+  for (const id of ['compaction-basic', 'tool-result-pruner', 'image-offload']) {
+    if (!/^\s+disabled: true/m.test(rootRow(installed, id))) {
+      throw new Error(`root native provider remains enabled: ${id}`)
+    }
+  }
   console.log(JSON.stringify({
     ok: true,
     hostProfile: 'throwaway',
-    curatorEnginesAfterAttach: engines(attached),
-    activeNativeMutatorsAfterAttach: 0,
-    originalLayerRestored: true,
+    automaticInstall: true,
+    curatorEnginesInStaticComposition: engines(installed),
+    rootNativeProvidersDisabled: true,
+    manualProfileLayerUntouched: true,
   }, null, 2))
 } finally {
   rmSync(home, { recursive: true, force: true })

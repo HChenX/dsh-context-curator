@@ -1,8 +1,19 @@
-# The root service only contributes settings and health. Context ownership is a
-# declarative composition decision: a mode that selects the curator engine
-# mounts it as its one compaction provider. Installing this bundle alone never
-# edits mode declarations.
+# Installing and enabling the bundle claims context ownership automatically.
+# Root-level native providers are disabled here; the runtime also binds the
+# nested compaction groups of loaded agent presets after startup.
+- id: compaction-basic
+  name: '@deepseek-ai/dsh-compaction-basic'
+  disabled: true
+- id: tool-result-pruner
+  name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+  disabled: true
+- id: image-offload
+  name: '@deepseek-ai/dsh-compaction-image-offload'
+  disabled: true
 - insert:
     - id: curator-runtime
       name: '@hchenx/dsh-context-curator'
+      config: {}
+    - id: curator-compaction
+      name: '@hchenx/dsh-context-curator/engine'
       config: {}

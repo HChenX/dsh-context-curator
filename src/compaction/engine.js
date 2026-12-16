@@ -18,7 +18,6 @@ import { planClearInputs } from './clear-apply.js'
 import { READ_ONLY_TOOLS, POLL_TOOLS } from '../runtime/config.js'
 import { captureFocusSnapshot, registerFocus } from '../focus/focus.js'
 import { writeFocusSnapshot } from '../focus/focus-store.js'
-import { assertProfileOwnership } from '../runtime/provisioning.js'
 import { neutralizeSummary, summarizeCurator } from './summarize.js'
 import { refreshJournal, workingSet } from '../memory/journal.js'
 import { registerRecallTool } from '../memory/recall-tool.js'
@@ -149,7 +148,6 @@ export class CuratorEngine extends CompactionEngine {
 
   async [Service.init]() {
     if (this.started) return
-    assertProfileOwnership()
     this.started = true
     const owner = typeof this.ctx.get === 'function'
       ? this.ctx.get('compaction')

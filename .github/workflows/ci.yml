@@ -16,6 +16,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22.x
+      - name: Install local dependencies
+        shell: bash
+        run: npm install --no-package-lock --ignore-scripts --no-audit --no-fund
       - name: Install the supported DSH release for contract tests
         shell: bash
         run: |
@@ -27,6 +30,9 @@ jobs:
       - name: Build the installable tarball
         shell: bash
         run: npm run pack
+      - name: Verify automatic installation composition
+        shell: bash
+        run: npm run verify:profile
       - uses: actions/upload-artifact@v4
         with:
           name: context-curator-${{ matrix.os }}

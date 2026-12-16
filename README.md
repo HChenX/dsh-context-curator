@@ -9,12 +9,9 @@ Version `0.7.0`, targeting DSH `0.3.0-rc.2`.
 ```powershell
 npm run pack
 dsh plugin --profile desktop add "file:$PWD\dist\hchenx-dsh-context-curator-0.7.0.tgz"
-node scripts/provision.mjs attach --profile desktop
 ```
 
-Installing only adds settings. **Attach** is what replaces the profile's native compaction provider and independent context mutators with Curator. Attach requires a writable, empty user patch layer. Restart DSH and create a new session after attaching; an already-running session is not switched mid-turn.
-
-Release ownership with `detach`, which restores the original profile patch. Do not use disable or uninstall as a substitute. Do not hand-edit the managed profile layer while attached. The startup drift check can only refuse a changed layer while the plugin is still loaded.
+Installing and enabling the plugin automatically claims context ownership for that profile: the bundle patch disables root-level native context providers, and the runtime binds the compaction groups in loaded presets after startup. No manual profile edit or attach command is needed. Restart DSH or reload the plugin, then create a new session; already-running sessions are not switched mid-turn. Disabling or uninstalling the plugin releases the automatic bindings.
 
 ## Behavior
 
@@ -34,9 +31,9 @@ Memory and focus caches default to `$DSH_HOME/context-curator/{sessions,focus}`;
 
 ## Verification and limits
 
-Run `npm test` for component regressions. `npm run verify:profile` installs a built tarball into a throwaway real DSH profile, checks attach composition and verifies detach restores the original layer.
+Run `npm test` for component regressions. `npm run verify:profile` installs a built tarball into a throwaway real DSH profile and checks that automatic installation inserts the curator without touching the manual profile layer.
 
-Curator does not modify DSH. Capacity uses DSH estimates, not provider-exact wire token counts; concurrent writer protection is a local plugin lease, not host-issued fencing. Ownership cannot be enforced when the host does not load the plugin. This release therefore does not claim the full industrial lifecycle contract. See [docs/DETAIL.md](docs/DETAIL.md) for limitations.
+Curator does not modify DSH. Capacity uses DSH estimates, not provider-exact wire token counts; concurrent writer protection is a local plugin lease, not host-issued fencing. Automatic ownership exists only while the host loads the plugin. Preset binding edits in-memory declarations after startup, so install/reload ordering and host upgrades still need verification. This release does not claim the full industrial lifecycle contract.
 
 ## License
 

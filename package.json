@@ -35,7 +35,6 @@
     "scripts/pack.mjs",
     "scripts/bench.mjs",
     "scripts/memory.mjs",
-    "scripts/provision.mjs",
     "scripts/verify-web.mjs",
     "scripts/verify-profile.mjs",
     "icon.svg",
@@ -43,10 +42,9 @@
   ],
   "scripts": {
     "pack": "node scripts/pack.mjs",
-    "provision": "node scripts/provision.mjs",
     "verify:profile": "node scripts/verify-profile.mjs",
     "verify:web": "node scripts/verify-web.mjs",
-    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/coordinator.test.js test/core.test.js test/engine.test.js test/image-recovery.test.js test/journal.test.js test/lease.test.js test/memory-admin.test.js test/memory-focus.test.js test/provisioning.test.js test/recovery.test.js test/runtime.test.js test/status-tool.test.js test/summarize.test.js",
+    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/coordinator.test.js test/core.test.js test/engine.test.js test/image-recovery.test.js test/journal.test.js test/lease.test.js test/memory-admin.test.js test/memory-focus.test.js test/mode-binding.test.js test/recovery.test.js test/runtime.test.js test/status-tool.test.js test/summarize.test.js",
     "bench": "node scripts/bench.mjs"
   },
   "engines": {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Process-level smoke for an already attached DSH web profile.
- * Verifies persistent composition, boots a real server on a temporary port,
+ * Process-level smoke for a DSH web profile with Curator enabled.
+ * Verifies automatic root composition, boots a real server on a temporary port,
  * fetches the authenticated page, then stops the process tree.
  */
 
@@ -18,7 +18,7 @@ const option = name => {
 const profile = option('--profile')
 const dshHome = option('--dsh-home') ?? process.env.DSH_HOME
 if (!profile) {
-  console.error('Usage: node scripts/verify-web.mjs --profile <attached-profile> [--dsh-home <dir>]')
+  console.error('Usage: node scripts/verify-web.mjs --profile <profile> [--dsh-home <dir>]')
   process.exit(2)
 }
 const env = { ...process.env, ...(dshHome ? { DSH_HOME: path.resolve(dshHome) } : {}) }
@@ -32,23 +32,11 @@ function runDsh(extra) {
 
 function providerInventory(rows) {
   const active = rows.filter(row => row?.disabled !== true)
-  const names = []
-  const visit = value => {
-    if (Array.isArray(value)) for (const child of value) visit(child)
-    else if (value !== null && typeof value === 'object') {
-      if (typeof value.name === 'string') names.push(value.name)
-      if (Array.isArray(value.plugins)) visit(value.plugins)
-      if (Array.isArray(value.config)) visit(value.config)
-    }
-  }
-  for (const row of active) visit(row?.config?.plugins ?? [])
   return {
     activeBasic: active.filter(row => row?.name === '@deepseek-ai/dsh-compaction-basic').length,
     activePruner: active.filter(row => row?.name === '@deepseek-ai/dsh-compaction-tool-result-pruner').length,
     activeImage: active.filter(row => row?.name === '@deepseek-ai/dsh-compaction-image-offload').length,
     activeRootCurator: active.filter(row => row?.name === '@hchenx/dsh-context-curator/engine').length,
-    nestedCurator: names.filter(name => name === '@hchenx/dsh-context-curator/engine').length,
-    nestedBasic: names.filter(name => name === '@deepseek-ai/dsh-compaction-basic').length,
   }
 }
 
@@ -57,8 +45,8 @@ const rows = parseDocument(dump).toJS()
 if (!Array.isArray(rows)) throw new Error('dsh --dump-config did not return a row list')
 const inventory = providerInventory(rows)
 if (inventory.activeBasic !== 0 || inventory.activePruner !== 0 || inventory.activeImage !== 0
-  || inventory.activeRootCurator !== 1 || inventory.nestedCurator < 1 || inventory.nestedBasic !== 0) {
-  throw new Error(`profile is not exclusively curated: ${JSON.stringify(inventory)}. Run provision attach first.`)
+  || inventory.activeRootCurator !== 1) {
+  throw new Error(`profile root composition is not curated: ${JSON.stringify(inventory)}`)
 }
 
 const child = spawn('dsh', ['--profile', profile, '--port', '0', '--no-open'], {

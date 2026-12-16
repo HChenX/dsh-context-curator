@@ -1,29 +1,60 @@
 /**
  * Host-level settings and health service.
  *
- * Context ownership belongs to CuratorEngine, which each mode mounts in place
- * of its compaction provider. This service deliberately knows nothing about
- * another engine and never edits compositions, attaches, wraps, or delegates.
- * A composition that names the curator engine is the durable ownership
- * declaration; there is no process-local takeover step.
+ * Loaded agent presets are bound automatically after service init yields, so
+ * installing and enabling the bundle requires no manual profile edit. The root
+ * bundle patch handles root-level providers, and disposal restores only the
+ * exact in-memory preset edits made here.
  */
 
 import { Service } from '@deepseek-ai/cordis'
 import { resolveConfig } from './config.js'
 import { Config, mergeSettings } from './settings.js'
-import { assertProfileOwnership } from './provisioning.js'
+import { bindLoadedPresets, restoreLoadedPresets } from './mode-binding.js'
 
 export class CuratorRuntime extends Service {
   static Config = Config
+  static inject = ['loader']
 
   constructor(ctx, config = {}) {
     super(ctx, 'curatorRuntime')
-    assertProfileOwnership()
     this.initialConfig = config
     this.defaults = resolveConfig({})
     this.warningKey = ''
     this.health = new Map()
+    this.modeBindings = new Map()
+    this.modeLoader = undefined
+    this.bindTimer = undefined
+    this.bindPromise = undefined
     this.ctx.effect(() => () => this.teardown(), 'context-curator.runtime')
+  }
+
+  async [Service.init]() {
+    const loader = this.ctx.get?.('loader') ?? this.ctx.loader
+    this.modeLoader = loader
+    // The loader is waiting for this init to settle; bind on the next turn.
+    this.bindTimer = setTimeout(() => {
+      this.bindTimer = undefined
+      this.bindPromise = this.bindModes().catch(error => {
+        this.health.set('modes', {
+          bound: [],
+          error: error instanceof Error ? error.message : String(error),
+        })
+      })
+    }, 0)
+  }
+
+  async bindModes() {
+    this.modeBindings = await bindLoadedPresets(this.modeLoader, (event, fields) => {
+      try {
+        this.ctx.logger?.info?.(
+          `[context-curator] ${JSON.stringify({ event, at: new Date().toISOString(), ...fields })}`,
+        )
+      } catch {
+        // Binding diagnostics never alter ownership.
+      }
+    })
+    this.health.set('modes', { bound: [...this.modeBindings.keys()] })
   }
 
   currentConfig() {
@@ -47,6 +78,25 @@ export class CuratorRuntime extends Service {
   }
 
   async teardown() {
+    if (this.bindTimer !== undefined) {
+      clearTimeout(this.bindTimer)
+      this.bindTimer = undefined
+    }
+    try {
+      await this.bindPromise
+    } catch {
+      // A failed bind has no applied declarations to restore.
+    }
+    await restoreLoadedPresets(this.modeLoader, this.modeBindings, (event, fields) => {
+      try {
+        this.ctx.logger?.info?.(
+          `[context-curator] ${JSON.stringify({ event, at: new Date().toISOString(), ...fields })}`,
+        )
+      } catch {
+        // Restore diagnostics are best-effort.
+      }
+    })
+    this.modeBindings.clear()
     this.health.clear()
   }
 }

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Context curator",
-    "description": "Standalone compaction provider with transactional checkpoints, durable memory and focus. Installing only adds settings; explicitly attach it to a profile to replace native compaction.",
+    "description": "A standalone compaction provider with transactional checkpoints, durable memory and focus. Enabling it automatically takes over context compaction for the current profile, with no manual configuration.",
     "detail": "docs/DETAIL.md"
   }
 }

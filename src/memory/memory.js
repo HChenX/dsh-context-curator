@@ -8,7 +8,7 @@
  */
 
 import { SessionSeq } from '@deepseek-ai/dsh-session'
-import { parseArgs } from './evidence.js'
+import { parseArgs } from '../compaction/evidence.js'
 
 export const LEDGER_OPEN = '<context-ledger>'
 export const LEDGER_CLOSE = '</context-ledger>'
@@ -96,10 +96,6 @@ function errorKey(name, args) {
   return `${name}\u0000${canonical(args)}`
 }
 
-function hasNonText(content) {
-  return Array.isArray(content) && content.some(block => block?.type !== 'text')
-}
-
 function fileItem(seq, path, op) {
   return {
     id: `F-${seq}`,
@@ -115,15 +111,27 @@ function fileItem(seq, path, op) {
  * `errorOps` is ordered: a later successful call with the same tool/target
  * removes earlier errors with that key.
  */
-export function collectSpanFacts(session, startSeq, endSeq) {
+export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undefined) {
   const first = Math.max(0, Number(startSeq))
   const last = Math.min(Number(session?.seq ?? 0) - 1, Number(endSeq))
   const calls = new Map()
+  if (pendingCalls !== null && typeof pendingCalls === 'object' && !Array.isArray(pendingCalls)) {
+    for (const [callId, call] of Object.entries(pendingCalls)) {
+      if (typeof callId === 'string' && call !== null && typeof call === 'object') {
+        calls.set(callId, {
+          name: typeof call.name === 'string' ? call.name : 'tool',
+          args: call.args ?? null,
+        })
+      }
+    }
+  }
+  const pending = new Map(calls)
   const result = {
     directives: [],
     errorOps: [],
     files: [],
     todos: null,
+    pendingCalls: {},
   }
 
   const addDirective = (seq, content) => {
@@ -157,7 +165,9 @@ export function collectSpanFacts(session, startSeq, endSeq) {
       })
       return
     }
-    if (hasNonText(content)) return
+    // The tool reported success even when its result carries images or files.
+    // Resolution depends on the original call identity and isError, not on
+    // whether the returned content happens to be plain text.
     result.errorOps.push({ op: 'resolve', key })
     if (args !== null && typeof args.file_path === 'string'
       && (name === 'read' || name === 'edit' || name === 'write')) {
@@ -180,6 +190,7 @@ export function collectSpanFacts(session, startSeq, endSeq) {
         name: typeof event.data?.name === 'string' ? event.data.name : 'tool',
         args: objectArgs(event.data?.arguments),
       })
+      pending.set(event.data?.callId, calls.get(event.data?.callId))
       continue
     }
     if (event.type === 'tool/ptc-dispatch-start') {
@@ -187,6 +198,7 @@ export function collectSpanFacts(session, startSeq, endSeq) {
         name: typeof event.data?.name === 'string' ? event.data.name : 'tool',
         args: objectArgs(event.data?.arguments),
       })
+      pending.set(event.data?.subCallId, calls.get(event.data?.subCallId))
       continue
     }
     if (event.type === 'tool/ptc-dispatch') {
@@ -195,6 +207,7 @@ export function collectSpanFacts(session, startSeq, endSeq) {
         args: objectArgs(event.data?.arguments),
       }
       settle(seq, call.name, call.args, event.data?.isError === true, event.data?.content)
+      pending.delete(event.data?.subCallId)
       continue
     }
     if (event.type === 'tool/result') {
@@ -202,8 +215,10 @@ export function collectSpanFacts(session, startSeq, endSeq) {
       const callId = message?.toolCallId ?? message?.source?.callId
       const call = calls.get(callId) ?? { name: 'tool', args: null }
       settle(seq, call.name, call.args, message?.isError === true, message?.content)
+      pending.delete(callId)
     }
   }
+  result.pendingCalls = Object.fromEntries(pending)
   return result
 }
 

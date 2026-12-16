@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {
   collectSpanFacts,
   extractLedgerFromMessages,
@@ -8,10 +11,11 @@ import {
   missingCoverage,
   projectContent,
   renderLedgerBlock,
-} from '../memory.js'
-import { FOCUS_OPTIONS, focusAnchorText } from '../focus.js'
-import { renderFocus } from '../focus-render.js'
-import { buildEvidence } from '../evidence.js'
+} from '../src/memory/memory.js'
+import { FOCUS_OPTIONS, captureFocusSnapshot, focusAnchorText } from '../src/focus/focus.js'
+import { readFocusSnapshot, writeFocusSnapshot } from '../src/focus/focus-store.js'
+import { renderFocus } from '../src/focus/focus-render.js'
+import { buildEvidence } from '../src/compaction/evidence.js'
 
 class FakeSession {
   constructor(events = []) {
@@ -106,6 +110,28 @@ test('a successful call only resolves the operation with identical arguments', (
   const ledger = mergeLedger(null, facts, { available: false, goal: null })
   assert.equal(ledger.items.filter(item => item.kind === 'error').length, 1)
   assert.match(ledger.items.find(item => item.kind === 'error').text, /ENOENT a\.js/)
+})
+
+test('a successful non-text tool result still resolves the matching earlier error', () => {
+  const session = new FakeSession([
+    call('read', { file_path: 'diagram.png' }, 'r1'),
+    result('cannot decode image', 'r1', true),
+    call('read', { file_path: 'diagram.png' }, 'r2'),
+    {
+      type: 'tool/result',
+      data: {
+        message: {
+          toolCallId: 'r2',
+          isError: false,
+          content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png' } }],
+        },
+      },
+    },
+  ])
+  const facts = collectSpanFacts(session, 0, session.seq - 1)
+  assert.deepEqual(facts.errorOps.map(operation => operation.op), ['error', 'resolve'])
+  const ledger = mergeLedger(null, facts, { available: false, goal: null })
+  assert.equal(ledger.items.some(item => item.kind === 'error'), false)
 })
 
 test('text plus attachment user messages and attachment-only messages retain durable references', () => {
@@ -245,6 +271,60 @@ test('focus keeps failed or pending calls out of committed todos and files', () 
   const committed = focusAnchorText(ctx, agent, FOCUS_OPTIONS)
   assert.match(committed, /real next step/)
   assert.doesNotMatch(committed, /todo_write \(pending\)/)
+})
+
+test('focus never skips an event that could not be read and picks it up later', () => {
+  const session = new FakeSession([
+    call('todo_write', { todos: [{ content: 'recover missing event', status: 'open' }] }, 't1'),
+    result('ok', 't1'),
+  ])
+  const ctx = { get: () => undefined }
+  const agent = { session, id: 'agent' }
+  const original = session.eventAt.bind(session)
+  session.eventAt = seq => seq === 0 ? undefined : original(seq)
+  assert.doesNotMatch(focusAnchorText(ctx, agent, FOCUS_OPTIONS), /recover missing event/)
+  session.eventAt = original
+  assert.match(focusAnchorText(ctx, agent, FOCUS_OPTIONS), /recover missing event/)
+})
+
+test('focus marks a call interrupted at turn end instead of leaving it pending forever', () => {
+  const session = new FakeSession([
+    call('todo_write', { todos: [{ content: 'unfinished after interruption', status: 'open' }] }, 't1'),
+    { type: 'turn/end', data: { turn: 1 } },
+  ])
+  const text = focusAnchorText({ get: () => undefined }, { session, id: 'agent' }, FOCUS_OPTIONS)
+  assert.match(text, /todo_write \(interrupted\)/)
+  assert.doesNotMatch(text, /todo_write \(pending\)/)
+  assert.doesNotMatch(text, /unfinished after interruption/)
+})
+
+test('a cold focus projection resumes from its log-positioned snapshot', () => {
+  const config = { stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-focus-')) }
+  const events = [
+    user('resume without replaying the prefix'),
+    call('read', { file_path: 'kept.js' }, 'r1'),
+    result('ok', 'r1'),
+  ]
+  const original = new FakeSession(events)
+  original.id = 'focus-persist-session'
+  const ctx = { get: () => undefined }
+  focusAnchorText(ctx, { session: original, id: 'agent' }, FOCUS_OPTIONS)
+  const snapshot = captureFocusSnapshot(original)
+  writeFocusSnapshot(config, original, snapshot)
+  assert.equal(readFocusSnapshot(config, original).cursor, 3)
+
+  const resumed = new FakeSession(events)
+  resumed.id = 'focus-persist-session'
+  const text = focusAnchorText(ctx, { session: resumed, id: 'agent' }, FOCUS_OPTIONS, config)
+  assert.match(text, /resume without replaying the prefix/)
+  assert.match(text, /kept\.js/)
+  assert.ok(resumed.reads <= 2, 'restored focus reads only the tail identity, not the whole prefix')
+
+  const changed = new FakeSession([user('different history'), ...events.slice(1, -1), result('different result', 'r1')])
+  changed.id = 'focus-persist-session'
+  const rebuilt = focusAnchorText(ctx, { session: changed, id: 'agent' }, FOCUS_OPTIONS, config)
+  assert.match(rebuilt, /different history/)
+  assert.doesNotMatch(rebuilt, /replaying the prefix/)
 })
 
 test('focus keeps actions committed after the newest checkpoint visible', () => {

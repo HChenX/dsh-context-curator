@@ -2,7 +2,7 @@
 /** Inspect, export or delete private curator memory for closed sessions. */
 
 import { existsSync, readFileSync } from 'node:fs'
-import { deleteSessionMemory, exportSessionMemory, journalFile, listStoredSessions } from '../memory-admin.js'
+import { deleteSessionMemory, exportSessionMemory, journalFile, listStoredSessions } from '../src/memory/memory-admin.js'
 
 function usage() {
   console.log('Usage: node scripts/memory.mjs <command> [options]')

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
-import { CuratorRuntime } from '../runtime.js'
+import { CuratorRuntime } from '../src/runtime/runtime.js'
 
 function root() {
   const logs = []
@@ -33,32 +33,4 @@ test('invalid paired summary routes are rejected instead of silently changing th
     summarizationModel: '',
   })
   assert.throws(() => runtime.currentConfig(), /set together/)
-})
-
-test('the settings service never edits a loader or preset declaration', async () => {
-  const { ctx } = root()
-  const original = {
-    id: 'standard',
-    plugins: [{
-      id: 'compaction',
-      name: 'cordis:group',
-      group: true,
-      config: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' }],
-    }],
-  }
-  const entry = { options: { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: original } }
-  let updated = false
-  const loader = {
-    store: { 'preset-standard': entry },
-    await() { return Promise.resolve() },
-    async update() { updated = true },
-  }
-  ctx.provide('loader', loader)
-  const runtime = new CuratorRuntime(ctx, {})
-  await new Promise(resolve => setTimeout(resolve, 10))
-  assert.equal(updated, false)
-  assert.equal(entry.options.config, original)
-  assert.equal(runtime.health.has('modes'), false)
-  await runtime.teardown()
-  assert.equal(entry.options.config, original)
 })

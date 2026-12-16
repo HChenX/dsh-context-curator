@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { resolveConfig } from '../config.js'
-import { summarizeCurator } from '../summarize.js'
+import { resolveConfig } from '../src/runtime/config.js'
+import { summarizeCurator } from '../src/compaction/summarize.js'
 
 class SummarySession {
   constructor(events = []) {

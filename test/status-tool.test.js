@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { registerStatusTool } from '../status-tool.js'
+import { registerStatusTool } from '../src/runtime/status-tool.js'
 
 test('context_status returns only metadata and marks durable host contract unavailable', async () => {
   let captured

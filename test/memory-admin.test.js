@@ -3,10 +3,11 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { deleteSessionMemory, exportSessionMemory, listStoredSessions } from '../memory-admin.js'
-import { refreshJournal } from '../journal.js'
-import { acquireSessionLease } from '../lease.js'
-import { saveStagingNotes } from '../staging.js'
+import { deleteSessionMemory, exportSessionMemory, listStoredSessions } from '../src/memory/memory-admin.js'
+import { refreshJournal } from '../src/memory/journal.js'
+import { acquireSessionLease } from '../src/runtime/lease.js'
+import { saveStagingNotes } from '../src/compaction/staging.js'
+import { readFocusSnapshot, writeFocusSnapshot } from '../src/focus/focus-store.js'
 
 class Session {
   constructor() {
@@ -36,6 +37,7 @@ test('operator listing, export and deletion never touch a session while its loca
   session.addUser('Keep the private API stable.')
   refreshJournal(ctx, config, { session })
   saveStagingNotes(config, session.id, 'a'.repeat(64), ['private partial note'], 1)
+  writeFocusSnapshot(config, session, { version: 1, cursor: 1, tailDigest: 'x' })
 
   const listed = listStoredSessions(config)
   assert.equal(listed.length, 1)
@@ -56,4 +58,9 @@ test('operator listing, export and deletion never touch a session while its loca
   const removed = deleteSessionMemory(config, session.id)
   assert.deepEqual(removed, { journalDeleted: true, stagesDeleted: 1 })
   assert.deepEqual(listStoredSessions(config), [])
+  const afterDeletion = refreshJournal(ctx, config, { session })
+  assert.equal(afterDeletion.tombstoned, true)
+  assert.equal(afterDeletion.entries.length, 0)
+  assert.deepEqual(listStoredSessions(config), [], 'refresh must not recreate a forgotten journal')
+  assert.equal(readFocusSnapshot(config, session), null)
 })

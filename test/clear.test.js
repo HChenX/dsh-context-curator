@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { planClear, shortPath, stableKey } from '../plan-clear.js'
-import { applyClear } from '../clear-apply.js'
-import { POLL_TOOLS, READ_ONLY_TOOLS } from '../config.js'
+import { planClear, shortPath, stableKey } from '../src/compaction/plan-clear.js'
+import { applyClear } from '../src/compaction/clear-apply.js'
+import { POLL_TOOLS, READ_ONLY_TOOLS } from '../src/runtime/config.js'
 
 const baseResult = {
   callId: 'c',

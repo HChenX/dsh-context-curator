@@ -8,9 +8,11 @@
  */
 
 import { SessionSeq } from '@deepseek-ai/dsh-session'
-import { parseArgs } from './evidence.js'
-import { projectContent } from './memory.js'
+import { createHash } from 'node:crypto'
+import { parseArgs } from '../compaction/evidence.js'
+import { projectContent } from '../memory/memory.js'
 import { actionTarget, clipInstruction, renderFocus } from './focus-render.js'
+import { readFocusSnapshot } from './focus-store.js'
 
 export const FOCUS_OPTIONS = Object.freeze({
   order: 230,
@@ -112,6 +114,11 @@ function settleAction(projection, source, callId, isError) {
   }
 }
 
+function interruptPending(projection) {
+  for (const action of projection.pending.values()) action.status = 'interrupted'
+  projection.pending.clear()
+}
+
 function formatActions(actions) {
   return actions.map(action => {
     const target = action.target.length > 0 ? ` ${action.target}` : ''
@@ -130,10 +137,19 @@ function updateProjection(session) {
   const end = Number(session.seq)
   for (let seq = projection.cursor; seq < end; seq += 1) {
     const event = eventAt(session, seq)
-    if (event === undefined) continue
+    // Never advance past an event that could not be read. It may be available
+    // on the next projection and skipping it would silently lose a directive
+    // or the result that settles a pending tool call.
+    if (event === undefined) break
+    if (event.type === 'turn/end' || event.type === 'session/end-seed') {
+      interruptPending(projection)
+      projection.cursor = seq + 1
+      continue
+    }
     if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
       const text = projectContent(event.data.content)
       if (text.trim().length > 0) projection.lastInstruction = clipInstruction(text)
+      projection.cursor = seq + 1
       continue
     }
     if (event.type === 'tool/ptc-dispatch-start') {
@@ -145,10 +161,12 @@ function updateProjection(session) {
         typeof event.data?.name === 'string' ? event.data.name : 'tool',
         event.data?.arguments,
       )
+      projection.cursor = seq + 1
       continue
     }
     if (event.type === 'tool/ptc-dispatch') {
       settleAction(projection, 'ptc', event.data?.subCallId, event.data?.isError === true)
+      projection.cursor = seq + 1
       continue
     }
     if (event.type === 'tool/call') {
@@ -160,6 +178,7 @@ function updateProjection(session) {
         typeof event.data?.name === 'string' ? event.data.name : 'tool',
         event.data?.arguments,
       )
+      projection.cursor = seq + 1
       continue
     }
     if (event.type === 'tool/result') {
@@ -167,9 +186,71 @@ function updateProjection(session) {
       const callId = message?.toolCallId ?? message?.source?.callId
       settleAction(projection, 'direct', callId, message?.isError === true)
     }
+    projection.cursor = seq + 1
   }
-  projection.cursor = end
   return projection
+}
+
+function tailDigest(session, cursor) {
+  if (cursor === 0) return createHash('sha256').update('empty').digest('hex')
+  const event = eventAt(session, cursor - 1)
+  if (event === undefined) return null
+  try {
+    return createHash('sha256').update(JSON.stringify({
+      seq: event.seq,
+      type: event.type,
+      data: event.data,
+    })).digest('hex')
+  } catch {
+    return null
+  }
+}
+
+/** Serialisable, log-positioned cache of the focus projection. */
+export function captureFocusSnapshot(session) {
+  const projection = updateProjection(session)
+  const digest = tailDigest(session, projection.cursor)
+  if (digest === null) return null
+  return {
+    version: 1,
+    cursor: projection.cursor,
+    tailDigest: digest,
+    recentActions: projection.recentActions,
+    pending: [...projection.pending.entries()].map(([key, action]) => ({ key, action })),
+    files: projection.files,
+    todos: projection.todos,
+    lastInstruction: projection.lastInstruction,
+  }
+}
+
+/** Install a snapshot only when it still names the same committed log point. */
+export function restoreFocusSnapshot(session, snapshot) {
+  if (snapshot === null || typeof snapshot !== 'object' || snapshot.version !== 1) return false
+  const cursor = snapshot.cursor
+  if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > Number(session.seq)) return false
+  if (snapshot.tailDigest !== tailDigest(session, cursor)) return false
+  if (!Array.isArray(snapshot.recentActions) || !Array.isArray(snapshot.pending)
+    || !Array.isArray(snapshot.files)) return false
+  const pending = new Map()
+  for (const entry of snapshot.pending) {
+    if (entry === null || typeof entry !== 'object' || typeof entry.key !== 'string'
+      || entry.action === null || typeof entry.action !== 'object') return false
+    pending.set(entry.key, entry.action)
+  }
+  const recentActions = snapshot.recentActions.map(action => {
+    if (action === null || typeof action !== 'object') return action
+    const key = pendingKey(action.source, action.callId)
+    return pending.get(key) ?? action
+  })
+  PROJECTIONS.set(session, {
+    cursor,
+    recentActions,
+    pending,
+    files: snapshot.files,
+    todos: snapshot.todos ?? null,
+    lastInstruction: snapshot.lastInstruction ?? null,
+  })
+  return true
 }
 
 function currentState(ctx, agent, projection, options) {
@@ -203,9 +284,17 @@ function currentState(ctx, agent, projection, options) {
  * Return the focus text for the current committed state. `asOf` names the
  * newest event folded into the log-derived fields.
  */
-export function focusAnchorText(ctx, agent, options) {
+export function focusAnchorText(ctx, agent, options, config = undefined) {
   const session = agent?.session
   if (!session) return ''
+  if (!PROJECTIONS.has(session) && config !== undefined) {
+    try {
+      const snapshot = readFocusSnapshot(config, session)
+      if (snapshot !== null) restoreFocusSnapshot(session, snapshot)
+    } catch {
+      // A cache miss or unreadable cache falls back to committed log replay.
+    }
+  }
   const projection = updateProjection(session)
   const state = currentState(ctx, agent, projection, options)
   return renderFocus(state, options.maxChars)
@@ -234,7 +323,7 @@ export function registerFocus(ctx, configOrProvider, accept = () => true) {
           if (!agent?.session || accept(agent) === false) return ''
           const current = read()
           if (!current.focus.enabled) return ''
-          return focusAnchorText(ctx, agent, FOCUS_OPTIONS)
+          return focusAnchorText(ctx, agent, FOCUS_OPTIONS, current)
         } catch {
           return ''
         }

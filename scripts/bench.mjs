@@ -10,8 +10,8 @@
  * structured decision lines emitted by the engine.
  */
 import { readFileSync } from 'node:fs'
-import { resolveConfig } from '../config.js'
-import { resolvePolicy, selectRange } from '../policy.js'
+import { resolveConfig } from '../src/runtime/config.js'
+import { resolvePolicy, selectRange } from '../src/compaction/policy.js'
 
 const WINDOWS = [128_000, 256_000, 1_000_000, 2_000_000]
 const STEPS = 400

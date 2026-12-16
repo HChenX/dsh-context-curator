@@ -85,6 +85,9 @@ window.__ModuleLoader__.load({
       'resetField': 'Clear the {field} override',
       'resetAll': 'Reset all',
       'resetAllDone': 'All overrides cleared; fields return to schema defaults.',
+      'saveRoute': 'Save route',
+      'clearRoute': 'Clear route',
+      'routeSaved': 'Summary route saved as one atomic pair.',
       'exportJson': 'Export JSON',
       'exportDone': 'Settings exported as JSON.',
       'exportFallback': 'JSON is in the import box; copy it from there.',
@@ -141,6 +144,9 @@ window.__ModuleLoader__.load({
       'resetField': '清除「{field}」的覆盖值',
       'resetAll': '重置全部',
       'resetAllDone': '已清除全部覆盖值，字段恢复为默认设置。',
+      'saveRoute': '保存摘要路由',
+      'clearRoute': '清除摘要路由',
+      'routeSaved': '摘要提供者与模型已作为一对原子保存。',
       'exportJson': '导出 JSON',
       'exportDone': '设置已导出为 JSON。',
       'exportFallback': 'JSON 已放入导入框，可从那里复制保存。',
@@ -494,6 +500,58 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /**
+     * Provider and model form one domain value. Editing them independently
+     * could never save a route from an initially empty pair, because the first
+     * field alone is invalid. Draft both here and commit one atomic mutation.
+     */
+    function SummaryRouteField({ provider, model, disabled, t, onSave, onClear }) {
+      const [draftProvider, setDraftProvider] = React.useState(provider)
+      const [draftModel, setDraftModel] = React.useState(model)
+      React.useEffect(() => {
+        setDraftProvider(provider)
+        setDraftModel(model)
+      }, [provider, model])
+      const normalizedProvider = draftProvider.trim()
+      const normalizedModel = draftModel.trim()
+      const dirty = normalizedProvider !== provider || normalizedModel !== model
+      const overLength = normalizedProvider.length > 120 || normalizedModel.length > 120
+      const labelProvider = t('field.summarizationProvider.label')
+      const labelModel = t('field.summarizationModel.label')
+      return h('div', { 'data-field': 'summaryRoute', style: styles.row },
+        h('div', { style: styles.text },
+          h('label', { htmlFor: 'curator-field-summarizationProvider', style: styles.label }, labelProvider),
+          h('span', { style: styles.hint }, t('field.summarizationProvider.hint')),
+          h('label', { htmlFor: 'curator-field-summarizationModel', style: { ...styles.label, marginTop: 10 } }, labelModel),
+          h('span', { style: styles.hint }, t('field.summarizationModel.hint'))),
+        h('div', { style: styles.control },
+          h('input', {
+            id: 'curator-field-summarizationProvider',
+            type: 'text', value: draftProvider, maxLength: 120, disabled, spellCheck: false, autoComplete: 'off',
+            'aria-label': labelProvider, style: styles.input,
+            onChange: event => setDraftProvider(event.target.value),
+          }),
+          h('input', {
+            id: 'curator-field-summarizationModel',
+            type: 'text', value: draftModel, maxLength: 120, disabled, spellCheck: false, autoComplete: 'off',
+            'aria-label': labelModel, style: { ...styles.input, marginTop: 6 },
+            onChange: event => setDraftModel(event.target.value),
+          }),
+          h('div', { style: { display: 'flex', gap: 8, marginTop: 8 } },
+            h('button', {
+              type: 'button',
+              disabled: disabled || !dirty || overLength,
+              style: styles.action,
+              onClick: () => onSave(normalizedProvider, normalizedModel),
+            }, t('saveRoute')),
+            h('button', {
+              type: 'button',
+              disabled: disabled || (provider.length === 0 && model.length === 0),
+              style: styles.reset,
+              onClick: onClear,
+            }, t('clearRoute')))))
+    }
+
     function SelectField({ value, disabled, options, id, label, describedBy, invalid, t, onCommit }) {
       return h('select', {
         id,
@@ -697,6 +755,25 @@ window.__ModuleLoader__.load({
         if (current === null || current.title !== item.section) {
           current = { title: item.section, rows: [] }
           sections.push(current)
+        }
+        if (item.key === 'summarizationModel') continue
+        if (item.key === 'summarizationProvider') {
+          current.rows.push(h(SummaryRouteField, {
+            key: 'summaryRoute',
+            provider: typeof value.summarizationProvider === 'string' ? value.summarizationProvider : '',
+            model: typeof value.summarizationModel === 'string' ? value.summarizationModel : '',
+            disabled,
+            t,
+            onSave: (provider, model) => applyBatch([
+              { op: 'set', field: 'summarizationProvider', value: provider },
+              { op: 'set', field: 'summarizationModel', value: model },
+            ], t('routeSaved')),
+            onClear: () => applyBatch([
+              { op: 'set', field: 'summarizationProvider', value: '' },
+              { op: 'set', field: 'summarizationModel', value: '' },
+            ], t('routeSaved')),
+          }))
+          continue
         }
         const label = t(item.labelKey)
         const hint = item.hintKey === undefined ? undefined : t(item.hintKey)

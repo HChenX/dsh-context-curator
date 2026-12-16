@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { acquireSessionLease } from '../lease.js'
+import { acquireSessionLease } from '../src/runtime/lease.js'
 
 test('one session has one filesystem writer lease across serializer instances', async () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-lease-'))

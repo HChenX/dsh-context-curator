@@ -11,7 +11,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { journalDirectory } from './journal.js'
+import { journalDirectory } from '../memory/journal.js'
 
 const VERSION = 1
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000

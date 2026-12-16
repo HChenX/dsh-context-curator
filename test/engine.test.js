@@ -1,12 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Context, Service } from '@deepseek-ai/cordis'
-import { mkdtempSync } from 'node:fs'
+import { CompactionEngine } from '@deepseek-ai/dsh-compaction'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { CuratorEngine } from '../engine.js'
-import { SessionSerializer } from '../coordinator.js'
-import { resolveConfig } from '../config.js'
+import { CuratorEngine } from '../src/compaction/engine.js'
+import * as packageRoot from '../src/index.js'
+import { SessionSerializer } from '../src/compaction/coordinator.js'
+import { resolveConfig } from '../src/runtime/config.js'
 
 class EngineSession {
   constructor(totalTokens = 600) {
@@ -106,6 +108,15 @@ function engineFor(session, { failPressure = false } = {}) {
 
 const signal = new AbortController().signal
 
+test('the package exports the runtime and a CompactionEngine provider', () => {
+  assert.equal(packageRoot.default, packageRoot.CuratorRuntime)
+  assert.equal(packageRoot.CuratorEngine, CuratorEngine)
+  assert.equal(Object.getPrototypeOf(CuratorEngine), CompactionEngine)
+  for (const method of ['compactIfNeeded', 'compactNow', 'compactRegion']) {
+    assert.equal(typeof CuratorEngine.prototype[method], 'function')
+  }
+})
+
 test('backoff is consulted only when the current request actually needs curation', async () => {
   const session = new EngineSession(90)
   const engine = engineFor(session)
@@ -148,6 +159,39 @@ test('an already-cancelled pressure attempt records no failure backoff', async (
     error => error.message === 'user cancelled',
   )
   assert.equal(engine.failureBackoff.has(session), false)
+})
+
+test('a false host flush is an uncertain durable commit, not success', async () => {
+  const session = new EngineSession(10)
+  const engine = engineFor(session)
+  engine.ctx.sessions = { async flush() { return false } }
+  await assert.rejects(
+    engine.committedFlush(session)(),
+    error => error.code === 'CURATION_PERSISTENCE_UNCERTAIN',
+  )
+  assert.equal(engine.unsettledCommits.has(session), true)
+})
+
+test('a live durable lock is not closed without proving ownership', async () => {
+  const session = new EngineSession(10)
+  session.events.push({ seq: 1, type: 'compaction/start', data: { compactionId: 'other-writer', turn: 1 } })
+  session.seq = 2
+  session.append = undefined
+  const engine = engineFor(session)
+  await assert.rejects(engine.prepareSession(session), error => error.code === 'CURATION_BUSY')
+  assert.equal(session.eventAt(1).type, 'compaction/start')
+  assert.equal(session.events.some(event => event.type === 'compaction/end'), false)
+})
+
+test('admission includes the messages prepared for the pending step', async () => {
+  const session = new EngineSession(600)
+  const engine = engineFor(session)
+  const safe = await engine.withinAdmission(session, session.requestHeader(), signal, 300)
+  assert.equal(safe.total, 900)
+  assert.equal(safe.safe, true)
+  const unsafe = await engine.withinAdmission(session, session.requestHeader(), signal, 400)
+  assert.equal(unsafe.total, 1_000)
+  assert.equal(unsafe.safe, false)
 })
 
 test('service initialization accepts the reactive Cordis accessor for its own engine', async () => {
@@ -198,13 +242,29 @@ test('the registered pre-step hook enters through the real Cordis waterfall belo
     session.toolHistory = () => []
     session.deriveEventMessage = () => null
     const agent = { session, options: {} }
+    let downstreamCalls = 0
     const decision = await ctx.waterfall('agent/pre-step', {
       agent,
       messages: [],
       signal,
       modelSelection: { provider: 'p', model: 'm' },
-    }, () => Promise.resolve({ kind: 'enter', messages: [] }))
+    }, () => {
+      downstreamCalls += 1
+      return Promise.resolve({ kind: 'enter', messages: [] })
+    })
     assert.deepEqual(decision, { kind: 'enter', messages: [] })
+    assert.equal(downstreamCalls, 1)
+    session.totalTokens = 900
+    await assert.rejects(ctx.waterfall('agent/pre-step', {
+      agent,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'pending '.repeat(400) }] }],
+      signal,
+      modelSelection: { provider: 'p', model: 'm' },
+    }, () => {
+      downstreamCalls += 1
+      return Promise.resolve({ kind: 'enter', messages: [] })
+    }), /no safe balanced range/)
+    assert.equal(downstreamCalls, 1, 'downstream pre-step hooks do not run before failed curation')
   } finally {
     await engine.cleanup()
   }
@@ -319,6 +379,53 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
   } finally {
     await engine.cleanup()
   }
+})
+
+test('emergency summarization reports an unavailable memory store instead of wedging', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-memory-outage-'))
+  const notDirectory = path.join(root, 'state-file')
+  writeFileSync(notDirectory, 'not a directory')
+  const session = new CompactionSession()
+  const estimate = (message) => {
+    const text = Array.isArray(message?.content)
+      ? message.content.map(block => block.text ?? '').join('')
+      : ''
+    return Math.ceil(text.length / 4) + 5
+  }
+  const ctx = {
+    get() { return undefined },
+    tokenMeter: { estimateMessage: estimate },
+    llm: {
+      async resolveModelInfo() { return { context: { contextWindow: 20_000 }, defaultMaxTokens: 0 } },
+      async *stream() {
+        yield { type: 'text-delta', index: 0, text: 'emergency checkpoint' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+  const engine = Object.create(CuratorEngine.prototype)
+  engine.initialConfig = {
+    stateDir: notDirectory,
+    memory: { enabled: true },
+    focus: { enabled: false },
+    summarizationProvider: '',
+    summarizationModel: '',
+  }
+  engine.defaults = resolveConfig({})
+  engine.ctx = ctx
+  engine.summaryBudgets = new WeakMap()
+  engine.modelInfo = new Map()
+  engine.log = () => {}
+  const input = {
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Keep the critical constraint verbatim in mind.' }] }],
+  }
+  await assert.rejects(
+    engine.summarizeRegion(input, { session, options: {} }, signal),
+    error => ['ENOTDIR', 'EEXIST', 'EACCES', 'EPERM'].includes(error?.code),
+  )
+  const result = await engine.summarizeRegion(input, { session, options: {} }, signal, undefined, true)
+  assert.match(result.summary.map(block => block.text).join('\n'), /context-memory-unavailable/)
+  assert.match(result.summary.map(block => block.text).join('\n'), /Do not assume omitted standing instructions/)
 })
 
 test('direct engine rows honor nested internal settings and flat overrides together', () => {

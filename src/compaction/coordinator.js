@@ -38,10 +38,20 @@ export class SessionSerializer {
     const previous = this.queues.get(session) ?? Promise.resolve()
     const next = previous.catch(() => {}).then(async () => {
       const lease = this.acquire === null ? null : await this.acquire(session)
+      let failed = false
       try {
         return await task()
+      } catch (error) {
+        failed = true
+        throw error
       } finally {
-        await lease?.release?.()
+        try {
+          await lease?.release?.()
+        } catch (error) {
+          // A cleanup failure on an otherwise successful task must not be
+          // hidden. When the task itself failed, preserve its original cause.
+          if (!failed) throw error
+        }
       }
     })
     this.queues.set(session, next)
@@ -144,6 +154,48 @@ export function recoverCompactionState(session) {
   return { compactionId, committed: replaced }
 }
 
+/**
+ * Return the already-landed manual checkpoint for one command id. DSH command
+ * retries and transport retries can reuse the id; summarizing the same range
+ * again after a successful commit would replace the checkpoint needlessly.
+ */
+export function committedForCommand(session, sourceCommandId) {
+  if (typeof sourceCommandId !== 'string' || sourceCommandId.length === 0) return null
+  for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
+    const end = eventAt(session, seq)
+    if (end?.type !== 'compaction/end' || end.data?.error !== undefined
+      || end.data?.sourceCommandId !== sourceCommandId) continue
+    const compactionId = end.data?.compactionId
+    let startSeq
+    let summary
+    let summarySeq
+    for (let earlier = seq - 1; earlier >= 0; earlier -= 1) {
+      const event = eventAt(session, earlier)
+      if (event?.data?.compactionId !== compactionId) continue
+      if (event.type === 'compaction/summary') {
+        summary = event.data
+        summarySeq = event.seq
+      } else if (event.type === 'compaction/start') {
+        startSeq = event.seq
+        break
+      }
+    }
+    if (startSeq === undefined || summary === undefined || summarySeq === undefined) continue
+    return {
+      compactionId,
+      sourceCommandId,
+      startSeq,
+      summarySeq,
+      endSeq: end.seq,
+      summary: summary.summary,
+      shadowedRange: summary.shadowedRange,
+      shadowedSeqs: summary.shadowedSeqs,
+      shadowedTokenCount: summary.shadowedTokenCount,
+    }
+  }
+  return null
+}
+
 function validateRegion(session, start, end) {
   const nodes = session.surface.nodes
   const startIdx = nodes.indexOf(start)
@@ -196,6 +248,21 @@ function errorText(error) {
   return String(error)
 }
 
+function onlyImageRepricing(session, prepared, measured) {
+  if (measured.length !== prepared.selectedNodes.length) return false
+  if (measured.some((node, index) => node.seq !== prepared.selectedNodes[index].seq)) return false
+  let sawOffload = false
+  for (let seq = prepared.eventSeq; seq < Number(session.seq); seq += 1) {
+    const event = session.eventAt(SessionSeq(seq))
+    if (event?.type === 'image/offload') {
+      sawOffload = true
+      continue
+    }
+    return false
+  }
+  return sawOffload
+}
+
 function assertStable(session, prepared, meter, header) {
   const current = validateRegion(session, prepared.start, prepared.end)
   if (!isDeepStrictEqual(current.shadowedSeqs, prepared.shadowedSeqs)) {
@@ -203,9 +270,17 @@ function assertStable(session, prepared, meter, header) {
   }
   const measurement = meter.measure(session, header)
   const measured = measurement.nodes.slice(current.startIdx, current.endIdx + 1)
-  if (!isDeepStrictEqual(measured, prepared.selectedNodes)) {
+  if (isDeepStrictEqual(measured, prepared.selectedNodes)) return
+  // An image offload changes only the projection's price for an unchanged
+  // surface node. The summarizer already re-derived and retried its input, so
+  // accept exactly that repricing and update the shrink-guard baseline. Any
+  // other surface or token change remains a conflict and must be replanned.
+  if (!onlyImageRepricing(session, prepared, measured)) {
     throw new SurfaceChangedError('the selected span was repriced or rewritten during summarization')
   }
+  prepared.selectedNodes = measured
+  prepared.shadowedRouteTokenCount = measured.reduce((sum, node) => sum + node.tokens, 0)
+  prepared.shadowedTokenCount = measured.reduce((sum, node) => sum + node.heuristicTokens, 0)
 }
 
 /**
@@ -266,6 +341,7 @@ export async function compactRangeDurable(options) {
       start,
       end,
       selectedNodes,
+      eventSeq: Number(session.seq),
       shadowedRouteTokenCount: selectedNodes.reduce((sum, node) => sum + node.tokens, 0),
       shadowedTokenCount: selectedNodes.reduce((sum, node) => sum + node.heuristicTokens, 0),
     }

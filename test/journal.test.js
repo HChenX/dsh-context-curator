@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { readJournal, recallEntries, renderRecall, refreshJournal, workingSet } from '../journal.js'
+import { readJournal, recallEntries, renderRecall, refreshJournal, workingSet } from '../src/memory/journal.js'
 
 class FactsSession {
   constructor() {
@@ -119,6 +119,19 @@ test('an essential todo that cannot fit is reported rather than silently omitted
   assert.equal(fit.mandatoryOverflow, 'T-1')
 })
 
+test('an omitted essential fact leaves a recall pointer instead of blocking compression', () => {
+  const journal = {
+    entries: [{
+      id: 'T-2', kind: 'todo', status: 'active', text: `Finish audit ${'x'.repeat(5000)}`,
+      protected: true, sourceSeq: 1, revision: 1,
+    }],
+  }
+  const fit = workingSet(ctx, journal, 120)
+  assert.equal(fit.mandatoryOverflow, 'T-2')
+  assert.match(fit.block, /context_recall T-2/)
+  assert.ok(fit.tokens <= 120)
+})
+
 test('recall pages results and renders the continuation offset', () => {
   const entries = Array.from({ length: 5 }, (_, index) => ({
     id: `U-${index}`, kind: 'directive', status: 'active', text: `common fact ${index}`,
@@ -130,7 +143,7 @@ test('recall pages results and renders the continuation offset', () => {
   assert.match(renderRecall(page), /offset 4/)
 })
 
-test('archive retention is configurable, bounded and explicit when old archived facts expire', () => {
+test('a long conversation never archives or expires protected user directives', () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-retention-'))
   const session = new FactsSession()
   for (let index = 0; index < 5; index += 1) session.addUser(`Instruction number ${index}`)
@@ -138,10 +151,48 @@ test('archive retention is configurable, bounded and explicit when old archived 
     stateDir,
     memory: { enabled: true, maxActiveDirectives: 2, maxArchived: 2 },
   }, { session })
-  assert.equal(journal.entries.filter(item => item.status === 'active').length, 2)
-  assert.equal(journal.entries.filter(item => item.status === 'archived').length, 2)
-  assert.equal(journal.retention.forgotten, 1)
-  assert.match(renderRecall(recallEntries(journal, {})), /1 older archived fact\(s\) expired/)
+  assert.equal(journal.entries.filter(item => item.status === 'active').length, 5)
+  assert.equal(journal.entries.filter(item => item.status === 'archived').length, 0)
+  assert.equal(journal.retention.forgotten, 0)
+  assert.match(recallEntries(journal, { query: 'Instruction number 0' }).items[0].text, /Instruction number 0/)
   const stored = readJournal({ stateDir, memory: { enabled: true } }, session)
-  assert.equal(stored.retention.forgotten, 1)
+  assert.equal(stored.entries.length, 5)
+})
+
+test('a damaged journal is quarantined and rebuilt from committed log facts', () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-corrupt-'))
+  const session = new FactsSession()
+  session.addUser('Never delete the deployment audit log.')
+  const first = refreshJournal(ctx, { stateDir }, { session })
+  assert.equal(first.entries.length, 1)
+  const files = readdirSync(path.join(stateDir, 'sessions')).filter(name => name.endsWith('.json'))
+  writeFileSync(path.join(stateDir, 'sessions', files[0]), '{"version":1,"entries":[', 'utf8')
+  const repaired = refreshJournal(ctx, { stateDir }, { session })
+  assert.match(repaired.recovered.reason, /invalid-json/)
+  assert.equal(repaired.recovered.from.endsWith('.bak'), true)
+  assert.equal(repaired.entries.some(item => item.text.includes('deployment audit log')), true)
+})
+
+test('a tool call and its result can be paired across two journal refreshes', () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-pending-'))
+  const session = new FactsSession()
+  const args = JSON.stringify({ file_path: 'shared.txt' })
+  session.events.push({ seq: 0, type: 'tool/call', data: { callId: 'c1', name: 'read', arguments: args } })
+  const waiting = refreshJournal(ctx, { stateDir }, { session })
+  assert.equal(waiting.pendingCalls.c1.name, 'read')
+  session.events.push({
+    seq: 1,
+    type: 'tool/result',
+    data: { message: { toolCallId: 'c1', isError: true, content: [{ type: 'text', text: 'temporarily unavailable' }] } },
+  })
+  const failed = refreshJournal(ctx, { stateDir }, { session })
+  assert.equal(failed.entries.find(item => item.kind === 'error').status, 'active')
+  assert.equal(failed.entries.find(item => item.kind === 'error').key, `read\u0000${args}`)
+  assert.deepEqual(failed.pendingCalls, {})
+  session.events.push(
+    { seq: 2, type: 'tool/call', data: { callId: 'c2', name: 'read', arguments: args } },
+    { seq: 3, type: 'tool/result', data: { message: { toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'ok' }] } } },
+  )
+  const resolved = refreshJournal(ctx, { stateDir }, { session })
+  assert.equal(resolved.entries.find(item => item.kind === 'error').status, 'archived')
 })

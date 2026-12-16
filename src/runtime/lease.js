@@ -12,7 +12,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { journalDirectory } from './journal.js'
+import { journalDirectory } from '../memory/journal.js'
 
 const GATE_WAIT_MS = 15_000
 const ORPHAN_GRACE_MS = 5_000
@@ -151,15 +151,16 @@ export async function acquireSessionLease(config, session) {
           directory,
           async release() {
             if (released) return
-            released = true
             await withGate(directory, () => {
-              try {
-                if (readOwner(directory)?.token !== token) return
-                rmSync(directory, { recursive: true, force: true })
-              } catch {
-                // The owner metadata remains this process. Recovery is safe
-                // only after the process exits; never steal a live lease.
+              if (readOwner(directory)?.token !== token) {
+                released = true
+                return
               }
+              // Report a failed release instead of claiming success while the
+              // live-owner marker is still on disk. The caller may safely
+              // retry; recovery still never steals a live owner merely by age.
+              rmSync(directory, { recursive: true, force: true })
+              released = true
             })
           },
         }

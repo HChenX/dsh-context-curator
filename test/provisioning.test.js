@@ -1,14 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  assertProfileOwnership,
   buildProvisionedPatch,
   detachProfile,
   inspectProfile,
   provisionProfile,
-} from '../provisioning.js'
+} from '../src/runtime/provisioning.js'
 
 const defaultConfig = [
   '- id: compaction-basic',
@@ -65,19 +66,37 @@ test('attach records an exact hash, refuses user edits on detach and restores th
   assert.throws(() => provisionProfile(directory, defaultConfig), /already attached/)
 
   const patchFile = path.join(directory, 'cordis.patch.yml')
+  assert.equal(existsSync(path.join(directory, '.curator-provision.lock')), false)
   const managed = readFileSync(patchFile, 'utf8')
   writeFileSync(patchFile, `${managed}\n# user edit\n`)
+  assert.throws(() => assertProfileOwnership(directory), error => error.code === 'PROFILE_OWNERSHIP_DRIFT')
   assert.throws(() => detachProfile(directory), /was edited after attach/)
   writeFileSync(patchFile, managed)
   assert.deepEqual(detachProfile(directory), { patchFile, restored: true })
   assert.equal(readFileSync(patchFile, 'utf8'), original)
+  assert.doesNotThrow(() => assertProfileOwnership(directory))
   assert.equal(inspectProfile(directory).attached, false)
   assert.equal(provisionProfile(directory, defaultConfig).presets[0], 'preset-demo')
   assert.equal(detachProfile(directory).restored, true)
+  assert.equal(existsSync(path.join(directory, '.curator-provision.lock')), false)
 })
 
 test('attach refuses to overwrite a pre-existing active profile patch', () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'curator-profile-manual-'))
   writeFileSync(path.join(directory, 'cordis.patch.yml'), '- id: logger\n  disabled: true\n')
   assert.throws(() => provisionProfile(directory, defaultConfig), /already has active entries/)
+})
+
+test('a lock left by a dead attach process is recovered without touching a live lock', () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'curator-profile-lock-'))
+  writeFileSync(path.join(directory, 'cordis.patch.yml'), '[]\n')
+  const lock = path.join(directory, '.curator-provision.lock')
+  writeFileSync(lock, JSON.stringify({ token: 'dead-owner', pid: 2_147_483_647, at: Date.now() }))
+  assert.equal(provisionProfile(directory, defaultConfig).presets[0], 'preset-demo')
+  assert.equal(existsSync(lock), false)
+})
+
+test('ownership verification is a no-op when the plugin was never attached', () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'curator-profile-unmanaged-'))
+  assert.doesNotThrow(() => assertProfileOwnership(directory))
 })

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Context curator",
-    "description": "Standalone compaction provider with durable checkpoint recovery and truthful memory and focus. Requires an explicitly curated composition; installing alone does not replace native compaction.",
+    "description": "Standalone compaction provider with transactional checkpoints, durable memory and focus. Installing only adds settings; explicitly attach it to a profile to replace native compaction.",
     "detail": "docs/DETAIL.md"
   }
 }

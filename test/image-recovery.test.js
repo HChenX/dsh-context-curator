@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { imageOffloadProjection, offloadMessageImages, offloadOldestImages } from '../image-recovery.js'
+import { imageOffloadProjection, offloadMessageImages, offloadOldestImages } from '../src/compaction/image-recovery.js'
 
 class ImageSession {
   constructor() {

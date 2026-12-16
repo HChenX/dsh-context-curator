@@ -15,7 +15,6 @@ import { collectSpanFacts, currentGoal, extractLedgerFromMessages, renderLedgerB
 
 const JOURNAL_VERSION = 1
 const PRIORITY = { goal: 0, directive: 1, todo: 2, error: 3, file: 4 }
-const MAX_ACTIVE_DIRECTIVES = 64
 const RESIDENT_QUOTA = { goal: 4, directive: 12, todo: 40, error: 20, file: 20 }
 const RESIDENT_CHARS = { goal: 800, directive: 1200, todo: 800, error: 800, file: 400 }
 
@@ -51,6 +50,11 @@ function journalPath(config, session) {
   return path.join(journalDirectory(config), `${digest(id)}.json`)
 }
 
+export function journalTombstone(config, session) {
+  const id = String(session.id ?? session.sessionId ?? 'session')
+  return path.join(journalDirectory(config), `${digest(id)}.tombstone`)
+}
+
 export function journalFile(config, session) {
   return journalPath(config, session)
 }
@@ -61,21 +65,48 @@ export function emptyJournal(sessionId) {
     sessionId,
     updatedAt: new Date().toISOString(),
     cursor: 0,
+    pendingCalls: {},
     entries: [],
   }
 }
 
 export function readJournal(config, session) {
   const file = journalPath(config, session)
+  if (existsSync(journalTombstone(config, session))) {
+    return { ...emptyJournal(session.id), tombstoned: true }
+  }
   try {
     if (!existsSync(file)) return emptyJournal(session.id)
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    if (parsed?.version !== JOURNAL_VERSION || !Array.isArray(parsed.entries)) {
+    if (parsed?.version !== JOURNAL_VERSION) {
       throw new Error(`unsupported memory journal at ${file}`)
+    }
+    const valid = Array.isArray(parsed.entries) && parsed.entries.every(item => (
+      item !== null && typeof item === 'object'
+      && typeof item.id === 'string' && typeof item.kind === 'string'
+      && typeof item.text === 'string'
+      && (item.status === 'active' || item.status === 'archived')
+    ))
+    if (!valid) {
+      const error = new Error(`invalid memory journal entries at ${file}`)
+      error.code = 'JOURNAL_CORRUPT'
+      throw error
     }
     return parsed
   } catch (error) {
-    if (error instanceof SyntaxError) throw new Error(`context-curator: memory journal is corrupt: ${file}`)
+    if (error instanceof SyntaxError || error?.code === 'JOURNAL_CORRUPT') {
+      // A damaged v1 JSON snapshot can be rebuilt from the append-only session
+      // log. Preserve the original bytes for diagnosis rather than silently
+      // resetting them; failures to quarantine still block writes explicitly.
+      const quarantine = `${file}.corrupt-${Date.now()}-${randomUUID().slice(0, 8)}.bak`
+      renameSync(file, quarantine)
+      const rebuilt = emptyJournal(session.id)
+      rebuilt.recovered = {
+        from: quarantine,
+        reason: error instanceof SyntaxError ? 'invalid-json' : 'invalid-entries',
+      }
+      return rebuilt
+    }
     throw error
   }
 }
@@ -93,6 +124,14 @@ function writeJournal(config, session, journal) {
       closeSync(descriptor)
     }
     renameSync(temporary, file)
+    try {
+      const directory = openSync(path.dirname(file), 'r')
+      try { fsyncSync(directory) } finally { closeSync(directory) }
+    } catch (error) {
+      // Windows has no directory fsync. On platforms that support it, other
+      // failures must not be reported as a durable rename.
+      if (!['EPERM', 'EISDIR', 'EINVAL', 'ENOTSUP', 'EACCES'].includes(error?.code)) throw error
+    }
   } finally {
     try {
       if (existsSync(temporary)) rmSync(temporary, { force: true })
@@ -135,14 +174,14 @@ function archiveMissing(entries, kind, keep) {
  */
 export function ingestJournal(previous, ctx, agent, limits = {}) {
   const journal = structuredClone(previous)
-  const maxActiveDirectives = limits.maxActiveDirectives ?? MAX_ACTIVE_DIRECTIVES
   const maxArchived = limits.maxArchived ?? 2_000
   const session = agent.session
   const sessionSeq = Number(session.seq)
   const cursor = Number.isSafeInteger(journal.cursor) && journal.cursor >= 0 && journal.cursor <= sessionSeq
     ? journal.cursor
     : 0
-  const facts = collectSpanFacts(session, cursor, sessionSeq - 1)
+  const facts = collectSpanFacts(session, cursor, sessionSeq - 1, journal.pendingCalls)
+  journal.pendingCalls = facts.pendingCalls
   journal.cursor = sessionSeq
   for (const directive of facts.directives) {
     upsert(journal.entries, entry('directive', directive.text, directive.text, {
@@ -150,17 +189,10 @@ export function ingestJournal(previous, ctx, agent, limits = {}) {
       sourceSeq: directive.sourceSeq,
     }))
   }
-  // User messages are evidence, not all timeless instructions. Retain a
-  // bounded active working history; older messages stay searchable as archived
-  // facts instead of crowding every future resident set forever.
-  const activeDirectives = journal.entries
-    .filter(item => item.kind === 'directive' && item.status === 'active')
-    .sort((left, right) => Number(right.sourceSeq ?? 0) - Number(left.sourceSeq ?? 0))
-  for (const old of activeDirectives.slice(maxActiveDirectives)) {
-    old.status = 'archived'
-    old.revision += 1
-    old.updatedAt = new Date().toISOString()
-  }
+  // Residency is bounded later. Automatically archiving older user messages
+  // here used to make a standing instruction disappear merely because the
+  // conversation contained many turns. Explicit supersession or deletion must
+  // be an intentional operation, not a side effect of message count.
 
   // Replaying all events from an empty set would lose the fact that an error
   // was later resolved. Apply this snapshot's ordered operations to the live
@@ -225,7 +257,9 @@ export function ingestJournal(previous, ctx, agent, limits = {}) {
   for (const file of recentFiles) upsert(journal.entries, file)
   archiveMissing(journal.entries, 'file', keepFiles)
   const archived = journal.entries
-    .filter(item => item.status === 'archived')
+    // A user directive is protected memory. Context pressure and retention
+    // apply to its resident copy, never to the durable record itself.
+    .filter(item => item.status === 'archived' && item.kind !== 'directive')
     .sort((left, right) => String(left.updatedAt ?? '').localeCompare(String(right.updatedAt ?? '')))
     .slice(0, Math.max(0, journal.entries.filter(item => item.status === 'archived').length - maxArchived))
   if (archived.length > 0) {
@@ -299,6 +333,23 @@ export function workingSet(ctx, journal, maxTokens) {
         if (omittedIds.length < 64) omittedIds.push(source.id)
         if ((kind === 'goal' || kind === 'todo' || kind === 'error') && mandatoryOverflow === null) {
           mandatoryOverflow = source.id
+        }
+        if (kind === 'goal' || kind === 'todo' || kind === 'error') {
+          // Keep a tiny, actionable pointer when the full fact cannot fit.
+          // This lets a checkpoint proceed without silently pretending the
+          // fact was included or blocking emergency compression forever.
+          const stub = {
+            ...source,
+            key: undefined,
+            text: `[${kind} ${source.id} omitted from resident memory; retrieve it with context_recall ${source.id}]`,
+          }
+          const stubBlock = renderLedgerBlock({ version: 1, items: [...selected, stub] })
+          const stubTokens = measureBlock(ctx, stubBlock)
+          if (stubTokens <= maxTokens) {
+            selected.push(stub)
+            block = stubBlock
+            tokens = stubTokens
+          }
         }
         continue
       }
@@ -382,6 +433,12 @@ export function renderRecall(result) {
 /** Refresh and persist the journal before any checkpoint that references it. */
 export function refreshJournal(ctx, config, agent, previous) {
   const session = agent.session
+  // Deletion is durable intent. A lease only excludes concurrent transactions;
+  // it does not make a later refresh allowed to rebuild forgotten facts merely
+  // because the JSON file is gone.
+  if (existsSync(journalTombstone(config, session))) {
+    return { ...emptyJournal(session.id), tombstoned: true }
+  }
   const before = previous ?? readJournal(config, session)
   const seeded = structuredClone(before)
   if (seeded.entries.length === 0) {

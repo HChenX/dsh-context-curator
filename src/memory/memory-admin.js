@@ -1,9 +1,12 @@
 /** Operator-facing inspection, export and deletion of curator private state. */
 
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { deleteFocusSnapshot } from '../focus/focus-store.js'
 
 // Kept dependency-free from the DSH runtime so an operator can run this
 // utility with plain Node outside a booted Harness process.
@@ -22,6 +25,25 @@ export function journalFile(config, session) {
 
 function stateRoot(config) {
   return path.dirname(journalDirectory(config))
+}
+
+function writeDurable(file, text) {
+  mkdirSync(path.dirname(file), { recursive: true })
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 })
+    const descriptor = openSync(temporary, 'r+')
+    try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
+    renameSync(temporary, file)
+    try {
+      const directory = openSync(path.dirname(file), 'r')
+      try { fsyncSync(directory) } finally { closeSync(directory) }
+    } catch (error) {
+      if (!['EPERM', 'EISDIR', 'EINVAL', 'ENOTSUP', 'EACCES'].includes(error?.code)) throw error
+    }
+  } finally {
+    if (existsSync(temporary)) rmSync(temporary, { force: true })
+  }
 }
 
 function sessionHash(sessionId) {
@@ -86,6 +108,11 @@ export function deleteSessionMemory(config, sessionId) {
     throw error
   }
   const file = journalFile(config, { id: sessionId })
+  const tombstone = file.replace(/\.json$/, '.tombstone')
+  // Write the durable deletion intent before removing the snapshot. A refresh
+  // that already raced with this deletion must not make the facts visible
+  // again; readers consult the tombstone before every journal read.
+  writeDurable(tombstone, `${JSON.stringify({ sessionId, deletedAt: new Date().toISOString() })}\n`)
   let journalDeleted = false
   if (existsSync(file)) {
     rmSync(file, { force: true })
@@ -102,5 +129,6 @@ export function deleteSessionMemory(config, sessionId) {
   } catch {
     // No staging directory means there is nothing to remove.
   }
+  deleteFocusSnapshot(config, sessionId)
   return { journalDeleted, stagesDeleted }
 }

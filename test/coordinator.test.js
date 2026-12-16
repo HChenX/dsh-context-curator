@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { compactRangeDurable, lockIsLive, recoverCompactionState } from '../coordinator.js'
+import { committedForCommand, compactRangeDurable, lockIsLive, recoverCompactionState } from '../src/compaction/coordinator.js'
 
 class FakeSession {
   constructor() {
@@ -252,4 +252,51 @@ test('cancellation before acquiring a transaction writes no opening marker', asy
     signal: controller.signal,
   }), error => error.message === 'cancelled before start')
   assert.equal(session.events.length, count)
+})
+
+test('image offload repricing during summarization updates the checkpoint baseline', async () => {
+  const { session, ctx } = setup()
+  const start = session.surface.nodes[1]
+  const end = session.surface.nodes[2]
+  const originalMeasure = ctx.tokenMeter.measure.bind(ctx.tokenMeter)
+  ctx.tokenMeter.measure = (current, header) => {
+    const measurement = originalMeasure(current, header)
+    if (session.events.some(event => event.type === 'image/offload')) {
+      measurement.nodes = measurement.nodes.map(node => (
+        node.seq === start ? { ...node, tokens: 100, heuristicTokens: 0 } : node
+      ))
+      measurement.totalTokens = measurement.nodes.reduce((sum, node) => sum + node.tokens, 0)
+    }
+    return measurement
+  }
+  const result = await compactRangeDurable({
+    ctx,
+    session,
+    agent: { session },
+    start,
+    end,
+    summarize: async () => {
+      session.append('image/offload', { targets: [{ seq: start, imageIndexes: [0] }] })
+      return summary
+    },
+    signal: new AbortController().signal,
+  })
+  assert.ok(session.surface.nodes.includes(result.summarySeq + 1))
+  assert.equal(session.events.some(event => event.type === 'image/offload'), true)
+})
+
+test('a retried manual command resolves to its committed checkpoint', async () => {
+  const { session, ctx } = setup()
+  const result = await compactRangeDurable({
+    ctx,
+    session,
+    agent: { session },
+    start: session.surface.nodes[1],
+    end: session.surface.nodes[2],
+    summarize: async () => summary,
+    signal: new AbortController().signal,
+    sourceCommandId: 'command-42',
+  })
+  assert.deepEqual(committedForCommand(session, 'command-42'), result)
+  assert.equal(committedForCommand(session, 'another-command'), null)
 })

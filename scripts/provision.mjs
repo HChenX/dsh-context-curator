@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { detachProfile, inspectProfile, profileDirectory, provisionProfile } from '../provisioning.js'
+import { detachProfile, inspectProfile, profileDirectory, provisionProfile } from '../src/runtime/provisioning.js'
 
 function usage() {
   console.log('Usage: node scripts/provision.mjs <attach|detach|status> --profile <name> [--dsh-home <dir>]')

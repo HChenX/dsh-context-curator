@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { planEmergencyReductions, reduceOversizedResults } from '../recovery.js'
+import { planEmergencyReductions, reduceOversizedResults } from '../src/compaction/recovery.js'
 
 class RecoverySession {
   constructor(text) {

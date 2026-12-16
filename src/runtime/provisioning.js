@@ -8,8 +8,10 @@
  * leaves no native fallback row behind.
  */
 
-import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import { Document, parseDocument } from 'yaml'
 
@@ -22,6 +24,97 @@ const STATE_FILE = 'curator-provision.json'
 
 function sha256(text) {
   return createHash('sha256').update(text).digest('hex')
+}
+
+function sleepSync(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds)
+}
+
+function processAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+function withProvisionLock(profileDirectory, task) {
+  const lock = path.join(profileDirectory, '.curator-provision.lock')
+  const token = randomUUID()
+  const started = Date.now()
+  for (;;) {
+    try {
+      const descriptor = openSync(lock, 'wx', 0o600)
+      try {
+        writeFileSync(descriptor, JSON.stringify({ token, pid: process.pid, at: Date.now() }))
+        fsyncSync(descriptor)
+      } finally {
+        closeSync(descriptor)
+      }
+      break
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+      let owner
+      try { owner = JSON.parse(readFileSync(lock, 'utf8')) } catch { owner = undefined }
+      const stale = owner !== undefined
+        ? !processAlive(owner?.pid)
+        : Date.now() - statSync(lock).mtimeMs > 30_000
+      if (stale) {
+        const quarantine = `${lock}.stale-${randomUUID()}`
+        try {
+          renameSync(lock, quarantine)
+          rmSync(quarantine, { force: true })
+        } catch {
+          // Another contender recovered the stale lock; retry atomically.
+        }
+        continue
+      }
+      if (Date.now() - started > 10_000) {
+        throw new Error('another curator attach/detach is changing this profile')
+      }
+      sleepSync(25)
+    }
+  }
+  try {
+    return task()
+  } finally {
+    try {
+      const owner = JSON.parse(readFileSync(lock, 'utf8'))
+      if (owner.token === token) rmSync(lock, { force: true })
+    } catch {
+      // A missing lock means cleanup already happened. A live foreign token is
+      // never removed by this owner.
+    }
+  }
+}
+
+function syncDirectory(directory) {
+  let descriptor
+  try {
+    descriptor = openSync(directory, 'r')
+    fsyncSync(descriptor)
+  } catch (error) {
+    // Windows does not expose directory fsync through Node. The file itself is
+    // still synced before the rename, and rename is atomic on one volume.
+    if (!['EPERM', 'EISDIR', 'EINVAL', 'ENOTSUP', 'EACCES'].includes(error?.code)) throw error
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor)
+  }
+}
+
+function writeDurable(file, text) {
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 })
+    const descriptor = openSync(temporary, 'r+')
+    try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
+    renameSync(temporary, file)
+    syncDirectory(path.dirname(file))
+  } finally {
+    if (existsSync(temporary)) rmSync(temporary, { force: true })
+  }
 }
 
 /** True only for the untouched template (`[]` plus comments) or an empty file. */
@@ -122,12 +215,23 @@ export function buildProvisionedPatch(defaultConfigText) {
   }
 }
 
-export function provisionProfile(profileDirectory, defaultConfigText) {
+function provisionProfileUnlocked(profileDirectory, defaultConfigText) {
   const patchFile = path.join(profileDirectory, 'cordis.patch.yml')
   const stateFile = path.join(profileDirectory, STATE_FILE)
   const backup = path.join(profileDirectory, 'cordis.patch.yml.curator-original')
   if (!existsSync(patchFile)) throw new Error(`profile patch is missing: ${patchFile}`)
-  const original = readFileSync(patchFile, 'utf8')
+  let original = readFileSync(patchFile, 'utf8')
+  // Recover a crash after the managed patch was installed but before its
+  // manifest landed. Only a file carrying our marker is rolled back from the
+  // adjacent backup; a user-edited layer is never overwritten.
+  if (!existsSync(stateFile) && existsSync(backup) && original.includes(`# ${MARKER}`)) {
+    const previous = readFileSync(backup, 'utf8')
+    if (!isEmptyProfilePatch(previous)) {
+      throw new Error('an interrupted attach left a managed patch and a non-empty backup; inspect before continuing')
+    }
+    writeDurable(patchFile, previous)
+    original = previous
+  }
   if (existsSync(stateFile)) {
     let state
     try { state = JSON.parse(readFileSync(stateFile, 'utf8')) } catch { state = null }
@@ -148,8 +252,7 @@ export function provisionProfile(profileDirectory, defaultConfigText) {
     throw new Error('cordis.patch.yml already has active entries; refusing to overwrite a hand-written profile layer')
   }
   const generated = buildProvisionedPatch(defaultConfigText)
-  copyFileSync(patchFile, backup)
-  writeFileSync(patchFile, generated.text, 'utf8')
+  writeDurable(backup, original)
   const state = {
     version: 1,
     packageVersion: '0.7.0',
@@ -158,27 +261,58 @@ export function provisionProfile(profileDirectory, defaultConfigText) {
     summary: generated.summary,
     attachedAt: new Date().toISOString(),
   }
-  writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+  try {
+    writeDurable(patchFile, generated.text)
+    writeDurable(stateFile, `${JSON.stringify(state, null, 2)}\n`)
+  } catch (error) {
+    // Both writes are atomic individually. If the second fails in-process,
+    // restore the original before returning the error.
+    try {
+      writeDurable(patchFile, original)
+      rmSync(stateFile, { force: true })
+      rmSync(backup, { force: true })
+    } catch {
+      // The next attach attempt can still recover the managed patch using the
+      // intact original backup; do not hide the primary failure.
+    }
+    throw error
+  }
   return { patchFile, stateFile, ...generated.summary }
 }
 
-export function detachProfile(profileDirectory) {
+function detachProfileUnlocked(profileDirectory) {
   const patchFile = path.join(profileDirectory, 'cordis.patch.yml')
   const stateFile = path.join(profileDirectory, STATE_FILE)
   if (!existsSync(stateFile)) throw new Error('curator composition is not attached to this profile')
   const state = JSON.parse(readFileSync(stateFile, 'utf8'))
   const current = readFileSync(patchFile, 'utf8')
+  const backupFile = path.join(profileDirectory, 'cordis.patch.yml.curator-original')
+  if (sha256(current) === state.originalHash && existsSync(backupFile)
+    && sha256(readFileSync(backupFile, 'utf8')) === state.originalHash) {
+    // A previous detach restored the patch but stopped before removing its
+    // manifest. Completing the cleanup is idempotent.
+    rmSync(stateFile, { force: true })
+    rmSync(backupFile, { force: true })
+    return { patchFile, restored: true }
+  }
   if (sha256(current) !== state.patchHash) {
     throw new Error('cordis.patch.yml was edited after attach; refusing to overwrite it. Merge or restore it manually.')
   }
-  const backup = path.join(profileDirectory, 'cordis.patch.yml.curator-original')
-  if (!existsSync(backup) || sha256(readFileSync(backup, 'utf8')) !== state.originalHash) {
+  if (!existsSync(backupFile) || sha256(readFileSync(backupFile, 'utf8')) !== state.originalHash) {
     throw new Error('the original profile patch backup is missing or changed; refusing to detach')
   }
-  writeFileSync(patchFile, readFileSync(backup, 'utf8'), 'utf8')
+  writeDurable(patchFile, readFileSync(backupFile, 'utf8'))
   rmSync(stateFile, { force: true })
-  rmSync(backup, { force: true })
+  rmSync(backupFile, { force: true })
   return { patchFile, restored: true }
+}
+
+export function provisionProfile(profileDirectory, defaultConfigText) {
+  return withProvisionLock(profileDirectory, () => provisionProfileUnlocked(profileDirectory, defaultConfigText))
+}
+
+export function detachProfile(profileDirectory) {
+  return withProvisionLock(profileDirectory, () => detachProfileUnlocked(profileDirectory))
 }
 
 export function inspectProfile(profileDirectory) {
@@ -191,6 +325,28 @@ export function inspectProfile(profileDirectory) {
     return { attached: true, currentMatches, version: state.version, summary: state.summary, attachedAt: state.attachedAt }
   } catch {
     return { attached: false, corruptState: true, patchFile }
+  }
+}
+
+/**
+ * Fail when a profile that was attached by Curator no longer names the exact
+ * audited composition. The check is deliberately a no-op when no attach
+ * manifest exists: installing the bundle alone does not claim ownership.
+ */
+export function assertProfileOwnership(profileDirectory = process.env.DSH_PROFILE_DIR) {
+  if (typeof profileDirectory !== 'string' || profileDirectory.length === 0) return
+  const state = inspectProfile(profileDirectory)
+  if (state.corruptState === true) {
+    const error = new Error('context-curator: the profile ownership manifest is corrupt')
+    error.code = 'PROFILE_OWNERSHIP_CORRUPT'
+    throw error
+  }
+  if (state.attached === true && state.currentMatches !== true) {
+    const error = new Error(
+      'context-curator: the managed profile patch changed after attach; restore it or detach explicitly before running curator sessions',
+    )
+    error.code = 'PROFILE_OWNERSHIP_DRIFT'
+    throw error
   }
 }
 

@@ -11,12 +11,14 @@
 import { Service } from '@deepseek-ai/cordis'
 import { resolveConfig } from './config.js'
 import { Config, mergeSettings } from './settings.js'
+import { assertProfileOwnership } from './provisioning.js'
 
 export class CuratorRuntime extends Service {
   static Config = Config
 
   constructor(ctx, config = {}) {
     super(ctx, 'curatorRuntime')
+    assertProfileOwnership()
     this.initialConfig = config
     this.defaults = resolveConfig({})
     this.warningKey = ''

@@ -15,7 +15,7 @@
  */
 
 import { SessionSeq } from '@deepseek-ai/dsh-session'
-import { READ_ONLY_TOOLS } from './config.js'
+import { READ_ONLY_TOOLS } from '../runtime/config.js'
 
 /** Concatenate the text blocks of a content list. */
 function textOf(content) {

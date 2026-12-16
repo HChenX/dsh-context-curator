@@ -11,24 +11,26 @@ import { CompactionEngine, ManualCompactionError, toolPairingBalancedBefore } fr
 import { CONTEXT_WINDOW_EXCEEDED_CODE, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { Service } from '@deepseek-ai/cordis'
-import { resolveConfig, applyModelPolicy } from './config.js'
-import { mergeSettings, Config } from './settings.js'
+import { resolveConfig, applyModelPolicy } from '../runtime/config.js'
+import { mergeSettings, Config } from '../runtime/settings.js'
 import { resolvePolicy, selectRange } from './policy.js'
 import { planClearInputs } from './clear-apply.js'
-import { READ_ONLY_TOOLS, POLL_TOOLS } from './config.js'
-import { registerFocus } from './focus.js'
+import { READ_ONLY_TOOLS, POLL_TOOLS } from '../runtime/config.js'
+import { captureFocusSnapshot, registerFocus } from '../focus/focus.js'
+import { writeFocusSnapshot } from '../focus/focus-store.js'
+import { assertProfileOwnership } from '../runtime/provisioning.js'
 import { neutralizeSummary, summarizeCurator } from './summarize.js'
-import { refreshJournal, workingSet } from './journal.js'
-import { registerRecallTool } from './recall-tool.js'
-import { registerStatusTool } from './status-tool.js'
-import { acquireSessionLease } from './lease.js'
+import { refreshJournal, workingSet } from '../memory/journal.js'
+import { registerRecallTool } from '../memory/recall-tool.js'
+import { registerStatusTool } from '../runtime/status-tool.js'
+import { acquireSessionLease } from '../runtime/lease.js'
 import { reduceOversizedResults } from './recovery.js'
 import { imageOffloadProjection, offloadOldestImages } from './image-recovery.js'
 import {
   SessionSerializer,
+  committedForCommand,
   compactRangeDurable,
   lockIsLive,
-  recoverCompactionState,
 } from './coordinator.js'
 
 const MAX_PRESSURE_ROUNDS = 6
@@ -58,9 +60,33 @@ function errorCode(error, code) {
   return error !== null && typeof error === 'object' && error.code === code
 }
 
+function isOwnershipFailure(error) {
+  return errorCode(error, 'CURATION_BUSY')
+    || errorCode(error, 'CURATION_PERSISTENCE_UNCERTAIN')
+    || errorCode(error, 'CURATION_PERSISTENCE_UNAVAILABLE')
+}
+
 function systemHeadSeq(session) {
   const head = session.surface.nodes[0]
   return head !== undefined && session.eventAt(head)?.type === 'system/message' ? head : null
+}
+
+function estimatePendingTokens(ctx, messages) {
+  let total = 0
+  for (const message of messages ?? []) {
+    try {
+      total += ctx.tokenMeter.estimateMessage(message)
+    } catch {
+      try {
+        total += Math.ceil(JSON.stringify(message).length / 4)
+      } catch {
+        // An unmeasurable pending payload cannot be proven safe. Use an
+        // explicit conservative sentinel rather than pretending it costs zero.
+        total += 1_000_000
+      }
+    }
+  }
+  return total
 }
 
 function protectedIndex(session) {
@@ -123,6 +149,7 @@ export class CuratorEngine extends CompactionEngine {
 
   async [Service.init]() {
     if (this.started) return
+    assertProfileOwnership()
     this.started = true
     const owner = typeof this.ctx.get === 'function'
       ? this.ctx.get('compaction')
@@ -170,8 +197,13 @@ export class CuratorEngine extends CompactionEngine {
       })
     }
     const { ctx } = this
-    ctx.on('agent/pre-step', async ({ agent, signal, modelSelection }, next) => {
+    ctx.on('agent/pre-step', async ({ agent, messages, signal, modelSelection }, next) => {
       if (signal.aborted) return next()
+      // Account for the messages already claimed by the agent loop before
+      // calling downstream pre-step hooks. Those hooks may perform work that
+      // must only happen after curation succeeds. Runtime context they append
+      // later is outside this estimate and is covered by overflow recovery.
+      const pendingTokens = estimatePendingTokens(ctx, messages)
       const switched = switchedHeader(agent.session.requestHeader(), modelSelection)
       if (switched !== undefined) {
         const backoff = this.failureBackoff.get(agent.session)
@@ -179,7 +211,7 @@ export class CuratorEngine extends CompactionEngine {
           // A destination that still fits is allowed to proceed without
           // paying for the same known-unsuccessful rewrite every turn. An
           // unsafe destination bypasses this shortcut and retries the repair.
-          const safety = await this.withinAdmission(agent.session, switched, signal).catch(() => null)
+          const safety = await this.withinAdmission(agent.session, switched, signal, pendingTokens).catch(() => null)
           if (safety?.safe === true) {
             this.publishHealth(agent.session, {
               phase: 'idle',
@@ -202,11 +234,12 @@ export class CuratorEngine extends CompactionEngine {
           }
         }
         try {
-          await this.serializer.run(agent.session, () => this.pressure(agent, switched, signal))
+          await this.serializer.run(agent.session, () => this.pressure(agent, switched, signal, { pendingTokens }))
           this.failureBackoff.delete(agent.session)
         } catch (error) {
           signal.throwIfAborted()
-          const safety = await this.withinAdmission(agent.session, switched, signal).catch(() => null)
+          if (isOwnershipFailure(error)) throw error
+          const safety = await this.withinAdmission(agent.session, switched, signal, pendingTokens).catch(() => null)
           if (safety?.safe === true) {
             this.noteFailure(agent.session, error)
             this.log('pressure-deferred', {
@@ -231,7 +264,7 @@ export class CuratorEngine extends CompactionEngine {
       } else {
         // A failure here must stop the step instead of sending a request that
         // the curator knows it could not make fit. There is no fallback call.
-        await this.compactIfNeeded(agent, 'pressure', signal)
+        await this.compactIfNeeded(agent, 'pressure', signal, { pendingTokens })
       }
       return next()
     })
@@ -244,6 +277,13 @@ export class CuratorEngine extends CompactionEngine {
       try {
         await this.overflow(agent, signal)
       } catch (error) {
+        if (isOwnershipFailure(error)) {
+          this.log('overflow-recovery-blocked', {
+            error: error instanceof Error ? error.message : String(error),
+            errorCode: error?.code,
+          })
+          return next()
+        }
         if (!signal.aborted && agent.session.surface.replaceGeneration > generation) {
           this.overflowRetries.set(agent, retries + 1)
           return { kind: 'retry' }
@@ -314,7 +354,7 @@ export class CuratorEngine extends CompactionEngine {
     })
   }
 
-  async withinAdmission(session, header, signal) {
+  async withinAdmission(session, header, signal, pendingTokens = 0) {
     const target = routeOf(header)
     if (target === null) return null
     const info = await this.infoFor(target, signal)
@@ -324,9 +364,10 @@ export class CuratorEngine extends CompactionEngine {
       header,
     )
     const measurement = this.ctx.tokenMeter.measure(session, header)
+    const total = measurement.totalTokens + Math.max(0, pendingTokens)
     return {
-      safe: measurement.totalTokens <= policy.admission,
-      total: measurement.totalTokens,
+      safe: total <= policy.admission,
+      total,
       policy,
       target,
     }
@@ -347,7 +388,26 @@ export class CuratorEngine extends CompactionEngine {
 
   async flushSession(session) {
     if (typeof this.ctx.sessions?.flush !== 'function') return
-    await this.ctx.sessions.flush(session)
+    const persisted = await this.ctx.sessions.flush(session)
+    if (persisted === false) {
+      const error = new Error('context-curator: the host did not confirm that the session was persisted')
+      error.code = 'CURATION_PERSISTENCE_UNCERTAIN'
+      throw error
+    }
+  }
+
+  persistFocus(session, config) {
+    if (config?.focus?.enabled !== true) return
+    try {
+      const snapshot = captureFocusSnapshot(session)
+      if (snapshot !== null) writeFocusSnapshot(config, session, snapshot)
+    } catch (error) {
+      // The focus card remains derivable from the log. A cache write must not
+      // turn a committed checkpoint into a reported transaction failure.
+      this.log('focus-snapshot-failed', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
 
   committedFlush(session) {
@@ -357,6 +417,9 @@ export class CuratorEngine extends CompactionEngine {
         this.unsettledCommits.delete(session)
       } catch (error) {
         this.unsettledCommits.add(session)
+        if (error !== null && typeof error === 'object' && error.code === undefined) {
+          error.code = 'CURATION_PERSISTENCE_UNCERTAIN'
+        }
         throw error
       }
     }
@@ -373,16 +436,20 @@ export class CuratorEngine extends CompactionEngine {
       this.unsettledCommits.delete(session)
     }
     if (lockIsLive(session)) {
-      const recovered = recoverCompactionState(session)
-      if (recovered !== null) {
-        this.log('transaction-recovered', recovered)
-        await this.flushSession(session)
-      }
+      // A live bracket is evidence of another writer until the host grants
+      // exclusive, fenced session ownership. Closing it from here could let
+      // two summarizers replace the same surface, so recovery is fail-closed.
+      const error = new Error('context-curator: another writer currently owns this session compaction lock')
+      error.code = 'CURATION_BUSY'
+      throw error
     }
   }
 
-  async summarizeRegion(input, agent, signal) {
-    const config = this.effective()
+  async summarizeRegion(input, agent, signal, snapshot = undefined, allowMemoryFailure = false) {
+    // A transaction snapshots settings once. Re-reading live settings midway
+    // could switch memory off or change its store while the same checkpoint is
+    // being summarized.
+    const config = snapshot ?? this.effective()
     let enriched = input
     if (config.memory.enabled) {
       let maxTokens = 1024
@@ -396,32 +463,54 @@ export class CuratorEngine extends CompactionEngine {
       } catch {
         // A conservative resident allowance still keeps the journal durable.
       }
-      const journal = refreshJournal(this.ctx, config, agent)
-      const fit = workingSet(this.ctx, journal, maxTokens)
-      if (fit.mandatoryOverflow !== null) {
-        const error = new Error(
-          `context-curator: active goal, todo, or error ${fit.mandatoryOverflow} does not fit the `
-          + `${maxTokens}-token resident memory allowance; raise the working budget or reduce the memory set`,
-        )
-        error.code = 'MEMORY_RESIDENT_OVERFLOW'
-        throw error
-      }
-      if (fit.omitted > 0) {
-        this.log('memory-omitted', {
-          included: fit.included,
-          omitted: fit.omitted,
-          active: fit.active,
-          omittedIds: fit.omittedIds,
+      try {
+        const journal = refreshJournal(this.ctx, config, agent)
+        const fit = workingSet(this.ctx, journal, maxTokens)
+        if (fit.mandatoryOverflow !== null) {
+          // Keep this explicit in diagnostics, but never make one large durable
+          // fact wedge every future checkpoint. workingSet includes a recall
+          // pointer when the budget permits and otherwise reports the omission.
+          this.log('memory-resident-pressure', {
+            factId: fit.mandatoryOverflow,
+            allowance: maxTokens,
+            omitted: fit.omitted,
+          })
+        }
+        if (fit.omitted > 0) {
+          this.log('memory-omitted', {
+            included: fit.included,
+            omitted: fit.omitted,
+            active: fit.active,
+            omittedIds: fit.omittedIds,
+          })
+        }
+        if (journal.retention?.lastExpired > 0) {
+          this.log('memory-retention', {
+            expiredNow: journal.retention.lastExpired,
+            forgottenTotal: journal.retention.forgotten,
+            maxArchived: journal.retention.maxArchived,
+          })
+        }
+        enriched = { ...input, memoryBlock: fit.block }
+      } catch (error) {
+        // Beneath the hard admission envelope, a broken optional memory store
+        // must not make emergency compaction impossible. Preserve the raw log,
+        // proceed with an explicit warning in the checkpoint, and never claim
+        // that memory was updated. In the proactive band, fail so the caller
+        // can defer rather than hide standing instructions unnecessarily.
+        if (!allowMemoryFailure) throw error
+        this.log('memory-unavailable-during-recovery', {
+          error: error instanceof Error ? error.message : String(error),
+          errorCode: error?.code,
         })
+        enriched = {
+          ...input,
+          memoryBlock: '<context-memory-unavailable>\n'
+            + 'The durable memory store could not be read or updated during this emergency checkpoint. '
+            + 'Do not assume omitted standing instructions are no longer in effect; recover memory state before relying on it.\n'
+            + '</context-memory-unavailable>',
+        }
       }
-      if (journal.retention?.lastExpired > 0) {
-        this.log('memory-retention', {
-          expiredNow: journal.retention.lastExpired,
-          forgottenTotal: journal.retention.forgotten,
-          maxArchived: journal.retention.maxArchived,
-        })
-      }
-      enriched = { ...input, memoryBlock: fit.block }
     }
     const result = neutralizeSummary(await summarizeCurator(
       this.ctx, config, enriched, agent, signal, this.summaryBudgets.get(agent.session),
@@ -435,7 +524,7 @@ export class CuratorEngine extends CompactionEngine {
    * still must produce a smaller, stable replacement.
    */
   async pressure(agent, header, signal, options = {}) {
-    const { ignoreTrigger = false, recordBackoff = false } = options
+    const { ignoreTrigger = false, recordBackoff = false, pendingTokens = 0 } = options
     const session = agent.session
     if (header === undefined) return null
     await this.prepareSession(session)
@@ -445,7 +534,16 @@ export class CuratorEngine extends CompactionEngine {
     const info = await this.infoFor(target, signal)
     const policy = resolvePolicy(config, info, header)
     this.summaryBudgets.set(session, policy)
-    let measurement = this.ctx.tokenMeter.measure(session, header)
+    const effective = () => {
+      const raw = this.ctx.tokenMeter.measure(session, header)
+      return pendingTokens > 0
+        ? { ...raw, totalTokens: raw.totalTokens + pendingTokens }
+        : raw
+    }
+    let measurement = effective()
+    // Freeze urgency for this recovery. A later round becoming smaller does
+    // not make an unavailable memory store safe to hide again in the same run.
+    const memoryFailureAllowed = measurement.totalTokens > policy.admission
     if (!ignoreTrigger && measurement.totalTokens < policy.trigger) {
       this.publishHealth(session, {
         phase: 'idle',
@@ -518,7 +616,7 @@ export class CuratorEngine extends CompactionEngine {
               const reduction = reduceOversizedResults(this.ctx, session)
               if (reduction !== null) {
                 await this.committedFlush(session)
-                measurement = this.ctx.tokenMeter.measure(session, header)
+                measurement = effective()
                 this.log('emergency-reduction', {
                   transactionId: reduction.transactionId,
                   replaced: reduction.replaced,
@@ -561,7 +659,7 @@ export class CuratorEngine extends CompactionEngine {
           agent,
           start: session.surface.nodes[range.startIdx],
           end: session.surface.nodes[range.endIdx],
-          summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort),
+          summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort, config, memoryFailureAllowed),
           signal,
           header,
           flush: this.committedFlush(session),
@@ -577,7 +675,8 @@ export class CuratorEngine extends CompactionEngine {
             }
             : undefined,
         })
-        measurement = this.ctx.tokenMeter.measure(session, header)
+        this.persistFocus(session, config)
+        measurement = effective()
         this.log('checkpoint', {
           trigger: ignoreTrigger ? 'recovery' : 'pressure',
           compactionId: last.compactionId,
@@ -623,7 +722,7 @@ export class CuratorEngine extends CompactionEngine {
           break
         }
       }
-      const final = this.ctx.tokenMeter.measure(session, header)
+      const final = effective()
       if (final.totalTokens > policy.admission) {
         const error = new Error(
           `context is still at ${final.totalTokens} tokens, above the admission limit ${policy.admission}; `
@@ -659,7 +758,7 @@ export class CuratorEngine extends CompactionEngine {
     }
   }
 
-  async compactIfNeeded(agent, trigger, signal) {
+  async compactIfNeeded(agent, trigger, signal, options = {}) {
     const session = agent?.session
     if (session === undefined) return null
     if (trigger !== 'pressure' && trigger !== 'context-overflow') {
@@ -667,18 +766,25 @@ export class CuratorEngine extends CompactionEngine {
     }
     return this.serializer.run(session, async () => {
       if (trigger === 'context-overflow') {
-        return this.pressure(agent, session.requestHeader(), signal, { ignoreTrigger: true })
+        return this.pressure(agent, session.requestHeader(), signal, {
+          ignoreTrigger: true,
+          pendingTokens: options.pendingTokens ?? 0,
+        })
       }
       try {
-        return await this.pressure(agent, session.requestHeader(), signal, { recordBackoff: true })
+        return await this.pressure(agent, session.requestHeader(), signal, {
+          recordBackoff: true,
+          pendingTokens: options.pendingTokens ?? 0,
+        })
       } catch (error) {
         if (signal?.aborted) throw error
+        if (isOwnershipFailure(error)) throw error
         // A failed proactive rewrite is a degraded state, not proof that the
         // current request is unsafe. Admit it only after a fresh measurement
         // against the hard envelope; the failure and retry time remain visible.
         let safety = null
         try {
-          safety = await this.withinAdmission(session, session.requestHeader(), signal)
+          safety = await this.withinAdmission(session, session.requestHeader(), signal, options.pendingTokens ?? 0)
         } catch {
           safety = null
         }
@@ -709,17 +815,20 @@ export class CuratorEngine extends CompactionEngine {
   async compactRegion(start, end, agent, signal) {
     return this.serializer.run(agent.session, async () => {
       await this.prepareSession(agent.session)
-      return compactRangeDurable({
+      const config = this.effective()
+      const result = await compactRangeDurable({
         ctx: this.ctx,
         session: agent.session,
         agent,
         start,
         end,
-        summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort),
+        summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort, config),
         signal,
         header: agent.session.requestHeader(),
         flush: this.committedFlush(agent.session),
       })
+      if (result !== null) this.persistFocus(agent.session, config)
+      return result
     })
   }
 
@@ -732,11 +841,20 @@ export class CuratorEngine extends CompactionEngine {
           operationSignal.throwIfAborted()
           return await this.serializer.run(agent.session, async () => {
             await this.prepareSession(agent.session)
+            const committed = committedForCommand(agent.session, sourceCommandId)
+            if (committed !== null) {
+              this.log('manual-compaction-replayed', {
+                compactionId: committed.compactionId,
+                sourceCommandId,
+              })
+              return committed
+            }
             const header = agent.session.requestHeader()
+            const config = this.effective()
             const target = routeOf(header) ?? routeOf(agent.options)
             if (target === null) return null
             const info = await this.infoFor(target, operationSignal)
-            const policy = resolvePolicy(applyModelPolicy(this.effective(), target.provider, target.model), info, header)
+            const policy = resolvePolicy(applyModelPolicy(config, target.provider, target.model), info, header)
             const measurement = this.ctx.tokenMeter.measure(agent.session, header)
             const range = selectRange({
               nodes: measurement.nodes,
@@ -751,19 +869,21 @@ export class CuratorEngine extends CompactionEngine {
               summaryTokenEstimate: 0,
             })
             if (range === null) return null
-            return compactRangeDurable({
+            const result = await compactRangeDurable({
               ctx: this.ctx,
               session: agent.session,
               agent,
               start: agent.session.surface.nodes[range.startIdx],
               end: agent.session.surface.nodes[range.endIdx],
-              summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort),
+              summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort, config),
               signal: operationSignal,
               header,
               owner: null,
               sourceCommandId,
               flush: this.committedFlush(agent.session),
             })
+            if (result !== null) this.persistFocus(agent.session, config)
+            return result
           })
         } catch (error) {
           if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) {

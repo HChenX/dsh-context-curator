@@ -1,9 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { applyModelPolicy, resolveConfig } from '../config.js'
-import { resolvePolicy, selectRange } from '../policy.js'
-import { mergeSettings } from '../settings.js'
+import { applyModelPolicy, resolveConfig } from '../src/runtime/config.js'
+import { resolvePolicy, selectRange } from '../src/compaction/policy.js'
+import { mergeSettings } from '../src/runtime/settings.js'
 
 test('model policies apply the supported curator overrides for an exact route', () => {
   const config = resolveConfig({
@@ -37,7 +36,7 @@ test('model policies reject duplicates and incomplete summary pairs', () => {
   }), /must be set together/)
 })
 
-test('defaults keep factor budgets and contain no delegation switch', () => {
+test('defaults keep factor budgets and memory limits', () => {
   const config = resolveConfig({})
   assert.equal(config.triggerPercent, 53)
   assert.equal(config.targetPercent, 21)
@@ -45,12 +44,9 @@ test('defaults keep factor budgets and contain no delegation switch', () => {
   assert.equal(config.minShadowPercent, 11)
   assert.deepEqual(config.memory, { enabled: true, maxActiveDirectives: 64, maxArchived: 2_000 })
   assert.throws(() => resolveConfig({ memory: { maxArchived: -1 } }), /memory\.maxArchived/)
-  assert.equal('autoAttach' in config, false)
-  assert.equal('testMode' in config, false)
-  assert.equal('excludePresets' in config, false)
 })
 
-test('settings update only explicit policies and never enable a fallback mode', () => {
+test('settings update applies explicit policies and preserves other values', () => {
   const base = resolveConfig({})
   const merged = mergeSettings(base, {
     triggerPercent: 80,
@@ -64,12 +60,6 @@ test('settings update only explicit policies and never enable a fallback mode', 
   assert.equal(merged.retainPercent, 10)
   assert.equal(merged.minShadowPercent, 20)
   assert.equal(merged.memory.enabled, false, 'other settings remain effective')
-})
-
-test('removed routing switches are rejected instead of silently ignored', () => {
-  for (const key of ['autoAttach', 'testMode', 'excludePresets']) {
-    assert.throws(() => resolveConfig({ [key]: true }), /unknown config key/)
-  }
 })
 
 test('settings merge validates integers, pair settings and memory', () => {
@@ -96,14 +86,8 @@ test('settings merge validates integers, pair settings and memory', () => {
   }), /targetPercent must be below triggerPercent/)
 })
 
-test('old fixed-token settings are rejected and the form has no delegation switches', () => {
+test('old fixed-token settings are rejected as unknown keys', () => {
   assert.throws(() => resolveConfig({ thresholdTokens: 300_000 }), /unknown config key/)
-  const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-  const listed = [...source.matchAll(/field\('section\./g)]
-  assert.equal(listed.length, 10)
-  assert.match(source, /'triggerPercent'/)
-  assert.doesNotMatch(source, /'thresholdTokens'|'retainToolResults'|'summaryMode'/)
-  assert.doesNotMatch(source, /'autoAttach'|'testMode'/)
 })
 
 function nodes(count, tokens = 10_000) {

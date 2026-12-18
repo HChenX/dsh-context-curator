@@ -47,8 +47,12 @@ async function validateHostSettings(ctx) {
       patch: { triggerPercent: 20, targetPercent: 24 },
     },
     {
-      name: 'half-paired-summary-route',
+      name: 'removed-summary-route',
       patch: { summarizationProvider: 'provider-only', summarizationModel: '' },
+    },
+    {
+      name: 'illegal-span-relation',
+      patch: { triggerPercent: 53, targetPercent: 50, retainPercent: 6, minShadowPercent: 8 },
     },
     {
       name: 'incomplete-model-policy',
@@ -84,7 +88,7 @@ async function validateHostSettings(ctx) {
     result.runtimeConfigError = error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)
   }
 
-  // Legal partial updates and an explicit empty pair reset must still save.
+  // Legal partial updates and an explicit boolean reset must still save.
   const triggerRow = await describe()
   await settings.update(triggerRow.ns, { triggerPercent: 56 }, triggerRow.revision)
   const afterTrigger = await describe()
@@ -92,24 +96,14 @@ async function validateHostSettings(ctx) {
     persisted: afterTrigger.value.triggerPercent === 56,
     revisionAdvanced: afterTrigger.revision !== triggerRow.revision,
   }
-  const routeRow = await describe()
-  await settings.update(routeRow.ns, {
-    summarizationProvider: 'route-p', summarizationModel: 'route-m',
-  }, routeRow.revision)
-  const afterRoute = await describe()
-  result.routePair = {
-    persisted: afterRoute.value.summarizationProvider === 'route-p'
-      && afterRoute.value.summarizationModel === 'route-m',
-  }
-  const clearRow = await describe()
-  await settings.update(clearRow.ns, {
-    summarizationProvider: '', summarizationModel: '',
-  }, clearRow.revision)
-  const afterClear = await describe()
-  result.routeReset = {
-    persisted: afterClear.value.summarizationProvider === ''
-      && afterClear.value.summarizationModel === '',
-  }
+  const booleanRow = await describe()
+  await settings.update(booleanRow.ns, { memoryEnabled: false }, booleanRow.revision)
+  const afterBoolean = await describe()
+  result.booleanUpdate = { persisted: afterBoolean.value.memoryEnabled === false }
+  const resetRow = await describe()
+  await settings.update(resetRow.ns, { memoryEnabled: true }, resetRow.revision)
+  const afterReset = await describe()
+  result.booleanReset = { persisted: afterReset.value.memoryEnabled === true }
   return result
 }
 

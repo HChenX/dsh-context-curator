@@ -15,7 +15,7 @@ import { BlockAssembler, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, contentHasImage 
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { applyModelPolicy, deepFreeze } from '../runtime/config.js'
 import { buildEvidence, detectLanguage, escapeCheckpointTags, textOf } from './evidence.js'
-import { resolvePolicy } from './policy.js'
+import { CHECKPOINT_OVERHEAD_TOKENS, resolvePolicy } from './policy.js'
 import { loadStagingNotes, saveStagingNotes, stagingKey } from './staging.js'
 import { offloadOldestImages } from './image-recovery.js'
 import { omissionIdFor, saveOmission } from './omissions.js'
@@ -60,7 +60,7 @@ export function mergeEvidence(evidence, ptcEvidence, maxTokens, measure = undefi
     const limit = Math.max(0, maxTokens ?? 0)
     if (limit === 0) return ''
     if (measure(merged) <= limit) return merged
-    const marker = '\n[evidence truncated to the summary route budget]'
+    const marker = '\n[evidence truncated to the summary budget]'
     const safeMarker = measure(marker) <= limit ? marker : ''
     const available = limit - measure(safeMarker)
     let low = 0
@@ -156,26 +156,13 @@ function finishError(finish) {
 }
 
 /**
- * Resolve the exact provider/model tuple for the auxiliary call.
- *
- * Both fields come from one source: mixing a configured provider with a routed
- * model (or the reverse) can name a route the deployment never registered.
- * Precedence mirrors the shipped summarizer — explicit pair, then the latest
- * durable request, then the agent's own route.
- *
- * @param config - resolved curator configuration.
- * @param header - latest durable request config, when one exists.
- * @param options - agent-level route fallback (`provider`/`model`).
- * @returns the selected target.
- * @throws when no source names both fields.
+ * Resolve the provider/model tuple for the compaction call. Compaction always
+ * uses the route of the current request (or the route the runtime supplied for
+ * a model switch), never a separately configured summary model. The agent's
+ * own route is only a fallback before any durable request header exists.
  */
-export function resolveSummaryTarget(config, header, options = {}, answered = undefined) {
-  const configuredProvider = typeof config.summarizationProvider === 'string' ? config.summarizationProvider : ''
-  const configuredModel = typeof config.summarizationModel === 'string' ? config.summarizationModel : ''
-  const configured = configuredProvider.length > 0 && configuredModel.length > 0
-    ? { provider: configuredProvider, model: configuredModel }
-    : undefined
-  const latest = header !== undefined
+export function resolveSummaryTarget(header, options = {}) {
+  const current = header !== undefined
     && typeof header.provider === 'string' && header.provider.length > 0
     && typeof header.model === 'string' && header.model.length > 0
     ? { provider: header.provider, model: header.model }
@@ -184,57 +171,11 @@ export function resolveSummaryTarget(config, header, options = {}, answered = un
     && typeof options.model === 'string' && options.model.length > 0
     ? { provider: options.provider, model: options.model }
     : undefined
-  const target = configured ?? answered ?? latest ?? agentTarget
+  const target = current ?? agentTarget
   if (target === undefined) {
-    throw new Error(
-      'no provider/model available for summarization: configure summarizationProvider/summarizationModel '
-      + 'or route one request first',
-    )
+    throw new Error('no provider/model available for summarization: route one request first')
   }
   return target
-}
-
-/**
- * Resolve the summarization route after applying the routed target's
- * `modelPolicies` entry. The pair is a per-route override, so it must be
- * merged before choosing the route; applying it afterwards would only affect
- * the output cap and silently ignore the configured provider/model.
- * @param config - resolved curator configuration.
- * @param header - latest durable request config, when one exists.
- * @param options - agent-level route fallback (`provider`/`model`).
- * @returns the selected target.
- */
-export function resolveCuratorTarget(config, header, options = {}) {
-  const routed = header !== undefined
-    && typeof header.provider === 'string' && header.provider.length > 0
-    && typeof header.model === 'string' && header.model.length > 0
-    ? { provider: header.provider, model: header.model }
-    : undefined
-  const effective = routed === undefined ? config : applyModelPolicy(config, routed.provider, routed.model)
-  return resolveSummaryTarget(effective, header, options)
-}
-
-/**
- * The route that actually produced the newest assistant message. A first
- * request that overflowed never produced an answer on that route and must not
- * become the default summarizer for the history it rejected.
- */
-function answeredRoute(session) {
-  for (let seq = Number(session?.seq ?? 0) - 1; seq >= 0; seq -= 1) {
-    let event
-    try {
-      event = session.eventAt(SessionSeq(seq))
-    } catch {
-      return undefined
-    }
-    if (event?.type !== 'assistant/message') continue
-    const source = event.data?.message?.source
-    if (typeof source?.provider === 'string' && source.provider.length > 0
-      && typeof source?.model === 'string' && source.model.length > 0) {
-      return { provider: source.provider, model: source.model }
-    }
-  }
-  return undefined
 }
 
 /**
@@ -268,7 +209,7 @@ async function summaryCapacityInfo(ctx, fallbackCap, target, messages, tools, si
     const window = info?.context?.contextWindow
     if (!Number.isSafeInteger(window) || window <= 0) {
       const error = new Error(
-        `context-curator: summary route ${target.provider}/${target.model} has no verified contextWindow; refusing an unbounded summary request`,
+        `context-curator: summary model ${target.provider}/${target.model} has no verified contextWindow; refusing an unbounded summary request`,
       )
       error.code = 'SUMMARY_ROUTE_METADATA_UNAVAILABLE'
       throw error
@@ -290,7 +231,7 @@ async function summaryCapacityInfo(ctx, fallbackCap, target, messages, tools, si
     if (signal?.aborted === true) throw error
     if (error?.code === 'SUMMARY_ROUTE_METADATA_UNAVAILABLE') throw error
     const wrapped = new Error(
-      `context-curator: cannot verify summary route ${target.provider}/${target.model} capacity: ${error instanceof Error ? error.message : String(error)}`,
+      `context-curator: cannot verify summary model ${target.provider}/${target.model} capacity: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     )
     wrapped.code = 'SUMMARY_ROUTE_METADATA_UNAVAILABLE'
@@ -1010,11 +951,10 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     && typeof header.model === 'string' && header.model.length > 0
     ? { provider: header.provider, model: header.model }
     : undefined
-  // Resolve the routed target once. The summary target chosen below may be a
-  // different provider/model; applying that target's policy a second time used
-  // to overwrite the routed cap and silently change the configured semantics.
+  // Resolve the routed target once. Compaction uses the same route as the
+  // current request, so its policy and budgets stay aligned.
   const effective = routed === undefined ? config : applyModelPolicy(config, routed.provider, routed.model)
-  const target = resolveSummaryTarget(effective, header, agent.options, answeredRoute(agent.session))
+  const target = resolveSummaryTarget(header, agent.options)
   if (budgets === undefined) {
     if (routed === undefined) throw new Error('context-curator: no routed model is available for budget calculation')
     const info = await ctx.llm.resolveModelInfo(routed.provider, routed.model, signal)
@@ -1161,7 +1101,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
    */
   const summarizeHierarchically = async () => {
     const window = capacity.window
-    const outputCeiling = Math.max(256, Math.min(cap, MAX_SUMMARY_TOKENS, Math.floor(window * 0.25)))
+    const outputCeiling = Math.max(1, Math.min(cap, MAX_SUMMARY_TOKENS, Math.floor(window * 0.25)))
     const inputBudget = window - outputCeiling - 256
     if (inputBudget < 256) {
       const error = new Error(
@@ -1303,7 +1243,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       throw error
     }
 
-    const chunkInitial = Math.max(256, Math.min(outputCeiling, Math.floor(window * 0.08)))
+    const chunkInitial = Math.max(1, Math.min(outputCeiling, Math.floor(window * 0.08)))
     const cached = loadStagingNotes(config, agent.session.id, stageKey)
     const usableCache = cached.consumed > 0 && cached.consumed <= batches.length && cached.notes.length > 0
     const notes = usableCache ? [...cached.notes] : []
@@ -1637,7 +1577,10 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     } catch {
       committedSummaryTokens = undefined
     }
-    const allowed = budgets.summaryTokens + (externalMemory || ledgerFit !== null ? budgets.memoryTokens : 0)
+    const allowed = budgets.summaryTokens
+      + (externalMemory || ledgerFit !== null ? budgets.memoryTokens : 0)
+      + (budgets.checkpointOverheadTokens
+        ?? Math.min(CHECKPOINT_OVERHEAD_TOKENS, Math.floor((budgets.target ?? 0) * 0.02)))
     if (Number.isFinite(committedSummaryTokens) && committedSummaryTokens > allowed) {
       const error = new Error(
         `context-curator: checkpoint content needs ${committedSummaryTokens} tokens, above its ${allowed}-token allocation`,

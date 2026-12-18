@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs'
 import { resolveConfig } from '../src/runtime/config.js'
 import { resolvePolicy, selectRange } from '../src/compaction/policy.js'
 
-const WINDOWS = [128_000, 256_000, 1_000_000, 2_000_000]
+const WINDOWS = [128_000, 256_000, 1_048_576, 2_000_000]
 const STEPS = 400
 const RESERVED = 16_384
 
@@ -51,10 +51,10 @@ function run(window, { growth }) {
       minShadowTokens: policy.minShadowTokens,
       protectedIndex: null,
       targetTokens: policy.target,
-      summaryTokenEstimate: Math.min(policy.summaryTokens, Math.max(512, Math.floor(total / 80))),
+      summaryTokenEstimate: policy.checkpointReserveTokens,
     })
     if (range === null) break
-    total = total - range.shadowedTokens + Math.min(policy.summaryTokens, Math.max(512, Math.floor(total / 80)))
+    total = total - range.shadowedTokens + policy.checkpointReserveTokens
     checkpoints += 1
     minAfter = Math.min(minAfter, total)
     maxAfter = Math.max(maxAfter, total)

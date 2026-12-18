@@ -1,21 +1,18 @@
 /** Budget derivation and balanced span selection. */
 
 export const SAFETY_RATIO = 0.05
+/** Worst-case token cost of checkpoint framing and the memory authority preamble. */
+export const CHECKPOINT_OVERHEAD_TOKENS = 256
 export const DERIVED = Object.freeze({
   standardClear: 0.13,
   ptcClear: 0.007,
-  summary: 0.12,
-  memory: 0.06,
+  summary: 0.08,
+  memory: 0.03,
   evidence: 0.015,
 })
 
-/**
- * Convert model capacity and user factors into concrete token budgets.
- * @param config - factor config, optionally with a route override.
- * @param info - adapter model info.
- * @param header - latest durable request header.
- */
-export function resolvePolicy(config, info, header) {
+/** Resolve the hard request envelope without requiring factor feasibility. */
+export function resolveAdmission(info, header) {
   const contextWindow = info?.context?.contextWindow
   if (!Number.isSafeInteger(contextWindow) || contextWindow <= 0) {
     throw new Error(
@@ -28,14 +25,25 @@ export function resolvePolicy(config, info, header) {
     throw new Error('context-curator: the routed output reservation must be a non-negative integer')
   }
   const safety = Math.floor(contextWindow * SAFETY_RATIO)
-  const available = contextWindow - reserved - safety
-  if (available <= 0) {
+  const admission = contextWindow - reserved - safety
+  if (admission <= 0) {
     throw new Error(
       `context-curator: a ${contextWindow}-token window minus ${reserved} reserved output and `
       + `${safety} safety margin leaves no working budget`,
     )
   }
-  const pct = value => Math.floor(available * value / 100)
+  return { contextWindow, reserved, safety, admission }
+}
+
+/**
+ * Convert model capacity and user factors into concrete token budgets.
+ * @param config - factor config, optionally with a route override.
+ * @param info - adapter model info.
+ * @param header - latest durable request header.
+ */
+export function resolvePolicy(config, info, header) {
+  const { contextWindow, reserved, safety, admission } = resolveAdmission(info, header)
+  const pct = value => Math.floor(contextWindow * value / 100)
   const trigger = pct(config.triggerPercent)
   const target = pct(config.targetPercent)
   const retain = pct(config.retainPercent)
@@ -43,23 +51,51 @@ export function resolvePolicy(config, info, header) {
   if (target <= retain || trigger <= target) {
     throw new Error('context-curator: factor shares do not produce valid token budgets for this model')
   }
+  if (trigger > admission) {
+    throw new Error(
+      `context-curator: triggerPercent ${config.triggerPercent}% of ${contextWindow} is ${trigger} tokens, `
+      + `above the ${admission}-token admission budget after ${reserved} reserved output and ${safety} safety margin; `
+      + 'lower triggerPercent or the request output reservation',
+    )
+  }
+  if (minShadowTokens > trigger - target) {
+    throw new Error(
+      `context-curator: minShadowPercent ${config.minShadowPercent}% (${minShadowTokens} tokens) exceeds `
+      + `the trigger-to-target gap (${trigger - target} tokens) for this model`,
+    )
+  }
+  const summaryTokens = Math.max(128, Math.floor(target * DERIVED.summary))
+  const memoryTokens = Math.max(384, Math.floor(target * DERIVED.memory))
+  const checkpointOverheadTokens = Math.min(CHECKPOINT_OVERHEAD_TOKENS, Math.floor(target * 0.02))
+  const checkpointReserveTokens = summaryTokens
+    + (config.memory?.enabled === true ? memoryTokens : 0)
+    + checkpointOverheadTokens
+  if (retain + checkpointReserveTokens > target) {
+    throw new Error(
+      `context-curator: retain budget ${retain} plus checkpoint budget ${checkpointReserveTokens} `
+      + `exceeds target ${target}; raise targetPercent or lower retainPercent`,
+    )
+  }
   return Object.freeze({
     contextWindow,
     reserved,
     safety,
-    available,
-    /** The request envelope's hard admission limit. */
-    admission: available,
-    /** Start proactive curation here. Reaching it is not itself unsafe. */
+    available: admission,
+    /** The request envelope's hard admission limit after output and safety reservations. */
+    admission,
+    /** Measured context reaching this percentage of the full window starts proactive curation. */
     trigger,
+    /** Upper target for measured context after a checkpoint, including checkpoint content. */
     target,
     retain,
     minShadowTokens,
     minClearTokens: Math.max(1, Math.floor(trigger * DERIVED.standardClear)),
     ptcMinClearTokens: Math.max(1, Math.floor(trigger * DERIVED.ptcClear)),
-    summaryTokens: Math.max(512, Math.floor(target * DERIVED.summary)),
-    memoryTokens: Math.max(512, Math.floor(target * DERIVED.memory)),
-    evidenceTokens: Math.max(256, Math.floor(target * DERIVED.evidence)),
+    summaryTokens,
+    memoryTokens,
+    checkpointOverheadTokens,
+    checkpointReserveTokens,
+    evidenceTokens: Math.max(64, Math.floor(target * DERIVED.evidence)),
   })
 }
 
@@ -116,7 +152,16 @@ export function selectRange(input) {
   const estimate = Number.isFinite(input.summaryTokenEstimate) && input.summaryTokenEstimate > 0
     ? input.summaryTokenEstimate
     : 0
-  const desiredRetain = target === null ? 0 : Math.max(0, target - estimate)
+  const fixedOverhead = Number.isFinite(input.overheadTokens) && input.overheadTokens > 0
+    ? input.overheadTokens
+    : 0
+  // targetTokens bounds the whole measured context: system head, verbatim tail
+  // and the worst-case checkpoint budget. Keeping only target - estimate would
+  // overshoot by the protected system prompt.
+  const systemTokens = price(0, firstIdx)
+  const desiredRetain = target === null
+    ? 0
+    : Math.max(0, target - estimate - systemTokens - fixedOverhead)
   const baseBoundary = keepBoundary(retainTokens)
   const targetBoundary = desiredRetain > 0 ? keepBoundary(desiredRetain) : baseBoundary
   let keepFrom = Math.min(baseBoundary, targetBoundary)

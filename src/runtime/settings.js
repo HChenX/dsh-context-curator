@@ -7,13 +7,13 @@ export { mergeSettings }
 
 const baseConfig = z.object({
   triggerPercent: z.number().step(1).min(1).max(100).default(DEFAULTS.triggerPercent)
-    .description('Start a checkpoint after this percentage of the working budget.').volatile(),
+    .description('Quality-first trigger: start a checkpoint when measured context reaches this percentage of the context window.').volatile(),
   targetPercent: z.number().step(1).min(1).max(100).default(DEFAULTS.targetPercent)
-    .description('Desired working set after a checkpoint, as a percentage of the working budget.').volatile(),
+    .description('Budget target for measured context after a checkpoint, as a percentage of the context window, including system, tool and checkpoint overhead. An indivisible message can leave it slightly above target.').volatile(),
   retainPercent: z.number().step(1).min(1).max(100).default(DEFAULTS.retainPercent)
-    .description('Recent work kept verbatim, as a percentage of the working budget.').volatile(),
+    .description('Minimum recent work kept verbatim, as a percentage of the context window.').volatile(),
   minShadowPercent: z.number().step(1).min(1).max(100).default(DEFAULTS.minShadowPercent)
-    .description('Smallest span worth rewriting, as a percentage of the working budget.').volatile(),
+    .description('Smallest span worth rewriting, as a percentage of the context window; prevents frequent small rewrites and must fit between target and trigger.').volatile(),
   clearEnabled: z.boolean().default(DEFAULTS.clear.enabled)
     .description('Clear stale or duplicate tool results before checkpointing.').volatile(),
   memoryEnabled: z.boolean().default(DEFAULTS.memory.enabled)
@@ -22,8 +22,6 @@ const baseConfig = z.object({
     .description('Add a short focus card to the context.').volatile(),
   summaryLanguage: z.union(['auto', 'zh', 'en']).default(DEFAULTS.summary.language)
     .description('Language of generated summaries.').volatile(),
-  summarizationProvider: z.string().default(DEFAULTS.summarizationProvider).volatile(),
-  summarizationModel: z.string().default(DEFAULTS.summarizationModel).volatile(),
   stateDir: z.string().default(DEFAULTS.stateDir)
     .description('Optional explicit Curator private state directory.').volatile(),
   modelPolicies: z.array(z.any()).default(DEFAULTS.modelPolicies).volatile(),
@@ -71,8 +69,8 @@ const standardSchema = (() => {
 /**
  * Host configEditor/settings validate with this schema before persisting. A
  * plain object schema only checks fields one at a time, which would allow an
- * invalid budget relationship or a half pair of summary route fields to be
- * written and make every later compaction fail. The proxy keeps the exact
+ * invalid budget relationship to be written and make every later compaction
+ * fail. The proxy keeps the exact
  * object metadata/volatile paths for Loader and config forms, while every full
  * candidate is also checked against the same cross-field invariants the
  * runtime uses on read. Cordis calls Config["~standard"].validate(...), not

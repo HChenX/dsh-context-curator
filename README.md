@@ -6,16 +6,20 @@ A standalone context-compaction provider for DeepSeek Harness (DSH). Curator own
 
 ```powershell
 npm run pack
-dsh plugin --profile desktop add "file:$PWD\dist\hchenx-dsh-context-curator-0.7.0.tgz"
+dsh plugin --profile desktop add "file:$PWD\dist\hchenx-dsh-context-curator-1.0.0.tgz"
 ```
 
 Installing the bundle enables it automatically. The bundle patch disables the root native context providers. On startup, Curator replaces verified compaction groups in loaded agent presets, or mounts one guarded root engine in a preset-free profile. Existing agents keep their old revision until restarted.
+
+### Upgrading from 0.7.x
+
+1.0 removes the separate summary provider/model settings and tightens factor validation. Remove `summarizationProvider` and `summarizationModel` from any saved `curator-runtime` configuration (including empty values), then reset or adjust saved budget overrides that violate the new rules. A profile with the removed keys fails validation with an explicit unknown-key error until they are removed.
 
 Takeover is fail-closed: if a preset is incompatible or an update cannot be applied, Curator disables the native backends it can safely rewrite instead of handing compaction back to native. Health reports `failClosed` and any remaining `nativeResidual` (for example, when the host rejects an update or a third party changes the declaration). Teardown, disable and uninstall restore the original declarations.
 
 ## Behavior
 
-- Compaction prices DSH's claimed messages and model estimates, not provider-exact wire counts. Settings and routing are frozen per transaction; model switches price the destination route. Provider overflow remains the final recovery boundary.
+- Compaction uses the current request's model route (there is no separate summary model) and prices DSH's claimed messages and model estimates, not provider-exact wire counts. Settings and routing are frozen per transaction; model switches price the destination route. Provider overflow remains the final recovery boundary.
 - A versioned transaction sidecar records intent before summarization and the validated result before the summary, replacement and close batch. Commit requires a confirmed `sessions.flush`. Recovery validates existing markers, appends only the missing suffix, and isolates contradictory evidence for operator review. A crash-closed turn with no landed summary/replacement is downgraded to a retryable failure rather than blocking the session forever.
 - Oversized inputs are summarized in stages. Clipped material is written to an omission record first and the checkpoint carries a manifest or preview with a `context_recall` pointer. Deleted/superseded facts and forgotten sessions remain unavailable to recall.
 - Memory distinguishes binding user/operator directives from observations. It is deliberately conservative: only explicit standing language is promoted automatically; ambiguous text stays a request. Every active directive, goal, todo or error is either resident or listed by exact ID in the memory ledger, and can be paged with `context_recall id=<id>` / `factOffset`.
@@ -23,7 +27,7 @@ Takeover is fail-closed: if a preset is incompatible or an update cannot be appl
 
 ## Settings and data
 
-Defaults: checkpoint at 53% of the working budget, target 21%, retain the last 4%, minimum rewrite span 11%; clearing is off; memory and focus are on. Percentages are shares of the model window after output reservation and a 5% safety margin. Invalid combinations and mistyped fields are rejected without changing the persisted value.
+Defaults are quality-first: start a checkpoint at 20% of the full model context window, aim for a 12% post-checkpoint total (including the summary, memory, system, tool and checkpoint overhead), keep at least the newest 4% verbatim, and require a rewritten span of at least 8%; clearing is off; memory and focus are on. The low trigger keeps prompts out of the long-context degradation range before quality drops. The low target restores as much recent verbatim work as fits after the checkpoint reserve, keeps the next prompts shorter and leaves a wide trigger-to-target gap so checkpoints are infrequent and the prefix cache stays intact. Target is a budget target: a single indivisible message or protected block can leave measured context slightly above it. Trigger must fit within the window after output reservation and the 5% safety margin. Target must fit the recent-work floor plus the checkpoint reserve, and the minimum span must fit between target and trigger. Invalid combinations and mistyped fields are rejected without changing the persisted value.
 
 State lives under `$DSH_HOME/context-curator` (default `~/.dsh/context-curator`); set `stateDir` in the curator row to override it. Memory can be inspected or edited offline without a running Harness:
 
@@ -46,7 +50,7 @@ npm run verify:host
 npm run verify:browser
 ```
 
-Tests and host checks use throwaway profiles and send no model requests. `verify:browser` needs the devDependencies installed and Edge/Chrome.
+Run these commands from a source checkout; the installed plugin tarball contains only the runtime files and the offline memory/bench helpers. Tests and host checks use throwaway profiles and send no model requests. `verify:browser` needs the devDependencies installed and Edge/Chrome.
 
 Curator does not modify DSH source or the real user profile. It does not provide provider-exact token counts, host-issued fencing, ownership while unloaded, instant switching for running agents, or an atomic host-wide boot barrier. A crash after a model call but before persisting a validated result can repeat that call without committing a partial summary; contradictory or unverifiable state requires operator review. A preset changed by a third party, or a host that rejects every update, cannot be disarmed automatically and remains visible in health. Retained old revisions continue using their original backend until released. Large memory and omission logs are scanned linearly; review their size in long-lived sessions.
 

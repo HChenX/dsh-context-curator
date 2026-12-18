@@ -551,8 +551,18 @@ async function applyImport(page, value) {
   await applyButton.waitFor({ state: 'visible', timeout: 10_000 })
   await traceUi(page, 'before apply import click')
   const mark = await markUi(page)
-  await applyButton.click()
-  return mark
+  let lastError
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await dismissModals(page)
+    try {
+      await applyButton.click({ timeout: 5_000 })
+      return mark
+    } catch (error) {
+      lastError = error
+      await pollPause(200)
+    }
+  }
+  throw lastError ?? new Error('browser verification failed: could not apply import')
 }
 
 async function collectFailureDiagnostics(error) {
@@ -649,35 +659,40 @@ try {
   stage = 'open curator settings page'
   await openCurator(page, server.url)
   const triggerInput = page.locator('[data-field="triggerPercent"] input')
-  await waitForValue(triggerInput, '53', 'default trigger is not 53 before changes', 8_000)
+  await waitForValue(triggerInput, '20', 'default trigger is not 20 before changes', 8_000)
+  await waitForValue(page.locator('[data-field="targetPercent"] input'), '12', 'default target is not 12 before changes', 8_000)
 
-  // 1. Atomic multi-field import including a per-model policy and summary route.
+  // 1. Atomic multi-field import including a per-model policy, with no summary route.
   stage = 'atomic multi-field import'
   const policy = [{
     provider: 'test-route', model: 'test-model',
     triggerPercent: 60, targetPercent: 20, retainPercent: 5, minShadowPercent: 8,
-    summarizationProvider: 'summary-p', summarizationModel: 'summary-m',
   }]
   let importMark = await applyImport(page, {
     format: 'dsh-context-curator/settings', version: 1, namespace: 'curator-runtime',
     values: {
-      triggerPercent: 60, summarizationProvider: 'route-p', summarizationModel: 'route-m',
+      triggerPercent: 60, targetPercent: 24, retainPercent: 6, minShadowPercent: 8,
       modelPolicies: policy,
     },
   })
   await waitForNewRoleMessage(page, 'status', /已导入|Applied/, importMark, 'import success status')
   let saved = await waitForConfig(config => config.triggerPercent === 60
-    && config.summarizationProvider === 'route-p' && config.summarizationModel === 'route-m',
+    && config.targetPercent === 24 && config.retainPercent === 6 && config.minShadowPercent === 8,
   'imported settings were not persisted together')
-  check(saved.triggerPercent === 60, 'imported trigger was not persisted')
-  check(saved.summarizationProvider === 'route-p' && saved.summarizationModel === 'route-m', 'summary route pair was not persisted')
+  check(saved.triggerPercent === 60 && saved.targetPercent === 24, 'imported budget factors were not persisted')
+  check(saved.retainPercent === 6 && saved.minShadowPercent === 8, 'imported retention or minimum span was not persisted')
+  check(!('summarizationProvider' in saved) && !('summarizationModel' in saved),
+    'removed summary route fields were persisted')
   check(Array.isArray(saved.modelPolicies) && saved.modelPolicies.length === 1, 'model policy was not persisted')
+  check(await page.locator('#curator-field-summarizationProvider').count() === 0
+    && await page.locator('#curator-field-summarizationModel').count() === 0,
+  'removed summary route controls are still rendered')
   await waitForValue(triggerInput, '60', 'settings form did not render the imported value')
   const alertsAfterValidImport = await page.getByRole('alert').allTextContents()
   check(alertsAfterValidImport.length === 0,
     `valid import displayed an unexpected alert: ${alertsAfterValidImport.join(' | ')}`)
 
-  // 2. Illegal relations and a half-paired route must be rejected without file changes.
+  // 2. Illegal relations and removed summary-route fields must be rejected without file changes.
   stage = 'illegal percentage relation import'
   await stableFile(manualLayer)
   const beforeInvalid = JSON.stringify(sectionConfig().config)
@@ -686,49 +701,31 @@ try {
   await stableFile(manualLayer)
   check(JSON.stringify(sectionConfig().config) === beforeInvalid, 'illegal percentage relation was persisted')
 
-  stage = 'half-paired summary route import'
+  stage = 'removed summary route import'
   importMark = await applyImport(page, { values: { summarizationProvider: 'provider-only', summarizationModel: '' } })
-  await waitForNewRoleMessage(page, 'alert', /provider|model|成对|pair/i, importMark, 'half-paired summary route alert')
+  await waitForNewRoleMessage(page, 'alert', /no recognized|没有识别/i, importMark, 'removed summary route alert')
   await stableFile(manualLayer)
-  check(JSON.stringify(sectionConfig().config) === beforeInvalid, 'half-paired summary route was persisted')
+  check(JSON.stringify(sectionConfig().config) === beforeInvalid, 'removed summary route fields were persisted')
   check(await triggerInput.inputValue() === '60', 'rejected imports changed the rendered percentage')
 
-  // 3. The dedicated route buttons save and clear provider+model atomically.
-  stage = 'save summary route pair'
-  await dismissModals(page)
-  await fillStable(page, page.locator('#curator-field-summarizationProvider'), 'pair-p')
-  await fillStable(page, page.locator('#curator-field-summarizationModel'), 'pair-m')
-  await dismissModals(page)
-  const saveRoute = page.getByRole('button', { name: /^(保存摘要路由|Save route)$/ })
-  const clearRoute = page.getByRole('button', { name: /^(清除摘要路由|Clear route)$/ })
-  let routeMark = await markUi(page)
-  await saveRoute.click()
-  await waitForNewRoleMessage(page, 'status', /原子保存|atomic pair/i, routeMark, 'route save status')
-  saved = await waitForConfig(config => config.summarizationProvider === 'pair-p'
-    && config.summarizationModel === 'pair-m', 'route save did not persist both fields')
-  check(saved.summarizationProvider === 'pair-p' && saved.summarizationModel === 'pair-m', 'route save did not persist both fields')
+  stage = 'illegal span relation import'
+  importMark = await applyImport(page, { values: { triggerPercent: 60, targetPercent: 55, retainPercent: 6, minShadowPercent: 8 } })
+  await waitForNewRoleMessage(page, 'alert', /minShadow|Smallest span|最小整理/i, importMark, 'illegal span relation alert')
+  await stableFile(manualLayer)
+  check(JSON.stringify(sectionConfig().config) === beforeInvalid, 'illegal span relation was persisted')
+  check(await triggerInput.inputValue() === '60', 'rejected span import changed the rendered percentage')
 
-  stage = 'clear summary route pair'
+  // 3. A direct numeric edit still persists through the ordinary field path.
+  stage = 'direct numeric field write'
   await dismissModals(page)
-  routeMark = await markUi(page)
-  await clearRoute.click()
-  await waitForNewRoleMessage(page, 'status', /原子保存|atomic pair/i, routeMark, 'route clear status')
-  saved = await waitForConfig(config => !config.summarizationProvider
-    && !config.summarizationModel, 'route clear did not clear both fields together')
-  check(!saved.summarizationProvider && !saved.summarizationModel, 'route clear did not clear both fields together')
-  await waitForValue(page.locator('#curator-field-summarizationProvider'), '', 'route clear did not clear the provider field')
-  await waitForValue(page.locator('#curator-field-summarizationModel'), '', 'route clear did not clear the model field')
-
-  stage = 'second summary route save'
-  await dismissModals(page)
-  await fillStable(page, page.locator('#curator-field-summarizationProvider'), 'pair-p')
-  await fillStable(page, page.locator('#curator-field-summarizationModel'), 'pair-m')
-  await dismissModals(page)
-  routeMark = await markUi(page)
-  await saveRoute.click()
-  await waitForNewRoleMessage(page, 'status', /原子保存|atomic pair/i, routeMark, 'second route save status')
-  await waitForConfig(config => config.summarizationProvider === 'pair-p'
-    && config.summarizationModel === 'pair-m', 'second route save did not persist both fields')
+  const targetInput = page.locator('[data-field="targetPercent"] input')
+  await fillStable(page, targetInput, '25')
+  await targetInput.press('Enter')
+  saved = await waitForConfig(config => config.targetPercent === 25, 'direct targetPercent write did not persist')
+  check(saved.targetPercent === 25, 'direct targetPercent write did not persist')
+  // form.set resolves after the host accepts it; allow the config controller
+  // to publish the new snapshot to the form before exporting that snapshot.
+  await pollPause(4_000)
 
   // 4. Export is versioned; modifying and importing an export applies as one mutation and survives reload.
   stage = 'export settings JSON'
@@ -741,25 +738,29 @@ try {
   const exported = JSON.parse(readFileSync(exportPath, 'utf8'))
   check(exported.format === 'dsh-context-curator/settings' && exported.version === 1
     && exported.namespace === 'curator-runtime', 'exported JSON has the wrong envelope')
-  check(exported.values.triggerPercent === 60 && exported.values.summarizationProvider === 'pair-p'
-    && exported.values.summarizationModel === 'pair-m', 'exported values do not match the saved settings')
+  check(exported.values.triggerPercent === 60 && exported.values.targetPercent === 25
+    && exported.values.retainPercent === 6 && exported.values.minShadowPercent === 8,
+  `exported values do not match the saved settings: ${JSON.stringify(exported.values)}`)
+  check(!('summarizationProvider' in exported.values) && !('summarizationModel' in exported.values),
+    'exported values still contain the removed summary route')
 
   stage = 'import modified export'
   exported.values.triggerPercent = 56
   importMark = await applyImport(page, exported)
   await waitForNewRoleMessage(page, 'status', /已导入|Applied/, importMark, 'exported settings import status')
   saved = await waitForConfig(config => config.triggerPercent === 56
-    && config.summarizationProvider === 'pair-p' && config.summarizationModel === 'pair-m',
+    && config.targetPercent === 25,
   're-imported export did not persist atomically')
-  check(saved.triggerPercent === 56 && saved.summarizationProvider === 'pair-p'
-    && saved.summarizationModel === 'pair-m', 're-imported export did not persist atomically')
+  check(saved.triggerPercent === 56 && saved.targetPercent === 25, 're-imported export did not persist atomically')
 
   // Reload the authenticated page against the same host and reopen the page.
   stage = 'page reload persistence'
   await openCurator(page, server.url)
   await waitForValue(page.locator('[data-field="triggerPercent"] input'), '56', 'reloaded page lost triggerPercent')
-  await waitForValue(page.locator('#curator-field-summarizationProvider'), 'pair-p', 'reloaded page lost the route provider')
-  await waitForValue(page.locator('#curator-field-summarizationModel'), 'pair-m', 'reloaded page lost the route model')
+  await waitForValue(page.locator('[data-field="targetPercent"] input'), '25', 'reloaded page lost targetPercent')
+  check(await page.locator('#curator-field-summarizationProvider').count() === 0
+    && await page.locator('#curator-field-summarizationModel').count() === 0,
+  'reloaded page still renders removed summary route controls')
 
   // 5. Restart the real host with the same throwaway profile and verify persistence from disk.
   stage = 'restart host and verify persistence'
@@ -777,11 +778,11 @@ try {
   activePage = restartedPage
   await openCurator(restartedPage, server.url)
   await waitForValue(restartedPage.locator('[data-field="triggerPercent"] input'), '56', 'triggerPercent did not survive host restart')
-  await waitForValue(restartedPage.locator('#curator-field-summarizationProvider'), 'pair-p', 'summary route provider did not survive host restart')
-  await waitForValue(restartedPage.locator('#curator-field-summarizationModel'), 'pair-m', 'summary route model did not survive host restart')
+  await waitForValue(restartedPage.locator('[data-field="targetPercent"] input'), '25', 'targetPercent did not survive host restart')
   saved = sectionConfig().config
-  check(saved.triggerPercent === 56 && saved.summarizationProvider === 'pair-p'
-    && saved.summarizationModel === 'pair-m', 'persisted patch after restart does not match the browser')
+  check(saved.triggerPercent === 56 && saved.targetPercent === 25
+    && saved.retainPercent === 6 && saved.minShadowPercent === 8,
+  'persisted patch after restart does not match the browser')
 
   stage = 'final invariants'
   check(observed.pageErrors.length === 0, `browser page errors: ${observed.pageErrors.map(error => error.message).join('; ')}`)
@@ -802,9 +803,10 @@ try {
     checks: {
       importedAtomicMultiField: true,
       illegalBudgetRelationRejectedWithoutPersistence: true,
-      halfPairedRouteRejectedWithoutPersistence: true,
-      routePairSavedTogether: true,
-      routePairClearedTogether: true,
+      removedSummaryRouteRejectedWithoutPersistence: true,
+      illegalSpanRelationRejectedWithoutPersistence: true,
+      removedSummaryRouteControlsAbsent: true,
+      directFieldWritePersisted: true,
       exportEnvelope: { format: exported.format, version: exported.version, namespace: exported.namespace },
       exportedImportRoundTrip: true,
       pageReloadPersistence: true,
@@ -812,8 +814,8 @@ try {
       finalValues: {
         triggerPercent: saved.triggerPercent,
         targetPercent: saved.targetPercent,
-        summarizationProvider: saved.summarizationProvider,
-        summarizationModel: saved.summarizationModel,
+        retainPercent: saved.retainPercent,
+        minShadowPercent: saved.minShadowPercent,
         modelPolicies: Array.isArray(saved.modelPolicies) ? saved.modelPolicies.length : 0,
       },
     },

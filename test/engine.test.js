@@ -70,7 +70,14 @@ class CompactionSession {
 
 function engineFor(session, { failPressure = false } = {}) {
   const engine = Object.create(CuratorEngine.prototype)
-  engine.initialConfig = { memory: { enabled: false }, focus: { enabled: false } }
+  engine.initialConfig = {
+    triggerPercent: 60,
+    targetPercent: 20,
+    retainPercent: 5,
+    minShadowPercent: 8,
+    memory: { enabled: false },
+    focus: { enabled: false },
+  }
   engine.defaults = resolveConfig({})
   engine.modelInfo = new Map()
   engine.failureBackoff = new WeakMap()
@@ -128,6 +135,26 @@ test('backoff is consulted only when the current request actually needs curation
   await assert.rejects(
     engine.pressure({ session }, session.requestHeader(), signal, { recordBackoff: true }),
     error => error.code === 'CURATION_BACKOFF',
+  )
+})
+
+test('a below-admission request is not failed by a trigger that exceeds admission', async () => {
+  const session = new EngineSession(100)
+  session.header = { config: { provider: 'p', model: 'm', maxTokens: 200 }, tools: [] }
+  const engine = engineFor(session)
+  engine.initialConfig = {
+    triggerPercent: 90,
+    targetPercent: 20,
+    retainPercent: 5,
+    minShadowPercent: 8,
+    memory: { enabled: false },
+    focus: { enabled: false },
+  }
+  assert.equal(await engine.compactIfNeeded({ session }, 'pressure', signal), null)
+  session.totalTokens = 800
+  await assert.rejects(
+    engine.compactIfNeeded({ session }, 'pressure', signal),
+    /above the .* admission budget/,
   )
 })
 
@@ -193,6 +220,10 @@ test('model switch does not defer a recovery failure inside the destination enve
   ctx.provide('tools', { register() { return () => {} } })
   const engine = new CuratorEngine(ctx, {
     stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-engine-switch-fatal-')),
+    triggerPercent: 60,
+    targetPercent: 20,
+    retainPercent: 5,
+    minShadowPercent: 8,
     memory: { enabled: false },
     focus: { enabled: false },
   })
@@ -306,6 +337,10 @@ test('the registered pre-step hook enters through the real Cordis waterfall belo
   ctx.provide('tools', { register() { return () => {} } })
   const engine = new CuratorEngine(ctx, {
     stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-engine-hook-')),
+    triggerPercent: 60,
+    targetPercent: 20,
+    retainPercent: 5,
+    minShadowPercent: 8,
     memory: { enabled: false },
     focus: { enabled: false },
   })
@@ -369,7 +404,7 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     async resolveModelInfo(provider) {
       if (provider === 'summary') return { context: { contextWindow: 50_000 }, defaultMaxTokens: 2_048 }
       if (provider === 'medium') return { context: { contextWindow: 4_000 }, defaultMaxTokens: 0 }
-      if (provider === 'small') return { context: { contextWindow: 1_500 }, defaultMaxTokens: 0 }
+      if (provider === 'small') return { context: { contextWindow: 1_200 }, defaultMaxTokens: 0 }
       return { context: { contextWindow: 3_000 }, defaultMaxTokens: 0 }
     },
     async *stream() {
@@ -383,8 +418,32 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
   ctx.provide('tools', { register() { return () => {} } })
   const engine = new CuratorEngine(ctx, {
     stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-engine-compact-')),
-    summarizationProvider: 'summary',
-    summarizationModel: 'summary-model',
+    modelPolicies: [
+      {
+        provider: 'main',
+        model: 'main',
+        triggerPercent: 53,
+        targetPercent: 24,
+        retainPercent: 6,
+        minShadowPercent: 8,
+      },
+      {
+        provider: 'medium',
+        model: 'medium',
+        triggerPercent: 53,
+        targetPercent: 24,
+        retainPercent: 6,
+        minShadowPercent: 8,
+      },
+      {
+        provider: 'small',
+        model: 'small',
+        triggerPercent: 55,
+        targetPercent: 50,
+        retainPercent: 5,
+        minShadowPercent: 1,
+      },
+    ],
   })
   await engine[Service.init]()
   try {
@@ -392,7 +451,12 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     session.append('system/message', { content: [{ type: 'text', text: 'system prompt' }], source: { kind: 'system' } }, { surfaceOp: 'append' })
     for (let index = 0; index < 20; index += 1) {
       session.append('user/message', {
-        content: [{ type: 'text', text: `Always keep instruction ${index}: ${'evidence '.repeat(48)}` }],
+        content: [{
+          type: 'text',
+          text: index === 0
+            ? `Always keep instruction 0: ${'evidence '.repeat(48)}`
+            : `Continue work item ${index}: ${'evidence '.repeat(120)}`,
+        }],
         source: { kind: 'user' },
       }, { surfaceOp: 'append' })
     }
@@ -417,6 +481,8 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     const health = engine.sessionHealth.get(session.id)
     assert.equal(health.phase, 'idle')
     assert.ok(health.lastCheckpoint.after < health.lastCheckpoint.before)
+    const mainCalls = summaryCalls
+    assert.ok(mainCalls > 1, 'a large span on a small window is staged inside the current model')
 
     const switched = await ctx.waterfall('agent/pre-step', {
       agent,
@@ -431,7 +497,7 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     const switchedHealth = engine.sessionHealth.get(session.id)
     assert.equal(switchedHealth.provider, 'medium')
     assert.ok(switchedHealth.totalTokens <= 2_014)
-    assert.equal(summaryCalls, 1)
+    assert.equal(summaryCalls, mainCalls, 'a destination with enough room makes no extra model request')
 
     const smaller = await ctx.waterfall('agent/pre-step', {
       agent,
@@ -484,8 +550,6 @@ test('emergency summarization reports an unavailable memory store instead of wed
     stateDir: notDirectory,
     memory: { enabled: true },
     focus: { enabled: false },
-    summarizationProvider: '',
-    summarizationModel: '',
   }
   engine.defaults = resolveConfig({})
   engine.ctx = ctx
@@ -528,6 +592,10 @@ test('provider-confirmed overflow allows memory degradation even when the token 
   })
   const engine = new CuratorEngine(ctx, {
     stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-mem-overflow-')),
+    triggerPercent: 60,
+    targetPercent: 20,
+    retainPercent: 5,
+    minShadowPercent: 8,
     memory: { enabled: false },
     focus: { enabled: false },
   })

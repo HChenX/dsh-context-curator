@@ -13,7 +13,7 @@ import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { Service } from '@deepseek-ai/cordis'
 import { resolveConfig, applyModelPolicy } from '../runtime/config.js'
 import { mergeSettings, Config } from '../runtime/settings.js'
-import { resolvePolicy, selectRange } from './policy.js'
+import { resolveAdmission, resolvePolicy, selectRange } from './policy.js'
 import { planClearInputs } from './clear-apply.js'
 import { READ_ONLY_TOOLS, POLL_TOOLS } from '../runtime/config.js'
 import { captureFocusSnapshot, registerFocus } from '../focus/focus.js'
@@ -295,15 +295,15 @@ export class CuratorEngine extends CompactionEngine {
               provider: safety.target.provider,
               model: safety.target.model,
               totalTokens: safety.total,
-              triggerAt: safety.policy.trigger,
-              target: safety.policy.target,
-              admission: safety.policy.admission,
+              triggerAt: safety.policy?.trigger ?? null,
+              target: safety.policy?.target ?? null,
+              admission: safety.admission,
             })
             this.log('pressure-deferred', {
               reason: 'switch-backoff-inside-safety-envelope',
               total: safety.total,
-              trigger: safety.policy.trigger,
-              admission: safety.policy.admission,
+              trigger: safety.policy?.trigger ?? null,
+              admission: safety.admission,
               provider: safety.target.provider,
               model: safety.target.model,
             })
@@ -322,8 +322,8 @@ export class CuratorEngine extends CompactionEngine {
             this.log('pressure-deferred', {
               reason: 'switch-attempt-failed-inside-safety-envelope',
               total: safety.total,
-              trigger: safety.policy.trigger,
-              admission: safety.policy.admission,
+              trigger: safety.policy?.trigger ?? null,
+              admission: safety.admission,
               error: error instanceof Error ? error.message : String(error),
               errorCode: error?.code,
               provider: safety.target.provider,
@@ -472,17 +472,22 @@ export class CuratorEngine extends CompactionEngine {
     const target = routeOf(header)
     if (target === null) return null
     const info = await this.infoFor(target, signal)
-    const policy = resolvePolicy(
-      applyModelPolicy(this.effective(), target.provider, target.model),
-      info,
-      header,
-    )
+    const hard = resolveAdmission(info, header)
+    let policy = null
+    let configError
+    try {
+      policy = resolvePolicy(applyModelPolicy(this.effective(), target.provider, target.model), info, header)
+    } catch (error) {
+      configError = error
+    }
     const measurement = this.ctx.tokenMeter.measure(session, header)
     const total = measurement.totalTokens + Math.max(0, pendingTokens)
     return {
-      safe: total <= policy.admission,
+      safe: total <= hard.admission,
       total,
       policy,
+      admission: hard.admission,
+      configError,
       target,
     }
   }
@@ -868,9 +873,14 @@ export class CuratorEngine extends CompactionEngine {
     const policy = resolvePolicy(config, info, header)
     const effective = () => {
       const raw = this.ctx.tokenMeter.measure(session, header)
-      return pendingTokens > 0
+      const measurement = pendingTokens > 0
         ? { ...raw, totalTokens: raw.totalTokens + pendingTokens }
         : raw
+      const surfaceTokens = (raw.nodes ?? []).reduce((sum, node) => sum + node.tokens, 0)
+      return {
+        ...measurement,
+        overheadTokens: Math.max(0, raw.totalTokens - surfaceTokens) + Math.max(0, pendingTokens),
+      }
     }
     let measurement = effective()
     // Freeze urgency for this recovery. A later round becoming smaller does
@@ -930,7 +940,8 @@ export class CuratorEngine extends CompactionEngine {
             minShadowTokens: policy.minShadowTokens,
             protectedIndex: protectedIndex(session),
             targetTokens: policy.target,
-            summaryTokenEstimate: 0,
+            summaryTokenEstimate: policy.checkpointReserveTokens,
+            overheadTokens: measurement.overheadTokens,
           })
         } catch (error) {
           this.log('pressure-failed', {
@@ -1048,7 +1059,7 @@ export class CuratorEngine extends CompactionEngine {
           lastFailure: null,
         })
         if (measurement.totalTokens <= policy.target) break
-        if (!ignoreTrigger && measurement.totalTokens < policy.trigger) break
+        if (measurement.totalTokens < policy.trigger) break
         if (measurement.totalTokens >= before) {
           if (measurement.totalTokens > policy.admission) {
             const error = new Error('checkpoint did not reduce measured context pressure')
@@ -1141,8 +1152,8 @@ export class CuratorEngine extends CompactionEngine {
           this.log('pressure-deferred', {
             reason: 'attempt-failed-inside-safety-envelope',
             total: safety.total,
-            trigger: safety.policy.trigger,
-            admission: safety.policy.admission,
+            trigger: safety.policy?.trigger ?? null,
+            admission: safety.admission,
             error: error instanceof Error ? error.message : String(error),
             errorCode: error?.code,
             provider: safety.target.provider,

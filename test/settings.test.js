@@ -11,35 +11,38 @@ test('the Host Config schema rejects illegal cross-field settings before they ca
   assert.ok(Object.keys(Config.dict).includes('triggerPercent'))
   assert.throws(() => Config({ triggerPercent: 20, targetPercent: 24 }), /targetPercent must be below triggerPercent/)
   assert.throws(() => Config({ targetPercent: 5, retainPercent: 6 }), /retainPercent must be below targetPercent/)
-  assert.throws(() => Config({ summarizationProvider: 'p' }), /set together/)
-  assert.throws(() => Config({ summarizationModel: 'm' }), /set together/)
+  assert.throws(() => Config({ triggerPercent: 53, targetPercent: 50, retainPercent: 6, minShadowPercent: 8 }),
+    /minShadowPercent must not exceed triggerPercent - targetPercent/)
+  assert.throws(() => Config({ triggerPercent: 60, targetPercent: 10, retainPercent: 9, minShadowPercent: 5 }),
+    /retainPercent plus the checkpoint budget must fit within targetPercent/)
+  assert.throws(() => Config({ summarizationProvider: 'p' }), /unknown/i)
+  assert.throws(() => Config({ summarizationModel: 'm' }), /unknown/i)
   assert.throws(() => Config({ modelPolicies: [null] }), /must be an object/)
   assert.throws(() => Config({ modelPolicies: [{
     provider: 'p', model: 'm', triggerPercent: 60,
   }] }), /must set all four/)
   assert.throws(() => Config({ modelPolicies: [{
     provider: 'p', model: 'm', summarizationProvider: 'sp',
-  }] }), /set together/)
-  const valid = Config({ triggerPercent: 60, summarizationProvider: 'sp', summarizationModel: 'sm' })
+  }] }), /unknown/i)
+  const valid = Config({ triggerPercent: 60, memoryEnabled: false })
   assert.equal(valid.triggerPercent.get(), 60)
   assert.deepEqual(Config.simplify(valid), {
     triggerPercent: 60,
-    summarizationProvider: 'sp',
-    summarizationModel: 'sm',
+    memoryEnabled: false,
   })
-  assert.throws(() => mergeSettings(DEFAULTS, { summarizationProvider: 'only-one' }), /set together/)
+  assert.throws(() => mergeSettings(DEFAULTS, { summarizationProvider: 'only-one' }), /unknown config key/)
 })
 
 test('model policy snapshots are frozen as a whole, not just their nested values', () => {
   const config = resolveConfig({
     modelPolicies: [{
       provider: 'p', model: 'm', triggerPercent: 60, targetPercent: 20, retainPercent: 5,
-      minShadowPercent: 8, summarizationProvider: 'sp', summarizationModel: 'sm',
+      minShadowPercent: 8,
     }],
   })
   const effective = applyModelPolicy(config, 'p', 'm')
   assert.equal(Object.isFrozen(effective), true)
-  assert.equal(effective.summarizationProvider, 'sp')
+  assert.equal(effective.targetPercent, 20)
 })
 
 test('a root engine defers to the preset-scoped compaction owner for preset Agents', () => {
@@ -78,18 +81,20 @@ test('the Host standard-schema validation entry rejects illegal settings directl
   for (const invalid of [
     { triggerPercent: 20, targetPercent: 24 },
     { targetPercent: 5, retainPercent: 6 },
+    { triggerPercent: 53, targetPercent: 50, retainPercent: 6, minShadowPercent: 8 },
+    { triggerPercent: 60, targetPercent: 10, retainPercent: 9, minShadowPercent: 5 },
     { summarizationProvider: 'only-one' },
     { summarizationModel: 'only-one' },
     { modelPolicies: [null] },
     { modelPolicies: [{ provider: 'p', model: 'm', triggerPercent: 60 }] },
     { modelPolicies: [{
-      provider: 'p', model: 'm', summarizationProvider: 'sp',
+      provider: 'p', model: 'm', summarizationProvider: 'sp', summarizationModel: 'sm',
     }] },
   ]) {
     const result = standard.validate(invalid)
     assert.equal('issues' in result, true, `${JSON.stringify(invalid)} must return validation issues`)
-    assert.throws(() => resolveHostConfig({ Config }, invalid), /invalid|below|together|object|four/i)
-    assert.throws(() => Config(invalid), /below|together|object|four/i)
+    assert.throws(() => resolveHostConfig({ Config }, invalid), /invalid|below|exceed|fit|unknown|object|four/i)
+    assert.throws(() => Config(invalid), /below|exceed|fit|unknown|object|four/i)
   }
 })
 
@@ -99,19 +104,15 @@ test('Host validation accepts partial legal updates and explicit resets without 
   assert.equal('issues' in triggerOnly, false)
   assert.equal(triggerOnly.value.triggerPercent.get(), 60)
   assert.equal(Config.simplify(triggerOnly.value).triggerPercent, 60)
-  const routeOnly = standard.validate({
-    summarizationProvider: 'sp', summarizationModel: 'sm',
-  })
-  assert.equal('issues' in routeOnly, false)
-  assert.equal(routeOnly.value.summarizationProvider.get(), 'sp')
-  const reset = standard.validate({ summarizationProvider: '', summarizationModel: '' })
-  assert.equal('issues' in reset, false)
+  const partial = standard.validate({ retainPercent: 5 })
+  assert.equal('issues' in partial, false)
+  assert.equal(partial.value.retainPercent.get(), 5)
   const empty = standard.validate({})
   assert.equal('issues' in empty, false)
   const validPolicy = standard.validate({
     modelPolicies: [{
       provider: 'p', model: 'm', triggerPercent: 60, targetPercent: 20, retainPercent: 5,
-      minShadowPercent: 8, summarizationProvider: 'sp', summarizationModel: 'sm',
+      minShadowPercent: 8,
     }],
   })
   assert.equal('issues' in validPolicy, false)
@@ -128,6 +129,8 @@ test('Host settings reject mistyped, nested-only and unknown fields instead of s
     { stateDir: 5 },
     { memoryEnabled: 'false' },
     { summaryLanguage: 'fr' },
+    { summarizationProvider: 'sp' },
+    { summarizationModel: 'sm' },
     { memory: { enabled: false } },
     { bogusKey: true },
   ]) {

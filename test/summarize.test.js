@@ -74,14 +74,12 @@ const userEvent = {
   data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Keep the public API stable.' }] },
 }
 
-test('routed model policy decides both summary route and cap exactly once', async () => {
+test('routed model policy decides the cap while compaction uses the current route', async () => {
   const config = resolveConfig({
     memory: { enabled: false },
     modelPolicies: [{
       provider: 'routed',
       model: 'main',
-      summarizationProvider: 'summary-p',
-      summarizationModel: 'summary-m',
       triggerPercent: 50,
       targetPercent: 20,
       retainPercent: 5,
@@ -94,18 +92,16 @@ test('routed model policy decides both summary route and cap exactly once', asyn
   const result = await summarizeCurator(ctx, config, {
     messages: [{ role: 'user', content: userEvent.data.content }],
   }, agent)
-  assert.equal(calls[0].provider, 'summary-p')
-  assert.equal(calls[0].model, 'summary-m')
-  assert.equal(calls[0].maxTokens, 2083)
-  assert.equal(result.provider, 'summary-p')
-  assert.equal(result.maxTokens, 2083)
+  assert.equal(calls[0].provider, 'routed')
+  assert.equal(calls[0].model, 'main')
+  assert.equal(calls[0].maxTokens, 1600)
+  assert.equal(result.provider, 'routed')
+  assert.equal(result.maxTokens, 1600)
 })
 
 test('evidence-backed summary uses the live route and factor cap', async () => {
   const config = resolveConfig({
     memory: { enabled: false },
-    summarizationProvider: 'alternate',
-    summarizationModel: 'alternate-model',
   })
   const calls = []
   const ctx = ctxWith(['live summary'], calls)
@@ -116,8 +112,9 @@ test('evidence-backed summary uses the live route and factor cap', async () => {
   ]
   const agent = { session: new SummarySession([userEvent]), options: {} }
   const result = await summarizeCurator(ctx, config, { messages }, agent)
-  assert.equal(calls[0].provider, 'alternate')
-  assert.equal(calls[0].maxTokens, 2187)
+  assert.equal(calls[0].provider, 'routed')
+  assert.equal(calls[0].model, 'main')
+  assert.equal(calls[0].maxTokens, 960)
   const instruction = calls[0].messages.at(-1).content[0].text
   assert.match(instruction, /EVIDENCE \(deterministic extraction/)
   assert.equal(result.summary.some(block => block.type === 'text'), true)
@@ -155,6 +152,10 @@ test('memory ledger is appended deterministically and missing coverage retries o
 test('summary retry respects both the doubled cap and available context capacity', async () => {
   const config = resolveConfig({
     memory: { enabled: false },
+    triggerPercent: 40,
+    targetPercent: 20,
+    retainPercent: 5,
+    minShadowPercent: 8,
   })
   const calls = []
   let attempts = 0
@@ -204,6 +205,28 @@ test('an input larger than the summary model is staged inside the curator and st
   assert.match(result.summary.map(block => block.text).join('\n'), /staged factual note/)
 })
 
+test('staged summary calls stay within the lowered summary allocation', async () => {
+  const config = resolveConfig({
+    triggerPercent: 40,
+    targetPercent: 10,
+    retainPercent: 5,
+    minShadowPercent: 8,
+    memory: { enabled: false },
+  })
+  const calls = []
+  const ctx = ctxWith(['x'.repeat(668)], calls, 20_000)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 1024
+  const messages = Array.from({ length: 20 }, (_, index) => ({
+    role: 'user',
+    content: [{ type: 'text', text: `Section ${index}: ${'important detail '.repeat(300)}` }],
+  }))
+  const result = await summarizeCurator(ctx, config, { messages }, { session, options: {} })
+  assert.ok(calls.length > 1, 'the oversized input must be staged')
+  assert.ok(calls.every(call => call.maxTokens <= 160), JSON.stringify(calls.map(call => call.maxTokens)))
+  assert.match(result.summary.map(block => block.text).join('\n'), /^x+$/)
+})
+
 test('a route with less output headroom than the configured cap stages before any oversized call', async () => {
   const config = resolveConfig({ memory: { enabled: false } })
   const calls = []
@@ -228,7 +251,7 @@ test('a route with less output headroom than the configured cap stages before an
   assert.match(result.summary.map(block => block.text).join('\n'), /partial factual note/)
 })
 
-test('the default summary route is the last route that answered, not a newly selected route that overflowed', async () => {
+test('compaction uses the current routed model rather than a previous answered route', async () => {
   const config = resolveConfig({ memory: { enabled: false } })
   const calls = []
   const ctx = ctxWith(['answered-route summary'], calls)
@@ -245,8 +268,8 @@ test('the default summary route is the last route that answered, not a newly sel
   await summarizeCurator(ctx, config, {
     messages: [{ role: 'user', content: userEvent.data.content }],
   }, { session, options: {} })
-  assert.equal(calls[0].provider, 'answered-p')
-  assert.equal(calls[0].model, 'answered-m')
+  assert.equal(calls[0].provider, 'new-p')
+  assert.equal(calls[0].model, 'new-m')
 })
 
 test('completed staged notes survive a failed attempt and are reused without repeating consumed batches', async () => {

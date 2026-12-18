@@ -224,14 +224,14 @@ try {
   const configured = settingsValidation.settingsValidation
   check(settingsValidation.ok === true && configured !== undefined && configured.error === undefined,
     `direct host settings validation probe failed: ${configured?.error ?? settingsValidation.error ?? 'unknown'}`)
-  check(configured.cases?.length === 3 && configured.cases.every(item => item.rejected === true && item.unchanged === true),
+  check(configured.cases?.length === 4 && configured.cases.every(item => item.rejected === true && item.unchanged === true),
     `direct host settings API accepted or persisted an invalid combination: ${JSON.stringify(configured.cases)}`)
-  check(configured.runtimeConfigHealthy === true && configured.runtimeTrigger === 53,
+  check(configured.runtimeConfigHealthy === true && configured.runtimeTrigger === 20,
     `invalid settings left the runtime config unusable or changed: ${JSON.stringify(configured)}`)
   check(configured.partialUpdate?.persisted === true && configured.partialUpdate?.revisionAdvanced === true,
     'a legal partial settings update did not persist')
-  check(configured.routePair?.persisted === true, 'paired summary route did not persist')
-  check(configured.routeReset?.persisted === true, 'explicit empty summary route reset did not persist')
+  check(configured.booleanUpdate?.persisted === true, 'a legal boolean update did not persist')
+  check(configured.booleanReset?.persisted === true, 'an explicit boolean reset did not persist')
 
   runDsh(['plugin', '--profile', profile, 'remove', PACKAGE])
   const afterRemove = readProfilePackage()
@@ -333,8 +333,8 @@ try {
         invalidCases: configured.cases,
         runtimeConfigHealthy: configured.runtimeConfigHealthy,
         partialUpdatePersisted: configured.partialUpdate.persisted,
-        routePairPersisted: configured.routePair.persisted,
-        routeResetPersisted: configured.routeReset.persisted,
+        booleanUpdatePersisted: configured.booleanUpdate.persisted,
+        booleanResetPersisted: configured.booleanReset.persisted,
       },
       uninstalled: {
         curatorLoaded: uninstalled.curatorLoaded,

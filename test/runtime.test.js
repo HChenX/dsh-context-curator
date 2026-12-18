@@ -150,13 +150,13 @@ test('the runtime reflects live settings and exposes a detached health view', as
   assert.equal(runtime.health.size, 0)
 })
 
-test('invalid paired summary routes are rejected instead of silently changing the effective route', () => {
+test('removed summary-route settings are rejected at runtime', () => {
   const { ctx } = root()
   const runtime = new CuratorRuntime(ctx, {
     summarizationProvider: 'provider-only',
     summarizationModel: '',
   })
-  assert.throws(() => runtime.currentConfig(), /set together/)
+  assert.throws(() => runtime.currentConfig(), /unknown config key/)
 })
 
 test('enabling the runtime automatically binds loaded presets without deadlocking init', async () => {

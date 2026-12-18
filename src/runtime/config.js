@@ -1,5 +1,7 @@
 /** Defaults, validation, factor normalization and per-route overrides. */
 
+import { DERIVED } from '../compaction/policy.js'
+
 export const READ_ONLY_TOOLS = Object.freeze(['read', 'grep', 'glob'])
 // Only tools whose successful result is a replaceable snapshot of the target.
 // job_output is incremental stream data and schedule_list is filter/paged, so
@@ -7,12 +9,10 @@ export const READ_ONLY_TOOLS = Object.freeze(['read', 'grep', 'glob'])
 export const POLL_TOOLS = Object.freeze(['job_list', 'schedule_view'])
 
 export const DEFAULTS = Object.freeze({
-  triggerPercent: 53,
-  targetPercent: 21,
+  triggerPercent: 20,
+  targetPercent: 12,
   retainPercent: 4,
-  minShadowPercent: 11,
-  summarizationProvider: '',
-  summarizationModel: '',
+  minShadowPercent: 8,
   stateDir: '',
   modelPolicies: [],
   clear: Object.freeze({ enabled: false }),
@@ -24,7 +24,7 @@ export const DEFAULTS = Object.freeze({
 const FACTORS = ['triggerPercent', 'targetPercent', 'retainPercent', 'minShadowPercent']
 const LANGUAGES = new Set(['auto', 'zh', 'en'])
 const TOP_KEYS = new Set([
-  ...FACTORS, 'summarizationProvider', 'summarizationModel', 'stateDir', 'modelPolicies',
+  ...FACTORS, 'stateDir', 'modelPolicies',
   'clear', 'summary', 'memory', 'focus',
 ])
 
@@ -47,13 +47,17 @@ function factorProblem(config) {
   if (config.retainPercent >= config.targetPercent) {
     return 'retainPercent must be below targetPercent'
   }
-  if (config.minShadowPercent > config.targetPercent) {
-    return 'minShadowPercent must not exceed targetPercent'
+  if (config.minShadowPercent > config.triggerPercent - config.targetPercent) {
+    return 'minShadowPercent must not exceed triggerPercent - targetPercent'
+  }
+  const checkpointShare = DERIVED.summary + (config.memory?.enabled === false ? 0 : DERIVED.memory)
+  if (config.retainPercent + Math.ceil(config.targetPercent * checkpointShare) > config.targetPercent) {
+    return 'retainPercent plus the checkpoint budget must fit within targetPercent'
   }
   return undefined
 }
 
-function resolveTarget(table) {
+function resolveTarget(table, memoryEnabled = true) {
   for (const key of ['triggerPercent', 'targetPercent', 'retainPercent', 'minShadowPercent']) {
     if (table[key] !== undefined) intInRange(table[key], 1, 100, `modelPolicies[].${key}`)
   }
@@ -63,12 +67,12 @@ function resolveTarget(table) {
       throw new Error(`context-curator: a model policy that changes factors must set all four (${FACTORS.join(', ')})`)
     }
   }
-  const problem = factorProblem(table)
+  const problem = factorProblem({ ...table, memory: { enabled: memoryEnabled } })
   if (problem !== undefined) throw new Error(`context-curator: model policy ${problem}`)
   return { ...table }
 }
 
-function validatePolicies(raw) {
+function validatePolicies(raw, memoryEnabled = true) {
   if (!Array.isArray(raw)) throw new Error('context-curator: modelPolicies must be an array')
   const seen = new Set()
   return raw.map((policy, index) => {
@@ -76,9 +80,7 @@ function validatePolicies(raw) {
     if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) {
       throw new Error(`context-curator: ${name} must be an object`)
     }
-    const allowed = new Set([
-      'provider', 'model', ...FACTORS, 'summarizationProvider', 'summarizationModel',
-    ])
+    const allowed = new Set(['provider', 'model', ...FACTORS])
     for (const key of Object.keys(policy)) {
       if (!allowed.has(key)) throw new Error(`context-curator: unknown ${name} key ${JSON.stringify(key)}`)
     }
@@ -89,16 +91,7 @@ function validatePolicies(raw) {
     const route = `${policy.provider}\u0000${policy.model}`
     if (seen.has(route)) throw new Error(`context-curator: duplicate model policy ${policy.provider}/${policy.model}`)
     seen.add(route)
-    const provider = policy.summarizationProvider
-    const model = policy.summarizationModel
-    if ((provider === undefined) !== (model === undefined)) {
-      throw new Error(`context-curator: ${name} summarizationProvider and summarizationModel must be set together`)
-    }
-    if (provider !== undefined && (typeof provider !== 'string' || typeof model !== 'string'
-      || (provider.length === 0) !== (model.length === 0))) {
-      throw new Error(`context-curator: ${name} summary route must be an empty or non-empty pair`)
-    }
-    return resolveTarget({ ...policy })
+    return resolveTarget({ ...policy }, memoryEnabled)
   })
 }
 
@@ -107,16 +100,10 @@ function validateConfig(config) {
   if (!LANGUAGES.has(config.summary.language)) {
     throw new Error('context-curator: summary.language must be auto, zh or en')
   }
-  if (typeof config.summarizationProvider !== 'string' || typeof config.summarizationModel !== 'string') {
-    throw new Error('context-curator: summary provider/model must be strings')
-  }
-  if ((config.summarizationProvider.length === 0) !== (config.summarizationModel.length === 0)) {
-    throw new Error('context-curator: summarizationProvider and summarizationModel must be set together')
-  }
   if (typeof config.stateDir !== 'string') throw new Error('context-curator: stateDir must be a string')
   const problem = factorProblem(config)
   if (problem !== undefined) throw new Error(`context-curator: ${problem}`)
-  config.modelPolicies = validatePolicies(config.modelPolicies)
+  config.modelPolicies = validatePolicies(config.modelPolicies, config.memory.enabled !== false)
   return config
 }
 
@@ -130,8 +117,6 @@ export function resolveConfig(raw = {}) {
   }
   const config = structuredClone(DEFAULTS)
   for (const key of FACTORS) if (raw[key] !== undefined) config[key] = raw[key]
-  config.summarizationProvider = raw.summarizationProvider ?? config.summarizationProvider
-  config.summarizationModel = raw.summarizationModel ?? config.summarizationModel
   config.stateDir = raw.stateDir ?? config.stateDir
   config.modelPolicies = raw.modelPolicies ?? []
   if (raw.clear !== undefined) {
@@ -189,7 +174,7 @@ export function mergeSettings(base, settings) {
   const config = structuredClone(base)
   const flatKeys = new Set([
     ...FACTORS, 'clearEnabled', 'memoryEnabled', 'focusEnabled', 'summaryLanguage',
-    'summarizationProvider', 'summarizationModel', 'stateDir', 'modelPolicies',
+    'stateDir', 'modelPolicies',
   ])
   for (const key of Object.keys(settings)) {
     if (!flatKeys.has(key)) throw new Error(`context-curator: unknown config key ${JSON.stringify(key)}`)
@@ -201,31 +186,6 @@ export function mergeSettings(base, settings) {
   config.targetPercent = int('targetPercent', base.targetPercent)
   config.retainPercent = int('retainPercent', base.retainPercent)
   config.minShadowPercent = int('minShadowPercent', base.minShadowPercent)
-  const problem = factorProblem(config)
-  if (problem !== undefined) {
-    throw new Error(`context-curator: ${problem}`)
-  }
-
-  for (const key of ['summarizationProvider', 'summarizationModel']) {
-    if (settings[key] !== undefined && typeof settings[key] !== 'string') {
-      throw new Error(`context-curator: ${key} must be a string`)
-    }
-  }
-  const provider = settings.summarizationProvider === undefined
-    ? base.summarizationProvider
-    : settings.summarizationProvider.trim()
-  const model = settings.summarizationModel === undefined
-    ? base.summarizationModel
-    : settings.summarizationModel.trim()
-  if ((provider.length === 0) !== (model.length === 0)) {
-    throw new Error('context-curator: summarizationProvider and summarizationModel must be set together')
-  }
-  config.summarizationProvider = provider
-  config.summarizationModel = model
-  if (settings.stateDir !== undefined && typeof settings.stateDir !== 'string') {
-    throw new Error('context-curator: stateDir must be a string')
-  }
-  if (settings.stateDir !== undefined) config.stateDir = settings.stateDir
   for (const key of ['clearEnabled', 'memoryEnabled', 'focusEnabled']) {
     if (settings[key] !== undefined) {
       const value = boolean(settings[key], key)
@@ -234,17 +194,28 @@ export function mergeSettings(base, settings) {
       else config.focus.enabled = value
     }
   }
+  const problem = factorProblem(config)
+  if (problem !== undefined) {
+    throw new Error(`context-curator: ${problem}`)
+  }
+
+  if (settings.stateDir !== undefined && typeof settings.stateDir !== 'string') {
+    throw new Error('context-curator: stateDir must be a string')
+  }
+  if (settings.stateDir !== undefined) config.stateDir = settings.stateDir
   if (settings.summaryLanguage !== undefined) {
     if (!LANGUAGES.has(settings.summaryLanguage)) {
       throw new Error('context-curator: summary.language must be auto, zh or en')
     }
     config.summary.language = settings.summaryLanguage
   }
-  if (Array.isArray(settings.modelPolicies)) config.modelPolicies = validatePolicies(settings.modelPolicies)
+  if (Array.isArray(settings.modelPolicies)) {
+    config.modelPolicies = validatePolicies(settings.modelPolicies, config.memory.enabled !== false)
+  }
   return deepFreeze(config)
 }
 
-/** Apply one exact provider/model override for factor and summary-route fields. */
+/** Apply one exact provider/model override for factor fields. */
 export function applyModelPolicy(config, provider, model) {
   const policies = config?.modelPolicies
   if (!Array.isArray(policies) || policies.length === 0) return config

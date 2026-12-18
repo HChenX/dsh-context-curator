@@ -44,21 +44,15 @@ window.__ModuleLoader__.load({
       field('section.ratio', 'triggerPercent', 'number', {
         min: 1, max: 100, hintKey: 'field.triggerPercent.hint',
       }),
-      field('section.ratio', 'targetPercent', 'number', { min: 1, max: 100 }),
-      field('section.ratio', 'retainPercent', 'number', { min: 1, max: 100 }),
-      field('section.ratio', 'minShadowPercent', 'number', { min: 1, max: 100 }),
+      field('section.ratio', 'targetPercent', 'number', { min: 1, max: 100, hintKey: 'field.targetPercent.hint' }),
+      field('section.ratio', 'retainPercent', 'number', { min: 1, max: 100, hintKey: 'field.retainPercent.hint' }),
+      field('section.ratio', 'minShadowPercent', 'number', { min: 1, max: 100, hintKey: 'field.minShadowPercent.hint' }),
       field('section.summary', 'summaryLanguage', 'select', {
         options: [
           ['auto', 'option.summaryLanguage.auto'],
           ['zh', 'option.summaryLanguage.zh'],
           ['en', 'option.summaryLanguage.en'],
         ],
-      }),
-      field('section.summary', 'summarizationProvider', 'text', {
-        maxLength: 120, hintKey: 'field.summarizationProvider.hint',
-      }),
-      field('section.summary', 'summarizationModel', 'text', {
-        maxLength: 120, hintKey: 'field.summarizationModel.hint',
       }),
     ]
 
@@ -67,27 +61,22 @@ window.__ModuleLoader__.load({
       clearEnabled: false,
       memoryEnabled: true,
       focusEnabled: true,
-      triggerPercent: 53,
-      targetPercent: 21,
+      triggerPercent: 20,
+      targetPercent: 12,
       retainPercent: 4,
-      minShadowPercent: 11,
+      minShadowPercent: 8,
       summaryLanguage: 'auto',
-      summarizationProvider: '',
-      summarizationModel: '',
     })
 
     const EN = {
       'summary': 'Budget factors and switches. Defaults apply unless a per-model policy overrides them.',
       'loading': 'Reading settings…',
       'unavailable': 'This settings page is unavailable: the Host did not serve the curator-runtime namespace, or the stored values do not match the current schema. Edit the profile cordis.patch.yml directly to recover.',
-      'note': 'Changes apply from the next transaction; an in-flight checkpoint keeps its snapshot. Percentages use the current model window after its output reservation and a 5% safety margin.',
+      'note': 'Changes apply from the next transaction; an in-flight checkpoint keeps its snapshot. Defaults are quality-first: keep the working context out of the long-context degradation range, then avoid unnecessary rewrites. Percentages are shares of the full model context window. Trigger must fit after output reservation and the 5% safety margin; target includes the checkpoint and must fit recent work plus its reserve.',
       'reset': 'Reset',
       'resetField': 'Clear the {field} override',
       'resetAll': 'Reset all',
       'resetAllDone': 'All overrides cleared; fields return to schema defaults.',
-      'saveRoute': 'Save route',
-      'clearRoute': 'Clear route',
-      'routeSaved': 'Summary route saved as one atomic pair.',
       'exportJson': 'Export JSON',
       'exportDone': 'Settings exported as JSON.',
       'exportFallback': 'JSON is in the import box; copy it from there.',
@@ -104,7 +93,7 @@ window.__ModuleLoader__.load({
       'importRangeError': 'Import failed: "{field}" must be between {min} and {max}.',
       'importIntegerError': 'Import failed: "{field}" must be a whole number.',
       'importOptionError': 'Import failed: "{field}" is not an allowed option.',
-      'importPoliciesError': 'Import failed: "modelPolicies" must be an array of valid route policies with complete factor sets and paired summary routes.',
+      'importPoliciesError': 'Import failed: "modelPolicies" must be an array of valid route policies with complete factor sets and consistent budget relationships.',
       'importFileError': 'Could not read the selected file.',
       'atomicUnavailable': 'This Host does not support atomic multi-field saves. The change was not written.',
       'writeFailed': 'Could not save “{field}”: {reason}',
@@ -117,37 +106,33 @@ window.__ModuleLoader__.load({
       'field.clearEnabled.hint': 'Each clearing pass invalidates the prefix cache once',
       'field.memoryEnabled.label': 'Keep key memory',
       'field.focusEnabled.label': 'Show the context card',
-      'field.triggerPercent.label': 'Start at (% of budget)',
-      'field.triggerPercent.hint': 'Share of the model working budget used before a checkpoint starts.',
-      'field.targetPercent.label': 'Target after a checkpoint (%)',
-      'field.retainPercent.label': 'Recent work kept (%)',
+      'field.triggerPercent.label': 'Trigger (% of context window)',
+      'field.triggerPercent.hint': 'Quality-first trigger: start a checkpoint when measured context reaches this share of the full window.',
+      'field.targetPercent.label': 'Target after checkpoint (% of window)',
+      'field.targetPercent.hint': 'Budget target for measured context after compaction, including system, tool and checkpoint overhead. A single indivisible message can leave it slightly above target; a lower target leaves more room for new turns.',
+      'field.retainPercent.label': 'Recent work kept verbatim (%)',
+      'field.retainPercent.hint': 'Minimum recent tokens never summarized; it must fit inside the target with the checkpoint reserve.',
       'field.minShadowPercent.label': 'Smallest span to rewrite (%)',
+      'field.minShadowPercent.hint': 'A checkpoint must remove at least this share, which prevents frequent small rewrites; it must fit between the target and trigger.',
       'field.summaryLanguage.label': 'Summary language',
-      'field.summarizationProvider.label': 'Summary provider',
-      'field.summarizationProvider.hint': 'Optional. Leave both empty to use the current model.',
-      'field.summarizationModel.label': 'Summary model',
-      'field.summarizationModel.hint': 'Must be set together with the provider.',
       'option.summaryLanguage.auto': 'Auto',
       'option.summaryLanguage.zh': 'Chinese',
       'option.summaryLanguage.en': 'English',
       'warning.targetAboveTrigger': 'Target {target}% must be below trigger {trigger}%.',
       'warning.retainAboveTarget': 'Recent work {retain}% must be below target {target}%.',
-      'warning.shadowAboveTarget': 'Smallest span {shadow}% must not exceed target {target}%.',
-      'warning.summaryPair': 'Summary provider and model must be empty together or set together.',
+      'warning.checkpointAboveTarget': 'Recent work {retain}% plus the {budget}% checkpoint reserve must fit inside target {target}%.',
+      'warning.shadowAboveGap': 'Smallest span {shadow}% must not exceed the trigger-to-target gap {gap}%.',
     }
 
     const ZH = {
       'summary': '预算比例和开关。默认值生效，除非被按模型策略覆盖。',
       'loading': '正在读取设置…',
       'unavailable': '该设置页暂时不可用：Host 没有提供 curator-runtime 命名空间，或已存的值不符合当前 schema；可直接编辑 profile 的 cordis.patch.yml 修正。',
-      'note': '修改从下一次事务起生效；进行中的压缩继续使用开始时的快照。百分比按当前模型窗口计算，先扣除输出预留和 5% 安全余量。',
+      'note': '修改从下一次事务起生效；进行中的压缩继续使用开始时的快照。默认策略以模型质量优先：避开长上下文的性能衰减区间，再尽量减少不必要的重写。百分比按完整模型上下文窗口计算。触发点必须落在输出预留和 5% 安全余量之内；目标包含检查点，且必须容纳最近保留内容与检查点预留。',
       'reset': '重置',
       'resetField': '清除「{field}」的覆盖值',
       'resetAll': '重置全部',
       'resetAllDone': '已清除全部覆盖值，字段恢复为默认设置。',
-      'saveRoute': '保存摘要路由',
-      'clearRoute': '清除摘要路由',
-      'routeSaved': '摘要提供者与模型已作为一对原子保存。',
       'exportJson': '导出 JSON',
       'exportDone': '设置已导出为 JSON。',
       'exportFallback': 'JSON 已放入导入框，可从那里复制保存。',
@@ -176,24 +161,23 @@ window.__ModuleLoader__.load({
       'field.clearEnabled.hint': '每次清理都会让前缀缓存失效一次',
       'field.memoryEnabled.label': '保留关键记忆',
       'field.focusEnabled.label': '显示上下文提示卡',
-      'field.triggerPercent.label': '触发点（占可用预算 %）',
-      'field.triggerPercent.hint': '已用上下文达到这个比例时开始整理。',
-      'field.targetPercent.label': '整理后目标（%）',
-      'field.retainPercent.label': '最近内容保留量（%）',
+      'field.triggerPercent.label': '触发点（占上下文窗口 %）',
+      'field.triggerPercent.hint': '质量优先触发点：实测上下文达到完整窗口的这个比例时开始整理。',
+      'field.targetPercent.label': '整理后目标（占窗口 %）',
+      'field.targetPercent.hint': '压缩后实测上下文的目标值，包含 system、工具和检查点开销；单条不可拆分的消息可能让实际值略高于目标。目标越低，下次整理前可容纳的新对话越多。',
+      'field.retainPercent.label': '最近内容原样保留量（%）',
+      'field.retainPercent.hint': '至少原样保留的最近内容；加上检查点预留后必须仍落在目标内。',
       'field.minShadowPercent.label': '最小整理比例（%）',
+      'field.minShadowPercent.hint': '一次整理至少移除的比例，避免频繁的小规模重写；不得超过触发点与目标之间的差值。',
       'field.summaryLanguage.label': '摘要语言',
-      'field.summarizationProvider.label': '摘要 provider',
-      'field.summarizationProvider.hint': '可选。留空时使用当前模型。',
-      'field.summarizationModel.label': '摘要模型',
-      'field.summarizationModel.hint': '必须和 provider 一起填写。',
       'option.summaryLanguage.auto': '自动',
       'option.summaryLanguage.zh': '中文',
       'option.summaryLanguage.en': 'English',
       'warning.targetAboveTrigger': '目标 {target}% 必须低于触发点 {trigger}%。',
       'warning.retainAboveTarget': '最近内容保留量 {retain}% 必须低于目标 {target}%。',
-      'warning.shadowAboveTarget': '最小整理比例 {shadow}% 不能大于目标 {target}%。',
-      'warning.summaryPair': '摘要 provider 与 model 必须同时为空或同时填写。',
-      'importPoliciesError': '导入失败："modelPolicies" 必须是有效的路由策略数组，比例因子必须完整成组，摘要 provider/model 必须成对填写。',
+      'warning.checkpointAboveTarget': '最近内容 {retain}% 加上 {budget}% 检查点预留后，必须仍落在目标 {target}% 内。',
+      'warning.shadowAboveGap': '最小整理比例 {shadow}% 不能大于触发点与目标的差值 {gap}%。',
+      'importPoliciesError': '导入失败："modelPolicies" 必须是有效的路由策略数组，比例因子必须完整成组且预算关系一致。',
     }
 
     /** Settings combinations worth surfacing before a write reaches the engine. */
@@ -208,20 +192,20 @@ window.__ModuleLoader__.load({
       }
       if (retain >= target && target > 0) {
         warnings.push(t('warning.retainAboveTarget', { retain, target }))
+      } else if (target > 0) {
+        const budget = Math.ceil(target * (0.08 + (value.memoryEnabled === false ? 0 : 0.03)))
+        if (retain + budget > target) warnings.push(t('warning.checkpointAboveTarget', { retain, target, budget }))
       }
-      if (shadow > target && target > 0) {
-        warnings.push(t('warning.shadowAboveTarget', { shadow, target }))
+      if (shadow > 0 && trigger > target && shadow > trigger - target) {
+        warnings.push(t('warning.shadowAboveGap', { shadow, gap: trigger - target }))
       }
-      const provider = typeof value.summarizationProvider === 'string' ? value.summarizationProvider.trim() : ''
-      const model = typeof value.summarizationModel === 'string' ? value.summarizationModel.trim() : ''
-      if ((provider.length === 0) !== (model.length === 0)) warnings.push(t('warning.summaryPair'))
       return warnings
     }
 
-    function validModelPolicies(value) {
+    function validModelPolicies(value, memoryEnabled = true) {
       if (!Array.isArray(value)) return false
       const factors = ['triggerPercent', 'targetPercent', 'retainPercent', 'minShadowPercent']
-      const allowed = new Set(['provider', 'model', ...factors, 'summarizationProvider', 'summarizationModel'])
+      const allowed = new Set(['provider', 'model', ...factors])
       const seen = new Set()
       for (const policy of value) {
         if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return false
@@ -235,14 +219,10 @@ window.__ModuleLoader__.load({
           if (!factors.every(key => Number.isSafeInteger(policy[key]) && policy[key] >= 1 && policy[key] <= 100)) return false
           if (policy.targetPercent >= policy.triggerPercent
             || policy.retainPercent >= policy.targetPercent
-            || policy.minShadowPercent > policy.targetPercent) return false
+            || policy.minShadowPercent > policy.triggerPercent - policy.targetPercent
+            || policy.retainPercent + Math.ceil(policy.targetPercent * (0.08 + (memoryEnabled ? 0.03 : 0)))
+              > policy.targetPercent) return false
         }
-        const hasProvider = policy.summarizationProvider !== undefined
-        const hasModel = policy.summarizationModel !== undefined
-        if (hasProvider !== hasModel) return false
-        if (hasProvider && (typeof policy.summarizationProvider !== 'string'
-          || typeof policy.summarizationModel !== 'string'
-          || (policy.summarizationProvider.length === 0) !== (policy.summarizationModel.length === 0))) return false
       }
       return true
     }
@@ -261,9 +241,6 @@ window.__ModuleLoader__.load({
       if (def.kind === 'select') {
         return def.options.some(([key]) => key === value) ? undefined : 'option'
       }
-      if (def.kind === 'text') {
-        return typeof value === 'string' && value.length <= (def.maxLength ?? 120) ? undefined : 'type'
-      }
       if (typeof value !== 'number' || !Number.isFinite(value)) return 'type'
       if (!Number.isInteger(value)) return 'integer'
       if ((def.min !== undefined && value < def.min) || (def.max !== undefined && value > def.max)) {
@@ -277,7 +254,7 @@ window.__ModuleLoader__.load({
      * @param {string} text
      * @returns {{ ok: true, values: Record<string, unknown>, unknown: string[] } | { ok: false, error: object }}
      */
-    function parseSettingsDocument(text) {
+    function parseSettingsDocument(text, defaultMemoryEnabled = true) {
       let parsed
       try {
         parsed = JSON.parse(text)
@@ -294,9 +271,12 @@ window.__ModuleLoader__.load({
 
       const values = {}
       const unknown = []
+      const memoryEnabled = source.memoryEnabled === false
+        ? false
+        : source.memoryEnabled === true ? true : defaultMemoryEnabled
       for (const [key, value] of Object.entries(source)) {
         if (key === 'modelPolicies') {
-          if (!validModelPolicies(value)) return importFailure('policies')
+          if (!validModelPolicies(value, memoryEnabled)) return importFailure('policies')
           values[key] = value
           continue
         }
@@ -465,95 +445,6 @@ window.__ModuleLoader__.load({
       })
     }
 
-    /**
-     * Free-text field for a provider or model id. An empty value clears the
-     * override, which returns the summary to the routed provider/model.
-     * @param props - input identity, current value, and commit callback.
-     */
-    function TextField({ value, disabled, id, label, describedBy, invalid, maxLength, onCommit, onReject }) {
-      const [text, setText] = React.useState(typeof value === 'string' ? value : '')
-      React.useEffect(() => { setText(typeof value === 'string' ? value : '') }, [value])
-      const commit = () => {
-        const next = text.trim()
-        if (maxLength !== undefined && next.length > maxLength) {
-          setText(typeof value === 'string' ? value : '')
-          onReject?.()
-          return
-        }
-        if (next !== (typeof value === 'string' ? value : '')) onCommit(next)
-      }
-      return h('input', {
-        id,
-        type: 'text',
-        value: text,
-        maxLength,
-        disabled,
-        spellCheck: false,
-        autoComplete: 'off',
-        'aria-label': label,
-        'aria-describedby': describedBy,
-        'aria-invalid': invalid ? true : undefined,
-        style: styles.input,
-        onChange: (event) => setText(event.target.value),
-        onBlur: commit,
-        onKeyDown: (event) => {
-          if (event.key === 'Enter' && typeof event.currentTarget?.blur === 'function') event.currentTarget.blur()
-        },
-      })
-    }
-
-    /**
-     * Provider and model form one domain value. Editing them independently
-     * could never save a route from an initially empty pair, because the first
-     * field alone is invalid. Draft both here and commit one atomic mutation.
-     */
-    function SummaryRouteField({ provider, model, disabled, t, onSave, onClear }) {
-      const [draftProvider, setDraftProvider] = React.useState(provider)
-      const [draftModel, setDraftModel] = React.useState(model)
-      React.useEffect(() => {
-        setDraftProvider(provider)
-        setDraftModel(model)
-      }, [provider, model])
-      const normalizedProvider = draftProvider.trim()
-      const normalizedModel = draftModel.trim()
-      const dirty = normalizedProvider !== provider || normalizedModel !== model
-      const overLength = normalizedProvider.length > 120 || normalizedModel.length > 120
-      const labelProvider = t('field.summarizationProvider.label')
-      const labelModel = t('field.summarizationModel.label')
-      return h('div', { 'data-field': 'summaryRoute', style: styles.row },
-        h('div', { style: styles.text },
-          h('label', { htmlFor: 'curator-field-summarizationProvider', style: styles.label }, labelProvider),
-          h('span', { style: styles.hint }, t('field.summarizationProvider.hint')),
-          h('label', { htmlFor: 'curator-field-summarizationModel', style: { ...styles.label, marginTop: 10 } }, labelModel),
-          h('span', { style: styles.hint }, t('field.summarizationModel.hint'))),
-        h('div', { style: styles.control },
-          h('input', {
-            id: 'curator-field-summarizationProvider',
-            type: 'text', value: draftProvider, maxLength: 120, disabled, spellCheck: false, autoComplete: 'off',
-            'aria-label': labelProvider, style: styles.input,
-            onChange: event => setDraftProvider(event.target.value),
-          }),
-          h('input', {
-            id: 'curator-field-summarizationModel',
-            type: 'text', value: draftModel, maxLength: 120, disabled, spellCheck: false, autoComplete: 'off',
-            'aria-label': labelModel, style: { ...styles.input, marginTop: 6 },
-            onChange: event => setDraftModel(event.target.value),
-          }),
-          h('div', { style: { display: 'flex', gap: 8, marginTop: 8 } },
-            h('button', {
-              type: 'button',
-              disabled: disabled || !dirty || overLength,
-              style: styles.action,
-              onClick: () => onSave(normalizedProvider, normalizedModel),
-            }, t('saveRoute')),
-            h('button', {
-              type: 'button',
-              disabled: disabled || (provider.length === 0 && model.length === 0),
-              style: styles.reset,
-              onClick: onClear,
-            }, t('clearRoute')))))
-    }
-
     function SelectField({ value, disabled, options, id, label, describedBy, invalid, t, onCommit }) {
       return h('select', {
         id,
@@ -685,9 +576,9 @@ window.__ModuleLoader__.load({
             setImportMessage({ kind: 'success', text: successText })
             return true
           }
-          // A sequence of single-field writes can leave a half-paired route or
-          // partial import after a failure. Never claim atomicity without the
-          // Host's multi-operation mutate API.
+          // A sequence of single-field writes can leave a partial import after
+          // a failure. Never claim atomicity without the Host's multi-operation
+          // mutate API.
           setImportMessage({ kind: 'error', text: t('atomicUnavailable') })
           return false
         } catch (error) {
@@ -710,7 +601,7 @@ window.__ModuleLoader__.load({
 
       const applyImportText = async (text) => {
         setWriteError(undefined)
-        const parsed = parseSettingsDocument(text)
+        const parsed = parseSettingsDocument(text, value.memoryEnabled !== false)
         if (!parsed.ok) {
           setImportMessage({ kind: 'error', text: importErrorMessage(parsed.error) })
           return false
@@ -751,25 +642,6 @@ window.__ModuleLoader__.load({
           current = { title: item.section, rows: [] }
           sections.push(current)
         }
-        if (item.key === 'summarizationModel') continue
-        if (item.key === 'summarizationProvider') {
-          current.rows.push(h(SummaryRouteField, {
-            key: 'summaryRoute',
-            provider: typeof value.summarizationProvider === 'string' ? value.summarizationProvider : '',
-            model: typeof value.summarizationModel === 'string' ? value.summarizationModel : '',
-            disabled,
-            t,
-            onSave: (provider, model) => applyBatch([
-              { op: 'set', field: 'summarizationProvider', value: provider },
-              { op: 'set', field: 'summarizationModel', value: model },
-            ], t('routeSaved')),
-            onClear: () => applyBatch([
-              { op: 'set', field: 'summarizationProvider', value: '' },
-              { op: 'set', field: 'summarizationModel', value: '' },
-            ], t('routeSaved')),
-          }))
-          continue
-        }
         const label = t(item.labelKey)
         const hint = item.hintKey === undefined ? undefined : t(item.hintKey)
         const id = `curator-field-${item.key}`
@@ -799,22 +671,7 @@ window.__ModuleLoader__.load({
               t,
               onCommit: (next) => write(item.key, next, label),
             })
-            : item.kind === 'text'
-              ? h(TextField, {
-                id,
-                value: value[item.key],
-                disabled,
-                maxLength: item.maxLength,
-                label,
-                describedBy: hintId,
-                invalid,
-                onCommit: (next) => write(item.key, next, label),
-                onReject: () => setWriteError({
-                  field: item.key,
-                  message: t('outOfRange', { min: 0, max: item.maxLength ?? 120 }),
-                }),
-              })
-              : h(NumberField, {
+            : h(NumberField, {
               id,
               value: value[item.key],
               disabled,

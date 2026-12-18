@@ -65,11 +65,15 @@ test('a previously committed terminal record that is later corrupted is quaranti
   assert.equal(warning.code, 'CURATION_TERMINAL_QUARANTINED')
   assert.equal(warning.state, 'committed')
   assert.match(warning.message, /integrity-checked terminal index/)
+  assert.equal(warning.indexCleanupFailed, undefined)
+  assert.doesNotMatch(warning.message, /cleanup failed/)
   assert.equal(existsSync(file), false, 'the corrupt active-namespace record is moved out')
   assert.equal(existsSync(warning.quarantinedTo), true)
   assert.equal(readFileSync(warning.quarantinedTo, 'utf8'), corruptBytes,
     'quarantine preserves the exact corrupt evidence bytes')
   assert.equal(path.dirname(warning.quarantinedTo), path.join(transactionDirectory(config, sessionId), 'quarantine'))
+  assert.deepEqual(terminalIndexNames(config, sessionId), [],
+    'quarantine removes the terminal index that proved the record terminal')
   const pendingAfterQuarantine = listPendingTransactions(config, sessionId)
   assert.equal(pendingAfterQuarantine.length, 0)
   assert.deepEqual(pendingAfterQuarantine.warnings, [],

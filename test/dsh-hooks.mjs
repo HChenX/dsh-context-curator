@@ -1,11 +1,27 @@
 import { existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+function globalDshRoot() {
+  try {
+    const root = (process.platform === 'win32'
+      ? execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', 'npm root -g'], {
+        encoding: 'utf8', windowsHide: true, timeout: 10_000,
+      })
+      : execFileSync('npm', ['root', '-g'], {
+        encoding: 'utf8', windowsHide: true, timeout: 10_000,
+      })).trim()
+    return path.join(root, '@deepseek-ai', 'dsh')
+  } catch {
+    return undefined
+  }
+}
+
 const candidates = [
   process.env.DSH_ROOT,
-  'C:\\Users\\HChen\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh',
+  globalDshRoot(),
   '/usr/local/lib/node_modules/@deepseek-ai/dsh',
   '/usr/lib/node_modules/@deepseek-ai/dsh',
 ].filter(Boolean)

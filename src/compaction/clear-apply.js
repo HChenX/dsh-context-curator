@@ -95,45 +95,6 @@ function snapshotResults(session) {
 }
 
 /**
- * Clear stale tool results when the savings justify the rewrite.
- *
- * The plan is priced through the token meter before anything is appended: a
- * pass whose estimated saving is below `clear.minClearTokens` writes nothing,
- * because every replacement invalidates the provider's prefix cache. A shorter
- * result that the heuristic still prices at least as high as its source is
- * dropped from the pass as well.
- *
- * @param ctx - engine context (`tokenMeter` is required).
- * @param session - session whose surface may be rewritten.
- * @param budgets - resolved token floors from the factor model.
- * @param options - tool lists and optional internal rule overrides.
- * @returns applied count, removed characters, and the estimated token saving.
- */
-export function applyClear(ctx, session, budgets, options = {}) {
-  const plan = planClearInputs(ctx, session, budgets, options)
-  if (plan.entries.length === 0) return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
-  try {
-    // The whole pass is one validated append. A rejection leaves no prefix of
-    // the pass on the visible surface.
-    session.append(plan.inputs)
-  } catch (error) {
-    try {
-      ctx.logger?.warn?.(
-        `[context-curator] clearing pass was rejected: ${error instanceof Error ? error.message : String(error)}`,
-      )
-    } catch {
-      // Logging is best-effort.
-    }
-    return { applied: 0, charsRemoved: 0, estimatedTokens: 0 }
-  }
-  return {
-    applied: plan.entries.length,
-    charsRemoved: plan.entries.reduce((sum, entry) => sum + entry.charsBefore - entry.replacementLength, 0),
-    estimatedTokens: plan.estimatedTokens,
-  }
-}
-
-/**
  * Plan the exact prune/replacement pairs without writing. The caller can make
  * these part of the same append batch as its checkpoint.
  */

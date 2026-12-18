@@ -595,3 +595,91 @@ test('archived retention counts only evictable archived entries, not exempt dire
   assert.equal(next.entries.filter(item => item.id.startsWith('D-')).length, 2)
   assert.equal(next.entries.filter(item => item.id.startsWith('P-')).length, 2)
 })
+
+test('context_recall resolves an exact fact id and pages a long fact with factOffset back to the original text', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-recall-pages-'))
+  const config = resolveConfig({ stateDir, memory: { enabled: true } })
+  const measureCtx = {
+    get() { return undefined },
+    tokenMeter: {
+      estimateMessage(message) {
+        return Math.ceil(JSON.stringify(message).length / 4)
+      },
+    },
+  }
+  const session = new Session('recall-long-fact')
+  const long = `Always preserve every safety invariant. ${'do not omit critical deployment detail '.repeat(500)}`
+  assert.ok([...long].length > 19_000)
+  session.addUser(long)
+  const journal = refreshJournal(measureCtx, config, { session })
+  const fact = journal.entries.find(item => item.kind === 'directive')
+  let definition
+  registerRecallTool({
+    tokenMeter: measureCtx.tokenMeter,
+    tools: { register(value) { definition = value; return () => {} } },
+  }, () => config)
+
+  const first = await definition.execute({ id: fact.id }, { agent: { session } })
+  assert.match(first.text, new RegExp(`^Memory fact ${fact.id}; directive/active/rev1/user`))
+  assert.match(first.text, /chars 1-\d+ of \d+\./)
+  assert.match(first.text, new RegExp(`call context_recall id=${fact.id} factOffset=\\d+ for more`))
+
+  const byQuery = await definition.execute({ query: 'safety invariant' }, { agent: { session } })
+  assert.match(byQuery.text, /chars 1-\d+ of \d+\./)
+  assert.match(byQuery.text, /factOffset=\d+ for more/)
+
+  let offset = 0
+  let restored = ''
+  for (let guard = 0; guard < 20; guard += 1) {
+    const page = await definition.execute({ id: fact.id, factOffset: offset }, { agent: { session } })
+    const range = page.text.match(/chars (\d+)-(\d+) of (\d+)\./)
+    assert.ok(range, `page at ${offset} did not report a character range`)
+    assert.equal(Number(range[1]), offset + 1)
+    const bodyStart = page.text.indexOf('\n\n', page.text.indexOf('chars ')) + 2
+    const footerStart = page.text.lastIndexOf('\n\n[fact ')
+    assert.ok(bodyStart > 2 && footerStart >= bodyStart)
+    restored += page.text.slice(bodyStart, footerStart)
+    offset = Number(range[2])
+    if (offset >= Number(range[3])) break
+  }
+  assert.equal(restored, long)
+  assert.equal(offset, [...long].length)
+
+  const pastEnd = await definition.execute({ id: fact.id, factOffset: offset }, { agent: { session } })
+  assert.match(pastEnd.text, new RegExp(`Fact ${fact.id} has ${offset} characters; offset ${offset} is at or past the end`))
+  const missing = await definition.execute({ query: fact.id }, { agent: { session } })
+  assert.equal(missing.text, 'No matching memory facts.')
+
+  // Deleted facts remain invisible even through the exact-ID path.
+  const forgottenId = fact.id
+  await mutateJournal(config, session, { op: 'forget', id: forgottenId })
+  const forgotten = await definition.execute({ id: forgottenId }, { agent: { session } })
+  assert.equal(forgotten.text, 'No matching memory facts.')
+  assert.equal(forgotten.text.includes('safety invariant'), false)
+})
+
+test('context_recall refuses a tombstoned session and does not rebuild forgotten facts from the live log', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-recall-forgotten-'))
+  const config = resolveConfig({ stateDir, memory: { enabled: true } })
+  const session = new Session('recall-forgotten-session')
+  const secret = 'Always keep the forgotten-session token PELICAN-8842 secret.'
+  session.addUser(secret)
+  const journal = setupVerifiedJournal({ stateDir }, session, secret)
+  const factId = journal.entries.find(item => item.text === secret).id
+  let definition
+  registerRecallTool({
+    tokenMeter: ctx.tokenMeter,
+    tools: { register(value) { definition = value; return () => {} } },
+  }, () => config)
+  await deleteSessionMemory(config, session.id)
+  assert.equal(readJournal(config, session).tombstoned, true)
+
+  for (const args of [{ query: 'PELICAN' }, { id: factId }, {}]) {
+    const result = await definition.execute(args, { agent: { session } })
+    assert.match(result.text, /session was forgotten/)
+    assert.equal(result.text.includes('PELICAN-8842'), false)
+    assert.equal(result.text.includes(factId), false)
+  }
+  const noId = await definition.execute({ factOffset: 10 }, { agent: { session } })
+  assert.match(noId.text, /factOffset requires an exact fact id/)
+})

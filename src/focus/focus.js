@@ -29,6 +29,7 @@ export const FOCUS_OPTIONS = Object.freeze({
 const PROJECTIONS = new WeakMap()
 const MAX_RECENT_ACTIONS = 24
 const MAX_PENDING = 256
+const MAX_INTERRUPTED = 64
 const MAX_TODO_ITEMS = 50
 
 function objectArgs(value) {
@@ -41,6 +42,7 @@ function newProjection() {
     cursor: 0,
     recentActions: [],
     pending: new Map(),
+    interruptedActions: [],
     files: [],
     todos: null,
     lastInstruction: null,
@@ -115,7 +117,15 @@ function settleAction(projection, source, callId, isError) {
 }
 
 function interruptPending(projection) {
-  for (const action of projection.pending.values()) action.status = 'interrupted'
+  for (const action of projection.pending.values()) {
+    action.status = 'interrupted'
+    if (!projection.interruptedActions.includes(action)) {
+      projection.interruptedActions.push(action)
+    }
+  }
+  if (projection.interruptedActions.length > MAX_INTERRUPTED) {
+    projection.interruptedActions.splice(0, projection.interruptedActions.length - MAX_INTERRUPTED)
+  }
   projection.pending.clear()
 }
 
@@ -217,6 +227,7 @@ export function captureFocusSnapshot(session) {
     tailDigest: digest,
     recentActions: projection.recentActions,
     pending: [...projection.pending.entries()].map(([key, action]) => ({ key, action })),
+    interruptedActions: projection.interruptedActions,
     files: projection.files,
     todos: projection.todos,
     lastInstruction: projection.lastInstruction,
@@ -231,6 +242,7 @@ export function restoreFocusSnapshot(session, snapshot) {
   if (snapshot.tailDigest !== tailDigest(session, cursor)) return false
   if (!Array.isArray(snapshot.recentActions) || !Array.isArray(snapshot.pending)
     || !Array.isArray(snapshot.files)) return false
+  if (snapshot.interruptedActions !== undefined && !Array.isArray(snapshot.interruptedActions)) return false
   const pending = new Map()
   for (const entry of snapshot.pending) {
     if (entry === null || typeof entry !== 'object' || typeof entry.key !== 'string'
@@ -242,10 +254,13 @@ export function restoreFocusSnapshot(session, snapshot) {
     const key = pendingKey(action.source, action.callId)
     return pending.get(key) ?? action
   })
+  const interruptedActions = (snapshot.interruptedActions ?? [])
+    .filter(action => action !== null && typeof action === 'object')
   PROJECTIONS.set(session, {
     cursor,
     recentActions,
     pending,
+    interruptedActions,
     files: snapshot.files,
     todos: snapshot.todos ?? null,
     lastInstruction: snapshot.lastInstruction ?? null,
@@ -261,6 +276,7 @@ function currentState(ctx, agent, projection, options) {
     files: [],
     lastInstruction: null,
     resume: [],
+    unfinished: [],
   }
   if (options.includeGoal) {
     try {
@@ -274,6 +290,23 @@ function currentState(ctx, agent, projection, options) {
     }
   }
   if (options.includeResume) state.resume = formatActions(projection.recentActions)
+  if (options.includeResume) {
+    const unfinished = []
+    const seen = new Set()
+    const add = action => {
+      if (action === null || typeof action !== 'object') return
+      if (action.status !== 'pending' && action.status !== 'interrupted') return
+      const key = `${action.source}\u0000${action.seq}\u0000${action.callId}`
+      if (seen.has(key)) return
+      seen.add(key)
+      unfinished.push(action)
+    }
+    for (const action of projection.pending.values()) add(action)
+    for (const action of projection.interruptedActions) add(action)
+    for (const action of projection.recentActions) add(action)
+    unfinished.sort((left, right) => Number(left.seq ?? 0) - Number(right.seq ?? 0))
+    state.unfinished = formatActions(unfinished)
+  }
   if (options.includeLastInstruction) state.lastInstruction = projection.lastInstruction
   if (options.includeTodos && projection.todos !== null) state.todos = projection.todos
   if (options.includeRecentFiles) state.files = projection.files

@@ -234,6 +234,45 @@ test('supersede via replacementId refuses candidates, unverified facts and inact
   assert.equal(replaced.record.after.replacementId, candidate.id)
 })
 
+test('replacementText cannot reactivate a superseded operator directive or duplicate the superseded fact itself', () => {
+  const directive = (id, text) => ({
+    id, kind: 'directive', text, origin: 'user', authority: 'user', status: 'active',
+    pinned: false, protected: true, revision: 1,
+  })
+  const base = { entries: [directive('D-a', 'Always preserve A.'), directive('D-b', 'Always preserve B.')] }
+  let journal = applyFactOperation(base, {
+    op: 'supersede', id: 'D-a', replacementText: 'Always preserve the interim policy.',
+  }).journal
+  const interim = journal.entries.find(item => item.text === 'Always preserve the interim policy.')
+  journal = applyFactOperation(journal, {
+    op: 'supersede', id: interim.id, replacementText: 'Always preserve the final policy.',
+  }).journal
+  assert.equal(journal.entries.find(item => item.id === interim.id).status, 'superseded')
+
+  assert.throws(
+    () => applyFactOperation(journal, {
+      op: 'supersede', id: 'D-b', replacementText: 'Always preserve the interim policy.',
+    }),
+    error => error.code === 'FACT_RETIRED' && /superseded/.test(error.message),
+  )
+  const afterRejected = journal.entries.find(item => item.id === interim.id)
+  assert.equal(afterRejected.status, 'superseded')
+  assert.equal(journal.entries.find(item => item.id === 'D-b').status, 'active')
+
+  const activeInterim = applyFactOperation(base, {
+    op: 'supersede', id: 'D-a', replacementText: 'Always preserve the interim policy.',
+  }).journal.entries.find(item => item.text === 'Always preserve the interim policy.')
+  const beforeSelf = { entries: [structuredClone(activeInterim), directive('D-other', 'Always preserve other.')] }
+  assert.throws(
+    () => applyFactOperation(beforeSelf, {
+      op: 'supersede', id: activeInterim.id, replacementText: activeInterim.text,
+    }),
+    error => error.code === 'INVALID_FACT_OPERATION' && /cannot supersede itself/.test(error.message),
+  )
+  assert.equal(beforeSelf.entries.filter(item => item.id === activeInterim.id).length, 1)
+  assert.equal(beforeSelf.entries.find(item => item.id === activeInterim.id).status, 'active')
+})
+
 test('the ledger prompt states explicit user and operator trust levels for active directives', async () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-facts-trust-'))
   const config = { stateDir }

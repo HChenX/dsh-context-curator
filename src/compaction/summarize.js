@@ -29,17 +29,6 @@ import {
   renderLedgerInstruction,
 } from '../memory/memory.js'
 
-/** Keep model-produced text from closing the durable checkpoint framing. */
-export function neutralizeSummary(result) {
-  if (result === null || result === undefined || !Array.isArray(result.summary)) return result
-  return {
-    ...result,
-    summary: result.summary.map(block => (
-      block?.type === 'text' ? { ...block, text: escapeCheckpointTags(block.text) } : block
-    )),
-  }
-}
-
 /** Hard ceiling for the one retry after a truncated checkpoint. */
 const MAX_SUMMARY_TOKENS = 100_000
 
@@ -1077,11 +1066,22 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     ...input.messages,
     deepFreeze({ role: 'user', content: [{ type: 'text', text: instruction }] }),
   ]
+  // The model-visible origin of every request message. Image-offload retries
+  // refresh only the messages a request actually contains; a staged batch must
+  // never expand back into the complete playback transcript.
+  const sourceSeqByMessage = new Map()
+  if (Array.isArray(input.messageSeqs)) {
+    input.messages.forEach((message, index) => {
+      const seq = input.messageSeqs[index]
+      if (Number.isSafeInteger(seq)) sourceSeqByMessage.set(message, seq)
+    })
+  }
 
   const capacity = await summaryCapacityInfo(ctx, cap, target, messages, input.tools, signal)
   const capacityCap = Math.max(0, capacity.available)
   const firstCap = Math.max(1, Math.min(cap, Math.max(1, capacityCap)))
   const attempt = async (maxTokens, requestMessages = messages) => {
+    const sourceSeqs = requestMessages.map(message => sourceSeqByMessage.get(message))
     const options = {
       provider: target.provider,
       model: target.model,
@@ -1103,13 +1103,16 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
         const wantsImages = error?.code === IMAGE_OFFLOAD_REQUIRED_CODE
           && Number.isSafeInteger(error.failure?.offloadImages)
           && error.failure.offloadImages > 0
-        if (!wantsImages || imageRetries >= 3 || !Array.isArray(input.playbackSeqs) || signal?.aborted) throw error
-        if (!offloadOldestImages(agent.session, input.playbackSeqs, error.failure.offloadImages)) throw error
-        const instruction = options.messages.at(-1)
-        const refreshed = input.playbackSeqs
-          .map(seq => agent.session.deriveEventMessage(agent.session.eventAt(SessionSeq(seq))))
-          .filter(message => message !== null && message !== undefined)
-        options.messages = [...refreshed, instruction]
+        if (!wantsImages || imageRetries >= 3 || signal?.aborted) throw error
+        const requestSeqs = [...new Set(sourceSeqs.filter(Number.isSafeInteger))]
+        if (requestSeqs.length === 0) throw error
+        if (!offloadOldestImages(agent.session, requestSeqs, error.failure.offloadImages)) throw error
+        options.messages = options.messages.map((message, index) => {
+          const seq = sourceSeqs[index]
+          if (!Number.isSafeInteger(seq)) return message
+          const refreshed = agent.session.deriveEventMessage(agent.session.eventAt(SessionSeq(seq)))
+          return refreshed === null || refreshed === undefined ? message : refreshed
+        })
         assembler = new BlockAssembler()
         imageRetries += 1
       }
@@ -1121,10 +1124,14 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     if (contentHasImage(rawOutput)) {
       throw new LlmError('compaction summary cannot contain image output', 'UNSUPPORTED_CONTENT')
     }
-    const summary = rawOutput.filter(block => block.type === 'text')
-    if (!summary.some(block => block.text.trim().length > 0)) {
+    const modelText = rawOutput.filter(block => block.type === 'text')
+    if (!modelText.some(block => block.text.trim().length > 0)) {
       throw new Error('summarization produced no text summary content')
     }
+    // Escape model-produced framing tags at the point of origin. Deterministic
+    // blocks appended below (ledger, memory and omission manifest) must keep
+    // their exact framing tags so downstream extraction can still parse them.
+    const summary = modelText.map(block => ({ ...block, text: escapeCheckpointTags(block.text) }))
     return {
       summary,
       rawOutput,
@@ -1173,12 +1180,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       }
     }, 0) + toolsCost
     const units = messageUnits(input.messages)
-    const messageSeq = new Map()
-    if (Array.isArray(input.messageSeqs)) {
-      input.messages.forEach((message, index) => {
-        if (Number.isSafeInteger(input.messageSeqs[index])) messageSeq.set(message, input.messageSeqs[index])
-      })
-    }
+    const messageSeq = sourceSeqByMessage
     const allSourceSeqs = Array.isArray(input.messageSeqs)
       ? [...new Set(input.messageSeqs.filter(Number.isSafeInteger))]
       : []
@@ -1477,6 +1479,15 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
             sessionId: agent.session.id,
           })
           : null
+      }
+      // Clipped source material is only recallable through a model-visible
+      // manifest. Never commit a "successful" summary that silently dropped it.
+      if (manifest === null || (remaining !== null && manifest.pages[0].tokens > remaining)) {
+        const manifestError = new Error(
+          'context-curator: omitted source material needs an omission manifest, but the final summary left no room for one; refusing to commit unrecallable omissions',
+        )
+        manifestError.code = 'SUMMARY_OMISSION_MANIFEST_UNFIT'
+        throw manifestError
       }
     }
     if (manifest !== null) {

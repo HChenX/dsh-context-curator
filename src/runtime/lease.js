@@ -54,6 +54,25 @@ function writeOwner(directory, owner) {
   try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
 }
 
+/**
+ * Publish a complete owner directory atomically: write and sync owner.json in
+ * a private sibling, then rename the directory into place. A crash can leave
+ * only a dot-initialisation temp directory with no authority, never a visible
+ * lease directory without a complete owner record.
+ */
+function publishOwnerDirectory(directory, owner) {
+  mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 })
+  const staging = `${directory}.init-${randomUUID()}`
+  mkdirSync(staging, { mode: 0o700 })
+  try {
+    writeOwner(staging, owner)
+    renameSync(staging, directory)
+  } catch (error) {
+    try { rmSync(staging, { recursive: true, force: true }) } catch { /* init temp is not authority */ }
+    throw error
+  }
+}
+
 function sleep(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds))
 }
@@ -95,16 +114,10 @@ async function withGate(directory, task, env, options = {}) {
   const token = randomUUID()
   const started = Date.now()
   for (;;) {
-    let created = false
     try {
-      mkdirSync(gate, { mode: 0o700 })
-      created = true
-      writeOwner(gate, buildLeaseOwner(token, env, { purpose: 'gate' }))
+      publishOwnerDirectory(gate, buildLeaseOwner(token, env, { purpose: 'gate' }))
       break
     } catch (error) {
-      if (created) {
-        try { rmSync(gate, { recursive: true, force: true }) } catch { /* leave explicit */ }
-      }
       if (!contention(error, gate)) throw error
       const owner = readOwner(gate)
       const state = ownerState(owner, env)
@@ -159,8 +172,14 @@ export async function acquireSessionLease(config, session, options = {}) {
   const env = leaseEnvironment(options)
   const directory = leasePath(config, session)
   return withGate(directory, () => {
+    const token = randomUUID()
+    const epoch = nextEpoch(directory)
+    const publish = () => publishOwnerDirectory(directory, buildLeaseOwner(token, env, {
+      epoch,
+      purpose: options.purpose ?? 'writer',
+    }))
     try {
-      mkdirSync(directory, { mode: 0o700 })
+      publish()
     } catch (error) {
       if (!contention(error, directory)) throw error
       const state = ownerState(readOwner(directory), env)
@@ -176,18 +195,17 @@ export async function acquireSessionLease(config, session, options = {}) {
           path: directory,
         })
       }
-      mkdirSync(directory, { mode: 0o700 })
-    }
-    const token = randomUUID()
-    const epoch = nextEpoch(directory)
-    try {
-      writeOwner(directory, buildLeaseOwner(token, env, {
-        epoch,
-        purpose: options.purpose ?? 'writer',
-      }))
-    } catch (error) {
-      try { rmSync(directory, { recursive: true, force: true }) } catch { /* explicit stale lease remains */ }
-      throw error
+      try {
+        publish()
+      } catch (publishError) {
+        if (contention(publishError, directory)) {
+          throw busyError('context-curator: dead lease changed while recovering; retry', {
+            reason: 'lease-recovery-contended',
+            path: directory,
+          })
+        }
+        throw publishError
+      }
     }
     let released = false
     return {

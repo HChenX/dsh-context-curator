@@ -22,6 +22,8 @@ import {
   PRESET_ENGINE,
   TakeoverError,
   bindLoadedPresetsDetailed,
+  disarmLoadedPresets,
+  disarmPresetConfig,
   entryKey,
   findEntry,
   fingerprint,
@@ -196,7 +198,7 @@ export class CuratorRuntime extends Service {
     this._ownUpdateDepth = Math.max(0, this._ownUpdateDepth - 1)
   }
 
-  capturePresetDigests(loader = this.modeLoader) {
+  capturePresetDigests(loader = this.modeLoader, baselines = this.modeBindings) {
     const digests = new Map()
     if (loader === undefined || loader === null) return digests
     try {
@@ -207,10 +209,24 @@ export class CuratorRuntime extends Service {
         if (entry?.options?.name !== PRESET_ENGINE) continue
         const id = entryKey(entry)
         if (typeof id !== 'string') continue
-        const originalDigest = fingerprint(entry.options.config)
-        const allowed = new Set([originalDigest])
+        const live = entry.options.config
+        const liveDigest = fingerprint(live)
+        const allowed = new Set([liveDigest])
         try {
-          const plan = planPresetConfig(entry.options.config)
+          const disarmed = disarmPresetConfig(live)
+          if (disarmed.changed) allowed.add(fingerprint(disarmed.config))
+        } catch {
+          // An uninspectable declaration only reduces event suppression.
+        }
+        let source = live
+        const saved = baselines instanceof Map ? baselines.get(id) : undefined
+        if (saved !== undefined && liveDigest === saved.appliedDigest
+          && fingerprint(saved.original) === saved.originalDigest) {
+          source = saved.original
+          allowed.add(saved.originalDigest)
+        }
+        try {
+          const plan = planPresetConfig(source)
           if (plan.changed) allowed.add(fingerprint(plan.config))
         } catch {
           // Incompatible declarations are reported by the subsequent bind.
@@ -222,6 +238,97 @@ export class CuratorRuntime extends Service {
       // suppression; the subsequent bind still performs its own preflight.
     }
     return digests
+  }
+
+  /**
+   * Best-effort fail-closed pass over every enabled preset declaration. It
+   * disables native compaction backends for declarations this runtime can
+   * safely rewrite and records them as owned bindings whose `original` remains
+   * restorable by teardown. External conflicts and declarations no longer
+   * owned are skipped, never overwritten.
+   */
+  async ensureFailClosed(loader = this.modeLoader, options = {}) {
+    const empty = { bindings: new Map(), disarmed: [], skipped: [], failed: [] }
+    if (loader === undefined || loader === null || typeof loader.update !== 'function'
+      || loader.store === null || typeof loader.store !== 'object') return empty
+    const skip = new Set([...(options.skip ?? []), ...this.externalConflicts.keys()])
+    const previousBaseline = this._presetBaselineDigests
+    const previousRestoring = this._restoring
+    this._presetBaselineDigests = this.capturePresetDigests(loader, this.modeBindings)
+    this._restoring = true
+    try {
+      const result = await disarmLoadedPresets(loader, (event, fields) => this.report(event, fields), {
+        bindings: this.modeBindings,
+        skip,
+        onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
+        onUpdateEnd: id => this.endOwnUpdate(id),
+      })
+      if (result.bindings.size > 0) {
+        this.modeBindings = new Map([...this.modeBindings, ...result.bindings])
+      }
+      if (result.disarmed.length > 0 || result.failed.length > 0) {
+        this.report('fail-closed-disarm', {
+          disarmed: result.disarmed,
+          skipped: result.skipped,
+          failed: result.failed,
+        })
+      }
+      return result
+    } finally {
+      this._presetBaselineDigests = previousBaseline
+      this._restoring = previousRestoring
+    }
+  }
+
+  /** Content-free residual-native scan of loaded preset declarations and root rows. */
+  nativeResiduals(loader = this.modeLoader, root = null) {
+    const presets = []
+    let inspected = loader !== undefined && loader !== null
+    if (inspected) {
+      try {
+        const entries = typeof loader.entries === 'function'
+          ? [...loader.entries()]
+          : Object.values(loader.store ?? {})
+        for (const entry of entries) {
+          if (entry?.options?.name !== PRESET_ENGINE) continue
+          let disabled
+          try {
+            disabled = entry.disabled !== undefined ? Boolean(entry.disabled) : entry.options?.disabled === true
+          } catch {
+            disabled = false
+          }
+          if (disabled) continue
+          const live = entry.options?.config
+          try {
+            const disarmed = disarmPresetConfig(live)
+            if (disarmed.changed && disarmed.native.length > 0) {
+              presets.push({
+                entry: entryKey(entry),
+                preset: typeof live?.id === 'string' ? live.id : null,
+                nativeModules: disarmed.native,
+              })
+            }
+          } catch {
+            inspected = false
+          }
+        }
+      } catch {
+        inspected = false
+      }
+    }
+    return {
+      inspected,
+      presets,
+      root: Array.isArray(root?.nativeActive) ? [...root.nativeActive] : [],
+    }
+  }
+
+  failClosedState(loader = this.modeLoader, root = null) {
+    const nativeResidual = this.nativeResiduals(loader, root)
+    return {
+      failClosed: nativeResidual.inspected && nativeResidual.presets.length === 0 && nativeResidual.root.length === 0,
+      nativeResidual,
+    }
   }
 
   /**
@@ -686,6 +793,7 @@ export class CuratorRuntime extends Service {
         view.error = root.message
       }
     }
+    Object.assign(view, this.failClosedState(this.modeLoader, view.root))
     const hasPresets = this.modeLoader === undefined ? true : this.hasActivePresetDeclarations()
     const legacy = this.legacyNativeRevisions()
     view.legacyNativeRevisions = legacy.items
@@ -787,7 +895,10 @@ export class CuratorRuntime extends Service {
           { lost: [...this.externalConflicts.keys()] },
         )
       }
-      // First settle any rollback this runtime could not complete earlier.
+      // Preset declarations this runtime already owns are either Curator
+      // owners or fail-closed disarmed declarations. A retry must not restore
+      // the active-native original first: planning below uses the remembered
+      // pre-takeover original for entries still at the fail-closed edit.
       if (this.modeBindings.size > 0) {
         const lost = this.liveBindingsLost()
         if (lost.length > 0) {
@@ -805,39 +916,6 @@ export class CuratorRuntime extends Service {
             `context-curator: preset declaration(s) changed after takeover: ${lost.join(', ')}`,
             { lost },
           )
-        }
-        if (previous.phase === 'error') {
-          this._presetBaselineDigests = this.capturePresetDigests(loader)
-          this._restoring = true
-          let restored
-          try {
-            restored = await restoreLoadedPresets(
-              loader,
-              this.modeBindings,
-              (event, fields) => this.report(event, fields),
-              {
-                onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
-                onUpdateEnd: id => this.endOwnUpdate(id),
-              },
-            )
-          } finally {
-            this._restoring = false
-          }
-          rollbackReport = restored
-          const remaining = new Map()
-          for (const id of [...restored.failed, ...restored.skipped]) {
-            const saved = this.modeBindings.get(id)
-            if (saved !== undefined) remaining.set(id, saved)
-          }
-          this.modeBindings = remaining
-          if (remaining.size > 0) {
-            throw new TakeoverError(
-              'CURATOR_TAKEOVER_ROLLBACK_FAILED',
-              'rollback-incomplete',
-              `context-curator: could not restore preset declaration(s): ${[...remaining.keys()].join(', ')}`,
-              { rollback: restored },
-            )
-          }
         }
       }
 
@@ -875,6 +953,7 @@ export class CuratorRuntime extends Service {
       const result = await bindLoadedPresetsDetailed(loader, (event, fields) => this.report(event, fields), {
         snapshot: () => this.compositionSnapshot(),
         verify: (plan, before) => this.verifyPresetRevision(plan, before),
+        baselines: this.modeBindings,
         onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
         onUpdateEnd: id => this.endOwnUpdate(id),
       })
@@ -939,6 +1018,7 @@ export class CuratorRuntime extends Service {
         .filter(item => item.state === 'curator' || item.state === 'external-curator')
         .map(item => ({ entry: item.entry, preset: item.preset, state: item.state }))
       const priorRetry = this.modeState.retry
+      const closed = this.failClosedState(loader, rootAfter)
       this.modeState = {
         phase,
         complete,
@@ -954,6 +1034,7 @@ export class CuratorRuntime extends Service {
         rootEngineActive: this.rootEngineActive,
         legacyNativeRevisions: legacy.items,
         rollback: rollbackReport,
+        ...closed,
         attempts: attempt,
         consecutiveFailures: 0,
         lastAttemptAt: lastAt,
@@ -977,8 +1058,11 @@ export class CuratorRuntime extends Service {
           `context-curator: preset takeover failed: ${errorMessage(error)}`,
           { cause: errorMessage(error) },
         )
+      const ownedNow = error?.bindings instanceof Map ? error.bindings : null
       const leftovers = error?.leftovers instanceof Map ? error.leftovers : null
-      if (leftovers !== null && leftovers.size > 0) {
+      if (ownedNow !== null && ownedNow.size > 0) {
+        this.modeBindings = new Map([...this.modeBindings, ...ownedNow])
+      } else if (leftovers !== null && leftovers.size > 0) {
         this.modeBindings = new Map([...this.modeBindings, ...leftovers])
       }
       for (const id of takeover.externallyModified ?? takeover.details?.externallyModified ?? []) {
@@ -997,6 +1081,31 @@ export class CuratorRuntime extends Service {
           })
         }
       }
+      // Whatever failed, leave no active native compaction behind in any
+      // declaration this runtime can safely rewrite. The original native
+      // declaration stays remembered for teardown/uninstall only.
+      let failClosedReport = null
+      try {
+        const attempted = new Set([
+          ...(error?.details?.rollback?.failed ?? []),
+          ...(error?.details?.rollback?.skipped ?? []),
+        ])
+        failClosedReport = await this.ensureFailClosed(this.modeLoader, { skip: attempted })
+      } catch (failure) {
+        this.reportWarning('fail-closed-disarm-failed', { error: errorMessage(failure) })
+      }
+      if (root === null) {
+        try {
+          const hasPresetsNow = this.hasActivePresetDeclarations()
+          root = probeRootOwnership(this.modeLoader, {
+            expectRootEngine: !hasPresetsNow,
+            mountedRootEngine: this.rootEngineActive,
+          })
+        } catch {
+          // Residual root ownership stays unknown; the live health view re-probes.
+        }
+      }
+      const closed = this.failClosedState(this.modeLoader, root)
       const priorRetry = this.modeState.retry
       const transient = takeover.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
         || takeover.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
@@ -1020,6 +1129,12 @@ export class CuratorRuntime extends Service {
         legacyNativeRevisions: this.legacyNativeRevisions().items,
         rollback,
         rollbackIncomplete,
+        ...closed,
+        failClosedReport: failClosedReport === null ? null : {
+          disarmed: failClosedReport.disarmed,
+          skipped: failClosedReport.skipped,
+          failed: failClosedReport.failed,
+        },
         attempts: attempt,
         consecutiveFailures,
         lastAttemptAt: lastAt,

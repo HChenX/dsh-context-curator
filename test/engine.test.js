@@ -1,14 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Context, Service } from '@deepseek-ai/cordis'
-import { CompactionEngine } from '@deepseek-ai/dsh-compaction'
+import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { CuratorEngine } from '../src/compaction/engine.js'
 import * as packageRoot from '../src/index.js'
 import { SessionSerializer } from '../src/compaction/coordinator.js'
+import { extractLedgerFromMessages } from '../src/memory/memory.js'
 import { resolveConfig } from '../src/runtime/config.js'
+import { Config } from '../src/runtime/settings.js'
 
 class EngineSession {
   constructor(totalTokens = 600) {
@@ -147,6 +149,77 @@ test('no safe range defers inside admission but fails above the hard envelope', 
     engineFor(unsafe).pressure({ session: unsafe }, unsafe.requestHeader(), signal),
     error => error.code === 'NO_BALANCED_RANGE',
   )
+})
+
+test('recovery and state failures are never deferred merely because the request is inside admission', async () => {
+  const session = new EngineSession(600)
+  const engine = engineFor(session)
+  for (const code of [
+    'CURATION_RECOVERY_REQUIRED',
+    'CURATION_STATE_NEWER',
+    'CURATION_TERMINAL_QUARANTINED',
+    'CURATION_PERSISTENCE_UNAVAILABLE',
+    'STATE_CORRUPT',
+    'STATE_NEWER',
+  ]) {
+    engine.prepareSession = async () => {
+      const error = new Error(`blocked: ${code}`)
+      error.code = code
+      throw error
+    }
+    await assert.rejects(
+      () => engine.compactIfNeeded({ session }, 'pressure', signal),
+      error => error.code === code,
+    )
+  }
+
+  engine.prepareSession = async () => { throw new Error('unclassified recovery I/O') }
+  await assert.rejects(
+    () => engine.compactIfNeeded({ session }, 'pressure', signal),
+    error => error.code === 'CURATION_RECOVERY_REQUIRED'
+      && error.cause?.message === 'unclassified recovery I/O',
+  )
+})
+
+test('model switch does not defer a recovery failure inside the destination envelope', async () => {
+  const ctx = new Context()
+  ctx.provide('logger', { info() {}, warn() {} })
+  ctx.provide('llm', {
+    async resolveModelInfo() { return { context: { contextWindow: 1_000 }, defaultMaxTokens: 0 } },
+  })
+  ctx.provide('tokenMeter', { measure() { return { totalTokens: 600, nodes: [] } } })
+  ctx.provide('sessions', { async flush() {} })
+  ctx.provide('systemPrompt', { context() { return () => {} } })
+  ctx.provide('tools', { register() { return () => {} } })
+  const engine = new CuratorEngine(ctx, {
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-engine-switch-fatal-')),
+    memory: { enabled: false },
+    focus: { enabled: false },
+  })
+  await engine[Service.init]()
+  try {
+    const session = new EngineSession(600)
+    session.toolHistory = () => []
+    session.deriveEventMessage = () => null
+    engine.prepareSession = async () => {
+      const error = new Error('operator review required')
+      error.code = 'CURATION_RECOVERY_REQUIRED'
+      throw error
+    }
+    let downstreamCalls = 0
+    await assert.rejects(ctx.waterfall('agent/pre-step', {
+      agent: { session, options: {} },
+      messages: [],
+      signal,
+      modelSelection: { provider: 'other', model: 'other' },
+    }, () => {
+      downstreamCalls += 1
+      return Promise.resolve({ kind: 'enter', messages: [] })
+    }), error => error.code === 'CURATION_RECOVERY_REQUIRED')
+    assert.equal(downstreamCalls, 0)
+  } finally {
+    await engine.cleanup()
+  }
 })
 
 test('an already-cancelled pressure attempt records no failure backoff', async () => {
@@ -334,7 +407,10 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     }, () => Promise.resolve({ kind: 'enter', messages: [] }))
     assert.deepEqual(decision, { kind: 'enter', messages: [] })
     assert.ok(session.surface.nodes.length < before.length, 'the oldest messages were replaced by a checkpoint')
-    assert.match(JSON.stringify(session.eventAt(session.surface.nodes[1]).data), /context-ledger/)
+    const checkpointData = session.eventAt(session.surface.nodes[1]).data
+    assert.match(JSON.stringify(checkpointData), /context-ledger/)
+    const committedLedger = extractLedgerFromMessages([{ role: 'user', content: checkpointData.content }])
+    assert.ok(committedLedger?.items.some(item => item.kind === 'directive'), 'committed ledger framing remains parseable')
     assert.equal(session.events.at(-1).type, 'compaction/end')
     assert.equal(session.events.at(-1).data.error, undefined)
   assert.equal(flushes.length, 2, 'the opening intent is flushed before summarization and the commit after it')
@@ -428,6 +504,119 @@ test('emergency summarization reports an unavailable memory store instead of wed
   assert.match(result.summary.map(block => block.text).join('\n'), /Do not assume omitted standing instructions/)
 })
 
+test('provider-confirmed overflow allows memory degradation even when the token estimate is below admission', async () => {
+  const estimate = (message) => {
+    const text = Array.isArray(message?.content) ? message.content.map(block => block.text ?? '').join('') : ''
+    return Math.ceil(text.length / 4) + 5
+  }
+  const ctx = new Context()
+  ctx.provide('logger', { info() {}, warn() {} })
+  ctx.provide('llm', {
+    async resolveModelInfo() { return { context: { contextWindow: 1_000 }, defaultMaxTokens: 0 } },
+  })
+  ctx.provide('sessions', { async flush() {} })
+  ctx.provide('tokenMeter', {
+    estimateMessage: estimate,
+    measure(session) {
+      const nodes = session.surface.nodes.map(seq => {
+        const tokens = estimate(session.deriveEventMessage(session.eventAt(seq)))
+        return { seq, tokens, heuristicTokens: tokens }
+      })
+      const surfaceTokens = nodes.reduce((sum, node) => sum + node.tokens, 0)
+      return { totalTokens: surfaceTokens, surfaceTokens, nodes }
+    },
+  })
+  const engine = new CuratorEngine(ctx, {
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-mem-overflow-')),
+    memory: { enabled: false },
+    focus: { enabled: false },
+  })
+  const session = new CompactionSession()
+  session.id = 'engine-memory-overflow'
+  session.append('system/message', {
+    content: [{ type: 'text', text: 's'.repeat(400) }], source: { kind: 'system' },
+  }, { surfaceOp: 'append' })
+  for (let index = 0; index < 5; index += 1) {
+    session.append('user/message', {
+      content: [{ type: 'text', text: 'u'.repeat(400) }], source: { kind: 'user' },
+    }, { surfaceOp: 'append' })
+  }
+  session.append('turn/start', { turn: 1 })
+  const measured = await engine.withinAdmission(session, session.requestHeader(), signal)
+  assert.ok(measured.total < measured.policy.admission, 'the provider overflow is below the curator estimate')
+
+  const seen = []
+  engine.summarizeRegion = async (input, owner, abort, snapshot, allowMemoryFailure) => {
+    seen.push(allowMemoryFailure)
+    if (!allowMemoryFailure) {
+      const error = new Error('memory store unavailable')
+      error.code = 'EACCES'
+      throw error
+    }
+    return { summary: [{ type: 'text', text: 'small' }], provider: 'p', model: 'm' }
+  }
+  const result = await engine.pressure(
+    { session, options: {} }, session.requestHeader(), signal, { ignoreTrigger: true },
+  )
+  assert.ok(result !== null)
+  assert.ok(seen.length > 0)
+  assert.equal(seen.every(Boolean), true)
+})
+
+test('manual compaction preserves recovery and persistence failures instead of reporting busy', async () => {
+  const session = new EngineSession(600)
+  const engine = engineFor(session)
+  const agent = {
+    session,
+    options: {},
+    runMaintenance: async job => job(new AbortController().signal),
+  }
+  for (const [code, expected] of [
+    ['CURATION_RECOVERY_REQUIRED', 'commit'],
+    ['CURATION_STATE_NEWER', 'commit'],
+    ['STATE_CORRUPT', 'commit'],
+    ['CURATION_PERSISTENCE_UNCERTAIN', 'persistence'],
+    ['CURATION_PERSISTENCE_UNAVAILABLE', 'persistence'],
+  ]) {
+    engine.prepareSession = async () => {
+      const error = new Error(`blocked: ${code}`)
+      error.code = code
+      throw error
+    }
+    await assert.rejects(
+      () => engine.compactNow(agent, new AbortController().signal),
+      error => error instanceof ManualCompactionError
+        && error.code === expected
+        && error.cause?.code === code,
+    )
+  }
+
+  engine.prepareSession = async () => {
+    const error = new Error('compaction already active')
+    error.code = 'CURATION_BUSY'
+    throw error
+  }
+  await assert.rejects(
+    () => engine.compactNow(agent, new AbortController().signal),
+    error => error instanceof ManualCompactionError
+      && error.code === 'busy'
+      && error.cause?.code === 'CURATION_BUSY',
+  )
+
+  engine.prepareSession = async () => {}
+  const active = {
+    session,
+    options: {},
+    runMaintenance() { throw new Error('agent already has active work') },
+  }
+  await assert.rejects(
+    () => engine.compactNow(active, new AbortController().signal),
+    error => error instanceof ManualCompactionError
+      && error.code === 'busy'
+      && /active work/.test(error.cause?.message),
+  )
+})
+
 test('direct engine rows honor nested internal settings and flat overrides together', () => {
   const engine = Object.create(CuratorEngine.prototype)
   engine.defaults = resolveConfig({})
@@ -450,4 +639,45 @@ test('direct engine rows honor nested internal settings and flat overrides toget
   assert.equal(config.triggerPercent, 70)
   assert.equal(config.memory.enabled, false)
   assert.equal(config.stateDir, 'C:/state')
+})
+
+test('direct engine rows unwrap real Config refs and keep mixed nested/flat overrides validated', () => {
+  const engine = Object.create(CuratorEngine.prototype)
+  engine.defaults = resolveConfig({})
+  engine.ctx = { get() { return undefined } }
+  engine.initialConfig = Config({
+    triggerPercent: 60,
+    targetPercent: 25,
+    retainPercent: 5,
+    minShadowPercent: 10,
+    clearEnabled: true,
+    memoryEnabled: false,
+    focusEnabled: false,
+    summaryLanguage: 'zh',
+  })
+  let config = engine.effective()
+  assert.equal(config.triggerPercent, 60)
+  assert.equal(config.targetPercent, 25)
+  assert.equal(config.retainPercent, 5)
+  assert.equal(config.minShadowPercent, 10)
+  assert.equal(config.clear.enabled, true)
+  assert.equal(config.memory.enabled, false)
+  assert.equal(config.focus.enabled, false)
+  assert.equal(config.summary.language, 'zh')
+
+  const live = Config({ triggerPercent: 58, clearEnabled: true })
+  engine.initialConfig = {
+    triggerPercent: live.triggerPercent,
+    clearEnabled: live.clearEnabled,
+    clear: { enabled: false },
+    memory: { enabled: false, maxArchived: 7 },
+  }
+  config = engine.effective()
+  assert.equal(config.triggerPercent, 58)
+  assert.equal(config.clear.enabled, true, 'the flat live override wins over the nested value')
+  assert.equal(config.memory.enabled, false)
+  assert.equal(config.memory.maxArchived, 7)
+
+  engine.initialConfig = { memory: { enabled: false }, bogusKey: true }
+  assert.throws(() => engine.effective(), /unknown config key/)
 })

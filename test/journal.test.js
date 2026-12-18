@@ -4,7 +4,15 @@ import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { readJournal, recallEntries, renderRecall, refreshJournal, workingSet } from '../src/memory/journal.js'
+import {
+  ingestJournal,
+  mutateJournal,
+  readJournal,
+  recallEntries,
+  renderRecall,
+  refreshJournal,
+  workingSet,
+} from '../src/memory/journal.js'
 
 class FactsSession {
   constructor() {
@@ -19,6 +27,19 @@ class FactsSession {
       seq,
       type: 'user/message',
       data: createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
+    })
+  }
+  addTodoSnapshot(todos, callId) {
+    const callSeq = this.events.length
+    this.events.push({
+      seq: callSeq,
+      type: 'tool/call',
+      data: { callId, name: 'todo_write', arguments: JSON.stringify({ todos }) },
+    })
+    this.events.push({
+      seq: this.events.length,
+      type: 'tool/result',
+      data: { message: { toolCallId: callId, isError: false, content: [{ type: 'text', text: 'updated' }] } },
     })
   }
 }
@@ -63,9 +84,16 @@ test('resident memory is bounded without deleting active facts from the journal'
     session.addUser(`Always keep directive number ${index} with enough detail to consume tokens in a tiny working set.`)
   }
   const journal = refreshJournal(ctx, { stateDir }, { session })
-  const fit = workingSet(ctx, journal, 100)
+  const fit = workingSet(ctx, journal, 512)
   assert.ok(fit.omitted > 0)
-  assert.ok(fit.tokens <= 100)
+  assert.ok(fit.included > 0 && fit.included < journal.entries.length)
+  assert.ok(fit.tokens <= 512)
+  assert.ok(fit.mandatoryOverflow !== null)
+  assert.equal(fit.omittedIds.length, fit.omitted)
+  for (const item of journal.entries) {
+    assert.ok(fit.block.includes(item.id), `required fact ${item.id} must be resident or explicitly listed`)
+  }
+  assert.match(fit.block, /context_recall id=D-/)
   const stored = readJournal({ stateDir }, session)
   assert.equal(stored.entries.filter(item => item.status === 'active').length, 20)
 })
@@ -102,21 +130,22 @@ test('an oversized user fact has an explicit resident preview while its full tex
   const fit = workingSet(ctx, journal, 500)
   assert.equal(fit.mandatoryOverflow, null)
   assert.equal(fit.included, 1)
-  assert.match(fit.block, /residency preview; full stored text via context_recall/)
+  assert.match(fit.block, new RegExp(`residency preview; full stored text via context_recall id=${journal.entries[0].id}`))
   const recalled = recallEntries(journal, { query: 'public symbol' })
   assert.equal(recalled.items[0].text, long)
 })
 
-test('an essential todo that cannot fit is reported rather than silently omitted', () => {
+test('an essential todo that cannot fit even a pointer fails closed instead of emitting a silent ledger', () => {
   const journal = {
     entries: [{
       id: 'T-1', kind: 'todo', status: 'active', text: `Finish audit ${'x'.repeat(5000)}`,
       protected: true, sourceSeq: 1, revision: 1,
     }],
   }
-  const fit = workingSet(ctx, journal, 5)
-  assert.equal(fit.included, 0)
-  assert.equal(fit.mandatoryOverflow, 'T-1')
+  assert.throws(
+    () => workingSet(ctx, journal, 5),
+    error => error.code === 'LEDGER_OVERFLOW' && /explicit omission manifest/.test(error.message),
+  )
 })
 
 test('an omitted essential fact leaves a recall pointer instead of blocking compression', () => {
@@ -128,7 +157,8 @@ test('an omitted essential fact leaves a recall pointer instead of blocking comp
   }
   const fit = workingSet(ctx, journal, 120)
   assert.equal(fit.mandatoryOverflow, 'T-2')
-  assert.match(fit.block, /context_recall T-2/)
+  assert.equal(fit.included, 0)
+  assert.match(fit.block, /context_recall id=T-2/)
   assert.ok(fit.tokens <= 120)
 })
 
@@ -149,7 +179,7 @@ test('a long conversation never archives or expires protected user directives', 
   for (let index = 0; index < 5; index += 1) session.addUser(`Always keep instruction number ${index}`)
   const journal = refreshJournal(ctx, {
     stateDir,
-    memory: { enabled: true, maxActiveDirectives: 2, maxArchived: 2 },
+    memory: { enabled: true, maxArchived: 2 },
   }, { session })
   assert.equal(journal.entries.filter(item => item.status === 'active').length, 5)
   assert.equal(journal.entries.filter(item => item.status === 'archived').length, 0)
@@ -198,4 +228,138 @@ test('a tool call and its result can be paired across two journal refreshes', ()
   )
   const resolved = refreshJournal(ctx, { stateDir }, { session })
   assert.equal(resolved.entries.find(item => item.kind === 'error').status, 'archived')
+})
+
+test('working set follows kind priority, and every active user directive participates in the budget', () => {
+  const fixture = [
+    { id: 'goal-1', kind: 'goal', text: 'ship it', pinned: false, sourceSeq: 0 },
+    { id: 'dir-old', kind: 'directive', text: 'Always keep old.', pinned: false, sourceSeq: 1 },
+    { id: 'dir-pinned', kind: 'directive', text: 'Always keep pinned.', pinned: true, sourceSeq: 0 },
+    { id: 'dir-new', kind: 'directive', text: 'Always keep new.', pinned: false, sourceSeq: 2 },
+    { id: 'todo-1', kind: 'todo', text: '[open] finish', pinned: false, sourceSeq: 0 },
+    { id: 'error-1', kind: 'error', text: '[read] ENOENT', pinned: false, sourceSeq: 0 },
+    { id: 'file-1', kind: 'file', text: 'a.js (read)', pinned: false, sourceSeq: 0 },
+  ].map(item => ({
+    ...item, status: 'active', authority: 'user', origin: 'user', protected: true, revision: 1,
+  }))
+  const fit = workingSet(ctx, { entries: fixture }, 100_000)
+  assert.deepEqual([...fit.block.matchAll(/"id":"([^"]+)"/g)].map(match => match[1]), [
+    'goal-1', 'dir-pinned', 'dir-new', 'dir-old', 'todo-1', 'error-1', 'file-1',
+  ])
+  assert.equal(fit.omitted, 0)
+  assert.equal(fit.mandatoryOverflow, null)
+
+  const many = Array.from({ length: 20 }, (_, index) => ({
+    id: `D-${String(index).padStart(2, '0')}`,
+    kind: 'directive',
+    status: 'active',
+    text: `Always preserve directive ${index} for the release.`,
+    authority: 'user',
+    origin: 'user',
+    protected: true,
+    pinned: false,
+    revision: 1,
+    sourceSeq: index,
+  }))
+  const roomy = workingSet(ctx, { entries: many }, 4096)
+  assert.equal(roomy.included, 20)
+  assert.equal(roomy.omitted, 0)
+  assert.equal(roomy.mandatoryOverflow, null)
+  assert.equal(roomy.block.includes('M-OMISSIONS'), false)
+  for (const item of many) assert.ok(roomy.block.includes(item.id))
+})
+
+test('exact-ID recall finds active and archived facts but never deleted or superseded records', () => {
+  const entries = [
+    { id: 'D-active', kind: 'directive', status: 'active', text: 'Always active.' },
+    { id: 'D-archived', kind: 'directive', status: 'archived', text: 'Old archived data.' },
+    { id: 'D-deleted', kind: 'directive', status: 'deleted', text: 'Forgotten secret.' },
+    { id: 'D-superseded', kind: 'directive', status: 'superseded', text: 'Retired rule.' },
+  ]
+  assert.equal(recallEntries({ entries }, { id: 'D-active', query: 'does-not-match' }).items[0].text, 'Always active.')
+  assert.equal(recallEntries({ entries }, { id: 'D-archived' }).items[0].text, 'Old archived data.')
+  for (const id of ['D-deleted', 'D-superseded', 'D-missing']) {
+    assert.equal(recallEntries({ entries }, { id, status: 'deleted', includeHistory: true }).total, 0, id)
+  }
+  assert.equal(recallEntries({ entries }, { id: 'D-active', kind: 'todo' }).total, 0)
+})
+
+test('a forgotten todo occurrence stays deleted on replay, while a later identical occurrence becomes active', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-todo-occurrence-'))
+  const config = { stateDir }
+  const session = new FactsSession()
+  const task = { content: 'Run the release checks', status: 'pending' }
+  const other = { content: 'Update the changelog', status: 'pending' }
+  session.addTodoSnapshot([task], 'todo-1')
+  let journal = refreshJournal(ctx, config, { session })
+  const old = journal.entries.find(item => item.kind === 'todo')
+  journal = (await mutateJournal(config, session, { op: 'forget', id: old.id })).journal
+
+  // The same occurrence continues in later snapshots and must remain forgotten.
+  session.addTodoSnapshot([task, other], 'todo-2')
+  journal = refreshJournal(ctx, config, { session })
+  assert.equal(journal.entries.find(item => item.id === old.id).status, 'deleted')
+  assert.equal(journal.entries.filter(item => item.kind === 'todo' && item.status === 'active').length, 1)
+
+  // Absence ends the old occurrence; the same wording returning later is new.
+  session.addTodoSnapshot([other], 'todo-3')
+  refreshJournal(ctx, config, { session })
+  session.addTodoSnapshot([task, other], 'todo-4')
+  journal = refreshJournal(ctx, config, { session })
+  const occurrences = journal.entries.filter(item => item.kind === 'todo' && item.text.endsWith(task.content))
+  assert.equal(occurrences.length, 2)
+  assert.equal(occurrences.find(item => item.id === old.id).status, 'deleted')
+  const fresh = occurrences.find(item => item.id !== old.id)
+  assert.equal(fresh.status, 'active')
+  assert.ok(fresh.sourceSeq > old.sourceSeq)
+
+  const replayed = ingestJournal({
+    ...journal,
+    cursor: 0,
+    generation: journal.generation + 1,
+  }, ctx, { session }, {})
+  const shape = value => value.entries
+    .filter(item => item.kind === 'todo')
+    .map(item => [item.id, item.status, item.occurrenceSeq, item.lastSeenSeq])
+    .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
+  assert.deepEqual(shape(replayed), shape(journal))
+  assert.equal(replayed.entries.filter(item => item.status === 'active' && item.id === old.id).length, 0)
+})
+
+test('a todo occurrence that disappears and returns within one refresh is still a new occurrence', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-todo-multisnapshot-'))
+  const config = { stateDir }
+  const session = new FactsSession()
+  const task = { content: 'Refresh the deployment certificate', status: 'pending' }
+  const other = { content: 'Notify the release owner', status: 'pending' }
+  session.addTodoSnapshot([task], 'todo-1')
+  let journal = refreshJournal(ctx, config, { session })
+  const old = journal.entries.find(item => item.kind === 'todo')
+  await mutateJournal(config, session, { op: 'forget', id: old.id })
+
+  session.addTodoSnapshot([other], 'todo-2')
+  session.addTodoSnapshot([task, other], 'todo-3')
+  journal = refreshJournal(ctx, config, { session })
+  const matching = journal.entries.filter(item => item.kind === 'todo' && item.text.endsWith(task.content))
+  assert.equal(matching.find(item => item.id === old.id).status, 'deleted')
+  assert.equal(matching.filter(item => item.status === 'active').length, 1)
+  assert.notEqual(matching.find(item => item.status === 'active').id, old.id)
+})
+
+test('turn end clears unmatched pending call snapshots from the journal', () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-pending-turn-'))
+  const session = new FactsSession()
+  session.addUser('Always preserve the pending-call invariant.')
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/call',
+    data: { callId: 'never-returned', name: 'read', arguments: '{"file_path":"large.txt"}' },
+  })
+  let journal = refreshJournal(ctx, { stateDir }, { session })
+  assert.equal(journal.pendingCalls['never-returned'].name, 'read')
+  session.events.push({ seq: session.events.length, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } })
+  journal = refreshJournal(ctx, { stateDir }, { session })
+  assert.deepEqual(journal.pendingCalls, {})
+  assert.equal(journal.cursor, 3)
+  assert.equal(journal.entries.some(item => item.kind === 'error'), false)
 })

@@ -298,6 +298,55 @@ test('focus marks a call interrupted at turn end instead of leaving it pending f
   assert.doesNotMatch(text, /unfinished after interruption/)
 })
 
+test('pending and interrupted actions stay visible when newer normal actions would fill the recent list', () => {
+  const config = { stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-focus-pending-')) }
+  const events = [
+    user('Refactor carefully and wait for the long write.'),
+    call('write', { file_path: 'big-generated.js' }, 'long-write'),
+    call('read', { file_path: 'small-1.txt' }, 'r1'),
+    result('ok', 'r1'),
+    call('read', { file_path: 'small-2.txt' }, 'r2'),
+    result('ok', 'r2'),
+    call('read', { file_path: 'small-3.txt' }, 'r3'),
+    result('ok', 'r3'),
+  ]
+  const session = new FakeSession(events)
+  session.id = 'focus-unfinished-session'
+  const agent = { session, id: 'agent' }
+  const live = focusAnchorText({ get: () => undefined }, agent, FOCUS_OPTIONS, config)
+  assert.match(live, /Unfinished actions:\n- write big-generated\.js \(pending\)/)
+  assert.match(live, /Recent actions:\n- read small-1\.txt\n- read small-2\.txt\n- read small-3\.txt/)
+
+  const snapshot = captureFocusSnapshot(session)
+  assert.equal(snapshot.pending.some(entry => entry.action.callId === 'long-write'), true)
+  writeFocusSnapshot(config, session, snapshot)
+  const resumed = new FakeSession(events)
+  resumed.id = 'focus-unfinished-session'
+  const restored = focusAnchorText({ get: () => undefined }, { session: resumed, id: 'agent' }, FOCUS_OPTIONS, config)
+  assert.match(restored, /Unfinished actions:\n- write big-generated\.js \(pending\)/)
+
+  resumed.push('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+  const interrupted = focusAnchorText({ get: () => undefined }, { session: resumed, id: 'agent' }, FOCUS_OPTIONS)
+  assert.match(interrupted, /Unfinished actions:\n- write big-generated\.js \(interrupted\)/)
+  assert.doesNotMatch(interrupted, /write big-generated\.js \(pending\)/)
+
+  // The interrupted marker is part of the snapshot and does not get displaced
+  // by ordinary actions in the next turn.
+  const interruptedSnapshot = captureFocusSnapshot(resumed)
+  assert.equal(interruptedSnapshot.interruptedActions.some(action => action.callId === 'long-write'), true)
+  writeFocusSnapshot(config, resumed, interruptedSnapshot)
+  const restarted = new FakeSession(resumed.events.map(event => ({ type: event.type, data: event.data })))
+  restarted.id = 'focus-unfinished-session'
+  for (let index = 0; index < 5; index += 1) {
+    restarted.push(call('read', { file_path: `later-${index}.js` }, `later-${index}`).type,
+      call('read', { file_path: `later-${index}.js` }, `later-${index}`).data)
+    restarted.push(result('ok', `later-${index}`).type, result('ok', `later-${index}`).data)
+  }
+  const later = focusAnchorText({ get: () => undefined }, { session: restarted, id: 'agent' }, FOCUS_OPTIONS, config)
+  assert.match(later, /Unfinished actions:\n- write big-generated\.js \(interrupted\)/)
+  assert.match(later, /read later-4\.js/)
+})
+
 test('a cold focus projection resumes from its log-positioned snapshot', () => {
   const config = { stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-focus-')) }
   const events = [

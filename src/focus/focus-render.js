@@ -65,9 +65,21 @@ export function renderFocus(state, maxChars) {
       for (const todo of open.slice(0, 8)) lines.push(todoLine(todo))
     }
   }
-  if (Array.isArray(state.resume) && state.resume.length > 0) {
+  const unfinished = Array.isArray(state.unfinished)
+    ? state.unfinished.filter(item => typeof item === 'string' && item.length > 0)
+    : []
+  const unfinishedText = new Set(unfinished)
+  const recent = Array.isArray(state.resume)
+    ? state.resume.filter(item => !unfinishedText.has(item))
+    : []
+  if (recent.length > 0) {
     lines.push('Recent actions:')
-    for (const item of state.resume.slice(-3)) lines.push(`- ${singleLine(item)}`)
+    for (const item of recent.slice(-3)) lines.push(`- ${singleLine(item)}`)
+  }
+  if (unfinished.length > 0) {
+    lines.push('Unfinished actions:')
+    for (const item of unfinished.slice(0, 8)) lines.push(`- ${singleLine(item)}`)
+    if (unfinished.length > 8) lines.push(`- (+${unfinished.length - 8} more unfinished actions)`)
   }
   if (typeof state.lastInstruction === 'string' && state.lastInstruction.length > 0) {
     lines.push(`Last user instruction: ${singleLine(state.lastInstruction)}`)

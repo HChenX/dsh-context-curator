@@ -182,6 +182,44 @@ test('v1 tombstones migrate through the same shared path for offline reads and r
   assert.equal(existsSync(tombstone), true)
 })
 
+test('legacy tombstone migration accepts only v1/unversioned markers with non-empty deletedAt and rejects newer versions', () => {
+  const validRoot = mkdtempSync(path.join(os.tmpdir(), 'curator-migration-tombstone-v1-'))
+  const validSessions = path.join(validRoot, 'sessions')
+  mkdirSync(validSessions, { recursive: true })
+  const digest = createHash('sha256').update(sessionId).digest('hex').slice(0, 20)
+  const validFile = path.join(validSessions, `${digest}.tombstone`)
+  writeFileSync(validFile, `${JSON.stringify({ version: 1, sessionId, deletedAt: updatedAt })}\n`, 'utf8')
+  assert.equal(readJournal({ stateDir: validRoot }, { id: sessionId }).tombstoned, true)
+  assert.deepEqual(JSON.parse(readFileSync(validFile, 'utf8')).payload, {
+    version: 2, sessionId, deletedAt: updatedAt,
+  })
+
+  const invalid = [
+    ['{}', 'STATE_CORRUPT'],
+    ['{"version":2,"deletedAt":"2026-01-02T03:04:05.000Z"}', 'STATE_CORRUPT'],
+    ['{"version":3,"deletedAt":"2026-01-02T03:04:05.000Z"}', 'STATE_NEWER'],
+    ['{"version":1,"deletedAt":""}', 'STATE_CORRUPT'],
+    ['{"deletedAt":"   "}', 'STATE_CORRUPT'],
+    ['{"version":1,"sessionId":42,"deletedAt":"2026-01-02T03:04:05.000Z"}', 'STATE_CORRUPT'],
+  ]
+  for (const [raw, code] of invalid) {
+    const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-migration-bad-tombstone-'))
+    const sessions = path.join(stateDir, 'sessions')
+    mkdirSync(sessions, { recursive: true })
+    const journal = journalFile({ stateDir }, { id: sessionId })
+    writeFileSync(journal, `${JSON.stringify(legacyFixture)}\n`, 'utf8')
+    const tombstone = path.join(sessions, `${digest}.tombstone`)
+    writeFileSync(tombstone, `${raw}\n`, 'utf8')
+    assert.throws(
+      () => readJournal({ stateDir }, { id: sessionId }),
+      error => error.code === code,
+      `${raw} must be rejected as ${code}`,
+    )
+    assert.equal(readFileSync(tombstone, 'utf8'), `${raw}\n`, 'a rejected legacy marker must not be migrated or overwritten')
+    assert.equal(existsSync(journal), true)
+  }
+})
+
 test('show first on a legacy journal migrates once through the same shared path', () => {
   const showRoot = mkdtempSync(path.join(os.tmpdir(), 'curator-migration-show-first-'))
   const runtimeRoot = mkdtempSync(path.join(os.tmpdir(), 'curator-migration-show-runtime-'))

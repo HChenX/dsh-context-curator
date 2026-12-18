@@ -427,8 +427,21 @@ export function applyFactOperation(input, operation, options = {}) {
       const id = `S-${digestFact(`directive\u0000${text}`)}`
       replacement = journal.entries.find(item => item.id === id)
       if (replacement !== undefined && replacement.id !== old.id) {
-        if (replacement.status === 'deleted') throw Object.assign(new Error('context-curator: replacement fact is deleted'), { code: 'FACT_RETIRED' })
+        if (replacement.status === 'deleted' || replacement.status === 'superseded') {
+          throw Object.assign(
+            new Error(`context-curator: replacement fact is ${replacement.status}`),
+            { code: 'FACT_RETIRED' },
+          )
+        }
         replacement.status = 'active'
+      } else if (replacement !== undefined) {
+        // Text supersede can resolve to the fact being superseded itself when
+        // an operator replacement reuses its own text. Never push a duplicate
+        // id with a second, active status.
+        throw Object.assign(
+          new Error('context-curator: a fact cannot supersede itself'),
+          { code: 'INVALID_FACT_OPERATION' },
+        )
       } else {
         replacement = {
           id,

@@ -1,7 +1,10 @@
 /** Defaults, validation, factor normalization and per-route overrides. */
 
 export const READ_ONLY_TOOLS = Object.freeze(['read', 'grep', 'glob'])
-export const POLL_TOOLS = Object.freeze(['job_output', 'job_list', 'schedule_list', 'schedule_view'])
+// Only tools whose successful result is a replaceable snapshot of the target.
+// job_output is incremental stream data and schedule_list is filter/paged, so
+// an older result can contain information the newest one does not.
+export const POLL_TOOLS = Object.freeze(['job_list', 'schedule_view'])
 
 export const DEFAULTS = Object.freeze({
   triggerPercent: 53,
@@ -14,7 +17,7 @@ export const DEFAULTS = Object.freeze({
   modelPolicies: [],
   clear: Object.freeze({ enabled: false }),
   summary: Object.freeze({ language: 'auto' }),
-  memory: Object.freeze({ enabled: true, maxActiveDirectives: 64, maxArchived: 2000 }),
+  memory: Object.freeze({ enabled: true, maxArchived: 2000 }),
   focus: Object.freeze({ enabled: true }),
 })
 
@@ -132,32 +135,37 @@ export function resolveConfig(raw = {}) {
   config.stateDir = raw.stateDir ?? config.stateDir
   config.modelPolicies = raw.modelPolicies ?? []
   if (raw.clear !== undefined) {
-    if (raw.clear === null || typeof raw.clear !== 'object') throw new Error('context-curator: clear must be an object')
+    if (raw.clear === null || typeof raw.clear !== 'object' || Array.isArray(raw.clear)) {
+      throw new Error('context-curator: clear must be an object')
+    }
     for (const key of Object.keys(raw.clear)) if (key !== 'enabled') throw new Error(`context-curator: unknown clear key ${JSON.stringify(key)}`)
     if (raw.clear.enabled !== undefined) config.clear.enabled = raw.clear.enabled
   }
   if (raw.summary !== undefined) {
-    if (raw.summary === null || typeof raw.summary !== 'object') throw new Error('context-curator: summary must be an object')
+    if (raw.summary === null || typeof raw.summary !== 'object' || Array.isArray(raw.summary)) {
+      throw new Error('context-curator: summary must be an object')
+    }
     for (const key of Object.keys(raw.summary)) if (key !== 'language') throw new Error(`context-curator: unknown summary key ${JSON.stringify(key)}`)
     if (raw.summary.language !== undefined) config.summary.language = raw.summary.language
   }
   if (raw.memory !== undefined) {
-    if (raw.memory === null || typeof raw.memory !== 'object') throw new Error('context-curator: memory must be an object')
+    if (raw.memory === null || typeof raw.memory !== 'object' || Array.isArray(raw.memory)) {
+      throw new Error('context-curator: memory must be an object')
+    }
     for (const key of Object.keys(raw.memory)) {
-      if (!['enabled', 'maxActiveDirectives', 'maxArchived'].includes(key)) {
+      if (!['enabled', 'maxArchived'].includes(key)) {
         throw new Error(`context-curator: unknown memory key ${JSON.stringify(key)}`)
       }
     }
     if (raw.memory.enabled !== undefined) config.memory.enabled = raw.memory.enabled
-    if (raw.memory.maxActiveDirectives !== undefined) {
-      config.memory.maxActiveDirectives = intInRange(raw.memory.maxActiveDirectives, 1, 1024, 'memory.maxActiveDirectives')
-    }
     if (raw.memory.maxArchived !== undefined) {
       config.memory.maxArchived = intInRange(raw.memory.maxArchived, 0, 100_000, 'memory.maxArchived')
     }
   }
   if (raw.focus !== undefined) {
-    if (raw.focus === null || typeof raw.focus !== 'object') throw new Error('context-curator: focus must be an object')
+    if (raw.focus === null || typeof raw.focus !== 'object' || Array.isArray(raw.focus)) {
+      throw new Error('context-curator: focus must be an object')
+    }
     for (const key of Object.keys(raw.focus)) if (key !== 'enabled') throw new Error(`context-curator: unknown focus key ${JSON.stringify(key)}`)
     if (raw.focus.enabled !== undefined) config.focus.enabled = raw.focus.enabled
   }
@@ -175,10 +183,20 @@ export function resolveConfig(raw = {}) {
  */
 export function mergeSettings(base, settings) {
   if (settings === null || settings === undefined) return base
+  if (typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new Error('context-curator: config must be an object')
+  }
   const config = structuredClone(base)
-  const int = (key, fallback) => Number.isFinite(settings[key])
-    ? intInRange(Math.round(settings[key]), 1, 100, key)
-    : fallback
+  const flatKeys = new Set([
+    ...FACTORS, 'clearEnabled', 'memoryEnabled', 'focusEnabled', 'summaryLanguage',
+    'summarizationProvider', 'summarizationModel', 'stateDir', 'modelPolicies',
+  ])
+  for (const key of Object.keys(settings)) {
+    if (!flatKeys.has(key)) throw new Error(`context-curator: unknown config key ${JSON.stringify(key)}`)
+  }
+  const int = (key, fallback) => settings[key] === undefined
+    ? fallback
+    : intInRange(settings[key], 1, 100, key)
   config.triggerPercent = int('triggerPercent', base.triggerPercent)
   config.targetPercent = int('targetPercent', base.targetPercent)
   config.retainPercent = int('retainPercent', base.retainPercent)
@@ -188,22 +206,40 @@ export function mergeSettings(base, settings) {
     throw new Error(`context-curator: ${problem}`)
   }
 
-  const provider = typeof settings.summarizationProvider === 'string'
-    ? settings.summarizationProvider.trim()
-    : base.summarizationProvider
-  const model = typeof settings.summarizationModel === 'string'
-    ? settings.summarizationModel.trim()
-    : base.summarizationModel
+  for (const key of ['summarizationProvider', 'summarizationModel']) {
+    if (settings[key] !== undefined && typeof settings[key] !== 'string') {
+      throw new Error(`context-curator: ${key} must be a string`)
+    }
+  }
+  const provider = settings.summarizationProvider === undefined
+    ? base.summarizationProvider
+    : settings.summarizationProvider.trim()
+  const model = settings.summarizationModel === undefined
+    ? base.summarizationModel
+    : settings.summarizationModel.trim()
   if ((provider.length === 0) !== (model.length === 0)) {
     throw new Error('context-curator: summarizationProvider and summarizationModel must be set together')
   }
   config.summarizationProvider = provider
   config.summarizationModel = model
-  if (typeof settings.stateDir === 'string') config.stateDir = settings.stateDir
-  config.clear.enabled = typeof settings.clearEnabled === 'boolean' ? settings.clearEnabled : base.clear.enabled
-  config.memory.enabled = typeof settings.memoryEnabled === 'boolean' ? settings.memoryEnabled : base.memory.enabled
-  config.focus.enabled = typeof settings.focusEnabled === 'boolean' ? settings.focusEnabled : base.focus.enabled
-  if (LANGUAGES.has(settings.summaryLanguage)) config.summary.language = settings.summaryLanguage
+  if (settings.stateDir !== undefined && typeof settings.stateDir !== 'string') {
+    throw new Error('context-curator: stateDir must be a string')
+  }
+  if (settings.stateDir !== undefined) config.stateDir = settings.stateDir
+  for (const key of ['clearEnabled', 'memoryEnabled', 'focusEnabled']) {
+    if (settings[key] !== undefined) {
+      const value = boolean(settings[key], key)
+      if (key === 'clearEnabled') config.clear.enabled = value
+      else if (key === 'memoryEnabled') config.memory.enabled = value
+      else config.focus.enabled = value
+    }
+  }
+  if (settings.summaryLanguage !== undefined) {
+    if (!LANGUAGES.has(settings.summaryLanguage)) {
+      throw new Error('context-curator: summary.language must be auto, zh or en')
+    }
+    config.summary.language = settings.summaryLanguage
+  }
   if (Array.isArray(settings.modelPolicies)) config.modelPolicies = validatePolicies(settings.modelPolicies)
   return deepFreeze(config)
 }

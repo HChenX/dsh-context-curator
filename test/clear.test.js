@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { planClear, shortPath, stableKey } from '../src/compaction/plan-clear.js'
-import { applyClear } from '../src/compaction/clear-apply.js'
+import { planClearInputs } from '../src/compaction/clear-apply.js'
 import { POLL_TOOLS, READ_ONLY_TOOLS } from '../src/runtime/config.js'
 
 const baseResult = {
@@ -26,7 +26,7 @@ const baseRules = {
   pollTools: POLL_TOOLS,
 }
 
-test('a later partial read does not supersede an earlier whole read', () => {
+test('a later read supersedes only the same file and bounded window', () => {
   const rules = { ...baseRules, staleRead: true }
   const partialOnly = planClear({
     currentTurn: 2,
@@ -46,7 +46,41 @@ test('a later partial read does not supersede an earlier whole read', () => {
       { ...baseResult, seq: 3, callId: 'r3', name: 'read', args: { file_path: 'a.js' } },
     ],
   })
-  assert.deepEqual(afterWhole.map(item => item.seq), [1, 2])
+  assert.deepEqual(afterWhole.map(item => item.seq), [1],
+    'a whole-file window does not cover the earlier offset window')
+
+  const sameWindow = planClear({
+    currentTurn: 2,
+    rules,
+    results: [
+      { ...baseResult, seq: 1, callId: 'r1', name: 'read', args: { file_path: 'a.js', offset: 10, limit: 5 } },
+      { ...baseResult, seq: 2, callId: 'r2', name: 'read', args: { file_path: 'a.js', offset: 10, limit: 5 } },
+    ],
+  })
+  assert.deepEqual(sameWindow.map(item => item.seq), [1])
+
+  const truncatedDefault = planClear({
+    currentTurn: 2,
+    rules,
+    results: [
+      { ...baseResult, seq: 1, callId: 'r1', name: 'read', args: { file_path: 'big.txt', offset: 2501, limit: 100 } },
+      { ...baseResult, seq: 2, callId: 'r2', name: 'read', args: { file_path: 'big.txt' } },
+    ],
+  })
+  assert.deepEqual(truncatedDefault, [],
+    'a default-capped read does not contain a later page read earlier')
+
+  const afterEdit = planClear({
+    currentTurn: 2,
+    rules,
+    results: [
+      { ...baseResult, seq: 1, callId: 'r1', name: 'read', args: { file_path: 'a.js' } },
+      { ...baseResult, seq: 2, callId: 'r2', name: 'read', args: { file_path: 'a.js', offset: 10, limit: 5 } },
+      { ...baseResult, seq: 3, callId: 'w1', name: 'edit', args: { file_path: 'a.js', old_string: 'a', new_string: 'b' } },
+    ],
+  })
+  assert.deepEqual(afterEdit.map(item => item.seq), [1, 2],
+    'an edit still invalidates every earlier read window')
 })
 
 test('failed or non-text later calls never supersede an earlier successful result', () => {
@@ -84,6 +118,44 @@ test('PTC clearing requires identical results, not merely identical read-only co
   assert.equal(planClear({ currentTurn: 2, rules, results: [item(1, 'old time'), item(2, 'new time')] }).length, 0)
   const equal = planClear({ currentTurn: 2, rules, results: [item(1, 'same'), item(2, 'same')] })
   assert.deepEqual(equal.map(entry => entry.seq), [1])
+})
+
+test('incremental job output and paged schedule listings are never treated as replaceable polls', () => {
+  assert.deepEqual([...POLL_TOOLS].sort(), ['job_list', 'schedule_view'])
+  const rules = {
+    ...baseRules,
+    stalePolls: true,
+    pollTools: [...POLL_TOOLS, 'job_output', 'schedule_list'],
+  }
+  const result = (seq, name, args, text) => ({
+    ...baseResult,
+    seq,
+    callId: `p${seq}`,
+    name,
+    args,
+    chars: [...text].length,
+    resultKey: text,
+  })
+  const protectedResults = [
+    result(1, 'job_output', { job_id: 'job-1' }, `chunk one ${'a'.repeat(240)}`),
+    result(2, 'job_output', { job_id: 'job-1' }, `chunk two ${'b'.repeat(240)}`),
+    result(3, 'schedule_list', { offset: 0, limit: 20 }, `page one ${'c'.repeat(240)}`),
+    result(4, 'schedule_list', { offset: 20, limit: 20 }, `page two ${'d'.repeat(240)}`),
+  ]
+  assert.deepEqual(planClear({ currentTurn: 2, rules, results: protectedResults }), [])
+
+  const snapshotResults = [
+    result(1, 'job_list', {}, `jobs before ${'e'.repeat(240)}`),
+    result(2, 'job_list', {}, `jobs after ${'f'.repeat(240)}`),
+    result(3, 'schedule_view', { id: 's1' }, `view before ${'g'.repeat(240)}`),
+    result(4, 'schedule_view', { id: 's1' }, `view after ${'h'.repeat(240)}`),
+    result(5, 'schedule_view', { id: 's2' }, `other task ${'i'.repeat(240)}`),
+  ]
+  assert.deepEqual(
+    planClear({ currentTurn: 2, rules, results: snapshotResults }).map(item => item.seq),
+    [1, 3],
+    'whole-list and per-task view snapshots keep only the newest success',
+  )
 })
 
 class FakeClearSession {
@@ -153,40 +225,45 @@ function clearCtx() {
         return message.content?.[0]?.text?.length ?? 0
       },
     },
-    logger: { warn() {} },
   }
 }
 
-test('applyClear applies a category floor before the pass cap and writes atomically', () => {
+function runClearPlan(ctx, session, budgets, options) {
+  const plan = planClearInputs(ctx, session, budgets, options)
+  if (plan.inputs.length > 0) session.append(plan.inputs)
+  return plan
+}
+
+test('the clearing plan applies a category floor before the pass cap', () => {
   const budgets = { minClearTokens: 10, ptcMinClearTokens: 10 }
   const session = clearSession()
-  const applied = applyClear(clearCtx(), session, budgets, {
+  const plan = runClearPlan(clearCtx(), session, budgets, {
     duplicateTools: READ_ONLY_TOOLS,
     pollTools: POLL_TOOLS,
     rules: { minResultChars: 10, maxReplacementsPerPass: 1 },
   })
-  assert.equal(applied.applied, 1, 'two old duplicates qualify, but the final cap is one')
+  assert.equal(plan.entries.length, 1, 'two old duplicates qualify, but the final cap is one')
   const appended = session.events.slice(9)
   assert.deepEqual(appended.map(event => event.type), ['compaction/prune', 'tool/result'])
   assert.equal(appended[0].data.shadowedRange.start, 2)
 })
 
-test('applyClear writes nothing when the category saving floor is not reached', () => {
+test('the clearing plan is empty when the category saving floor is not reached', () => {
   const budgets = { minClearTokens: 100_000, ptcMinClearTokens: 100_000 }
   const session = clearSession()
-  const applied = applyClear(clearCtx(), session, budgets, {
+  const plan = runClearPlan(clearCtx(), session, budgets, {
     duplicateTools: READ_ONLY_TOOLS,
     pollTools: POLL_TOOLS,
     rules: { minResultChars: 10 },
   })
-  assert.equal(applied.applied, 0)
+  assert.equal(plan.entries.length, 0)
   assert.equal(session.seq, 9)
 })
 
 test('the saving floor is measured on replacements actually written under the cap', () => {
   const budgets = { minClearTokens: 300, ptcMinClearTokens: 300 }
   const session = clearSession()
-  const applied = applyClear(clearCtx(), session, budgets, {
+  const plan = runClearPlan(clearCtx(), session, budgets, {
     duplicateTools: READ_ONLY_TOOLS,
     pollTools: POLL_TOOLS,
     rules: { minResultChars: 10, maxReplacementsPerPass: 1 },
@@ -194,7 +271,7 @@ test('the saving floor is measured on replacements actually written under the ca
   // Each of the two candidates saves ~193 tokens; the pre-cap total (~386)
   // clears 300, but one capped write (~193) does not. It must not spend a
   // cache invalidation for a pass below the configured floor.
-  assert.equal(applied.applied, 0)
+  assert.equal(plan.entries.length, 0)
   assert.equal(session.seq, 9)
 })
 
@@ -239,12 +316,12 @@ test('a non-qualifying standard category cannot consume the cap and starve a qua
   session.surface.nodes = [2, 4, 8, 12]
 
   const budgets = { minClearTokens: 100_000, ptcMinClearTokens: 10 }
-  const applied = applyClear(clearCtx(), session, budgets, {
+  const plan = runClearPlan(clearCtx(), session, budgets, {
     duplicateTools: READ_ONLY_TOOLS,
     pollTools: POLL_TOOLS,
     rules: { minResultChars: 10, maxReplacementsPerPass: 1 },
   })
-  assert.equal(applied.applied, 1)
+  assert.equal(plan.entries.length, 1)
   const firstAppend = session.events.find(event => event.seq >= seq)
   assert.equal(firstAppend.type, 'compaction/prune')
   assert.equal(firstAppend.data.shadowedRange.start, 8, 'the qualifying PTC replacement must be selected')

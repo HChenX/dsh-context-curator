@@ -130,6 +130,7 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
     errorOps: [],
     files: [],
     todos: null,
+    todoSnapshots: [],
     pendingCalls: {},
   }
 
@@ -182,6 +183,7 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
     }
     if (name === 'todo_write' && Array.isArray(args?.todos)) {
       result.todos = { seq, items: args.todos }
+      result.todoSnapshots.push(result.todos)
     }
   }
 
@@ -190,6 +192,13 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
     if (event === undefined) continue
     if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
       addDirective(seq, event.data.content)
+      continue
+    }
+    if (event.type === 'turn/end') {
+      // Unsettled calls from an interrupted turn are abandoned. Keeping their
+      // argument snapshots would grow the journal forever and could associate
+      // an unrelated later result with the wrong call.
+      pending.clear()
       continue
     }
     if (event.type === 'tool/call') {

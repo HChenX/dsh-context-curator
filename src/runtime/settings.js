@@ -24,6 +24,8 @@ const baseConfig = z.object({
     .description('Language of generated summaries.').volatile(),
   summarizationProvider: z.string().default(DEFAULTS.summarizationProvider).volatile(),
   summarizationModel: z.string().default(DEFAULTS.summarizationModel).volatile(),
+  stateDir: z.string().default(DEFAULTS.stateDir)
+    .description('Optional explicit Curator private state directory.').volatile(),
   modelPolicies: z.array(z.any()).default(DEFAULTS.modelPolicies).volatile(),
 })
 

@@ -42,6 +42,9 @@ function pollTarget(result) {
   return ''
 }
 
+/** Poll-like tools whose successive results are not interchangeable snapshots. */
+const NON_REPLACEABLE_POLL_TOOLS = new Set(['job_output', 'schedule_list'])
+
 /**
  * Plan replacements for one stable surface snapshot.
  * @param input.results - eligible tool results in surface order:
@@ -69,14 +72,22 @@ export function planClear(input) {
   const successful = (result) => result.isError !== true && result.hasNonText !== true
 
   /**
-   * A read with an explicit offset or limit covers only part of the file.
-   * It cannot supersede an earlier (possibly whole-file) read because it does
-   * not contain the same information. A later WHOLE read still can.
+   * DSH reads are bounded windows, even without explicit pagination arguments.
+   * A missing limit means the host default and is not comparable to an
+   * explicit numeric limit; only the same file + window replaces an old read.
    */
-  const partialRead = (result) => {
+  const readWindow = (result) => {
     const args = result.args
-    return args !== null && typeof args === 'object'
-      && (args.offset !== undefined || args.limit !== undefined)
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) return null
+    return {
+      offset: args.offset === undefined ? 1 : args.offset,
+      limit: args.limit === undefined ? null : args.limit,
+    }
+  }
+  const sameReadWindow = (left, right) => {
+    const a = readWindow(left)
+    const b = readWindow(right)
+    return a !== null && b !== null && a.offset === b.offset && a.limit === b.limit
   }
 
   const eligible = (result) => (
@@ -104,8 +115,8 @@ export function planClear(input) {
   }
 
   // 1. An older read of a path is superseded by a later edit/write of it, or
-  // by a later WHOLE read. A partial read (explicit offset/limit) does not
-  // contain the earlier read's information and must not supersede it.
+  // by a later successful read of the same bounded window. A different
+  // offset/limit covers different information and must not supersede it.
   if (rules.staleRead) {
     const byPath = new Map()
     for (const result of results) {
@@ -127,7 +138,7 @@ export function planClear(input) {
         if (kind !== 'read') continue
         const next = operations
           .slice(index + 1)
-          .find(operation => operation.kind !== 'read' || !partialRead(operation.result))
+          .find(operation => operation.kind !== 'read' || sameReadWindow(result, operation.result))
         if (next === undefined) continue
         add(
           result,
@@ -201,16 +212,17 @@ export function planClear(input) {
     }
   }
 
-  // 4. Polling tools: only the newest successful output of the same target can
-  // still be current. A failed poll did not produce a new value, so it must not
-  // supersede an earlier successful one. Grouping by name alone would
-  // tombstone a different job's only output and cite that other job as
-  // "latest".
+  // 4. Snapshot polling tools: only the newest successful output of the same
+  // target can still be current. A failed poll did not produce a new value, so
+  // it must not supersede an earlier successful one. Incremental stream reads
+  // and filter/paged lists are never interchangeable snapshots, even if a
+  // caller accidentally lists them here.
   if (rules.stalePolls) {
     const groups = new Map()
     for (const result of results) {
       if (!successful(result)) continue
       if (!pollTools.has(result.name)) continue
+      if (NON_REPLACEABLE_POLL_TOOLS.has(result.name)) continue
       const key = `${result.name}\u0000${pollTarget(result)}`
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(result)

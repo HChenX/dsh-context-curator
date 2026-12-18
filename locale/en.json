@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Context curator",
-    "description": "A standalone compaction provider with versioned, recovery-aware checkpoints, durable memory and focus. Installing the bundle enables it automatically: it takes over verified compaction groups in loaded presets for this profile, or mounts a guarded root engine when no presets are loaded, and reports incomplete ownership explicitly. No manual attach is needed. Compaction sends the selected span to the configured model route and may use additional model requests.",
+    "description": "A standalone compaction provider with versioned, recovery-aware checkpoints, durable memory and focus. Installing the bundle enables it automatically: it takes over verified compaction groups in loaded presets, or mounts a guarded root engine when no presets are loaded. Failed takeover disables native backends where safe and reports any residual explicitly; it never calls a native compaction engine. Compaction sends the selected span to the configured model route and may use additional model requests.",
     "detail": "docs/DETAIL.md"
   }
 }

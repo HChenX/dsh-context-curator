@@ -119,3 +119,22 @@ test('Host validation accepts partial legal updates and explicit resets without 
   const runtime = resolveConfig(Config.simplify(validPolicy.value))
   assert.equal(runtime.modelPolicies.length, 1)
 })
+
+test('Host settings reject mistyped, nested-only and unknown fields instead of silently ignoring them', () => {
+  const standard = Config['~standard']
+  for (const invalid of [
+    { triggerPercent: 53.5 },
+    { triggerPercent: '60' },
+    { stateDir: 5 },
+    { memoryEnabled: 'false' },
+    { summaryLanguage: 'fr' },
+    { memory: { enabled: false } },
+    { bogusKey: true },
+  ]) {
+    assert.equal('issues' in standard.validate(invalid), true, JSON.stringify(invalid))
+  }
+  const accepted = standard.validate({ stateDir: 'relative-state', summaryLanguage: 'zh' })
+  assert.equal('issues' in accepted, false)
+  assert.equal(accepted.value.stateDir.get(), 'relative-state')
+  assert.equal(accepted.value.summaryLanguage.get(), 'zh')
+})

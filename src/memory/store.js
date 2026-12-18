@@ -141,12 +141,29 @@ export function migrateTombstoneV1(parsed, sessionId = 'session') {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('legacy tombstone is not an object')
   }
+  if (Number.isSafeInteger(parsed.version) && parsed.version > 2) {
+    throw new StateStoreError(
+      'STATE_NEWER',
+      'newer-schema',
+      `context-curator: memory tombstone version ${parsed.version} is newer than supported 2`,
+    )
+  }
+  if (parsed.version !== undefined && parsed.version !== 1) {
+    throw new Error(`unsupported legacy tombstone version ${String(parsed.version)}`)
+  }
+  if (typeof parsed.deletedAt !== 'string' || parsed.deletedAt.trim().length === 0) {
+    throw new Error('legacy tombstone has no non-empty deletedAt')
+  }
+  if (parsed.sessionId !== undefined
+    && (typeof parsed.sessionId !== 'string' || parsed.sessionId.trim().length === 0)) {
+    throw new Error('legacy tombstone has an invalid sessionId')
+  }
   return {
     fromVersion: 1,
     payload: {
       version: 2,
       sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : String(sessionId),
-      deletedAt: typeof parsed.deletedAt === 'string' ? parsed.deletedAt : new Date().toISOString(),
+      deletedAt: parsed.deletedAt,
     },
   }
 }
@@ -186,7 +203,8 @@ export function readTombstoneDocument(file, sessionId = 'session') {
   })
   if (result.status === 'missing') return result
   const payload = result.payload
-  if (payload === null || typeof payload !== 'object' || typeof payload.deletedAt !== 'string') {
+  if (payload === null || typeof payload !== 'object'
+    || typeof payload.deletedAt !== 'string' || payload.deletedAt.trim().length === 0) {
     throw new StateStoreError('STATE_CORRUPT', 'invalid-tombstone', 'context-curator: memory deletion marker is malformed', { file })
   }
   return { ...result, payload }

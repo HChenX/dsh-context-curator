@@ -135,7 +135,7 @@ export function readTransaction(config, sessionId, txnId) {
   return validate(result.payload, file)
 }
 
-export function updateTransaction(config, sessionId, txnId, patch) {
+export function updateTransaction(config, sessionId, txnId, patch, options = {}) {
   if (readJournalTombstone(config, { id: String(sessionId) }) !== null) {
     throw memoryDeletedError('context-curator: that session was forgotten; transactions cannot be written')
   }
@@ -148,8 +148,14 @@ export function updateTransaction(config, sessionId, txnId, patch) {
   // A summary that was already durably published is higher state than any
   // failure diagnostic. Error paths must never downgrade it to uncertain or
   // failed after a partial write/fault injection.
+  // A published summary may only be dismissed through the explicit recovery
+  // path after the log proves no summary/replacement marker ever landed.
+  const unpublishedRollback = options.allowUnpublishedRollback === true
+    && ['summary_ready', 'committing'].includes(current.state)
+    && patch.state === 'failed'
   if (['summary_ready', 'committing', 'committed'].includes(current.state)
-    && ['intent', 'summary_started', 'uncertain', 'failed'].includes(patch.state)) {
+    && ['intent', 'summary_started', 'uncertain', 'failed'].includes(patch.state)
+    && !unpublishedRollback) {
     const error = new Error(
       `context-curator: refusing to downgrade transaction ${txnId} from ${current.state} to ${patch.state}`,
     )
@@ -299,7 +305,7 @@ function quarantineFile(config, sessionId, file, warning) {
     }
     renameSync(file, destination)
     try {
-      removeTerminalIndex(config, sessionId, name.slice(0, -'.json'.length))
+      removeTerminalIndex(config, sessionId, path.basename(file, '.json'))
     } catch (error) {
       warning.indexCleanupFailed = error instanceof Error ? error.message : String(error)
       warning.message = `${warning.message}; terminal index cleanup failed: ${warning.indexCleanupFailed}`

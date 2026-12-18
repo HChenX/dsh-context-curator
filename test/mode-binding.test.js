@@ -9,7 +9,10 @@ import {
   bindLoadedPresets,
   bindLoadedPresetsDetailed,
   bindPresetConfig,
+  disarmLoadedPresets,
+  disarmPresetConfig,
   fingerprint,
+  planLoadedPresets,
   planPresetConfig,
   probeRootOwnership,
   restoreLoadedPresets,
@@ -41,6 +44,19 @@ function presetEntry(entryId, presetId = entryId.replace(/^preset-/, '')) {
   return {
     options: { id: entryId, name: '@deepseek-ai/dsh-agent-preset', config: config(presetId) },
   }
+}
+
+function group(config) {
+  return config.plugins.find(row => row.id === 'compaction')
+}
+
+function assertDisarmed(config, label = '') {
+  const rows = group(config).config
+  for (const row of rows.filter(item => [BASIC_ENGINE, PRUNER_ENGINE, IMAGE_ENGINE].includes(item.name))) {
+    assert.equal(row.disabled, true, `${label}: ${row.name} must be disabled`)
+  }
+  assert.equal(rows.some(row => row.name === CURATOR_ENGINE), false, `${label}: no curator engine may remain`)
+  assert.equal(disarmPresetConfig(config).changed, false, `${label}: declaration is already fail-closed`)
 }
 
 function fakeLoader(entries, hooks = {}) {
@@ -193,7 +209,7 @@ test('preflight rejects one bad preset before applying any edits to the others',
   assert.equal(bad.options.config, beforeBad)
 })
 
-test('a third-party edit to a later preset after preflight aborts and rolls back instead of being overwritten', async () => {
+test('a third-party edit to a later preset after preflight aborts, disarms owned presets and preserves the edit', async () => {
   const first = presetEntry('preset-first')
   const second = presetEntry('preset-second')
   const originalFirst = first.options.config
@@ -213,19 +229,29 @@ test('a third-party edit to a later preset after preflight aborts and rolls back
       entry.options.config = options.config
     },
   })
-  await assert.rejects(() => bindLoadedPresetsDetailed(loader), error => (
-    error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+  let failure
+  await assert.rejects(() => bindLoadedPresetsDetailed(loader), error => {
+    failure = error
+    return error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
       && error.reason === 'declaration-changed-during-takeover'
       && error.leftovers instanceof Map && error.leftovers.size === 0
-  ))
-  assert.equal(first.options.config, originalFirst, 'the earlier owned preset is rolled back')
+  })
+  assert.deepEqual(first.options.config, disarmPresetConfig(originalFirst).config,
+    'the earlier owned preset is disarmed, never restored to its active native original')
+  assertDisarmed(first.options.config, 'first')
+  assert.ok(failure.bindings instanceof Map && failure.bindings.has('preset-first'))
+  assert.equal(failure.bindings.get('preset-first').original, originalFirst)
+  assert.equal(failure.bindings.get('preset-first').appliedDigest, fingerprint(first.options.config))
   assert.equal(second.options.config, editedSecond, 'the concurrent third-party edit is preserved')
   assert.notEqual(second.options.config, originalSecond)
   assert.equal(second.options.config.plugins[0].name, '@third-party/persona')
   assert.equal(loader.updates.some(([id]) => id === 'preset-second'), false)
+  const restored = await restoreLoadedPresets(loader, failure.bindings)
+  assert.deepEqual(restored.restored, ['preset-first'])
+  assert.equal(first.options.config, originalFirst, 'teardown restores the active native original')
 })
 
-test('an update failure rolls back all earlier presets and releases ownership', async () => {
+test('an update failure disarms every affected preset and keeps restorable ownership', async () => {
   const first = presetEntry('preset-first')
   const second = presetEntry('preset-second')
   const originalFirst = first.options.config
@@ -243,14 +269,125 @@ test('an update failure rolls back all earlier presets and releases ownership', 
     },
   })
   const events = []
+  let failure
   await assert.rejects(() => bindLoadedPresetsDetailed(loader, (event, fields) => events.push([event, fields])),
-    error => error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
-      && error.reason === 'apply-failed-rolled-back'
-      && error.leftovers instanceof Map && error.leftovers.size === 0)
+    error => {
+      failure = error
+      return error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+        && error.reason === 'apply-failed-disarmed'
+        && error.leftovers instanceof Map && error.leftovers.size === 0
+    })
+  assert.deepEqual(first.options.config, disarmPresetConfig(originalFirst).config)
+  assert.deepEqual(second.options.config, disarmPresetConfig(originalSecond).config)
+  assertDisarmed(first.options.config, 'first')
+  assertDisarmed(second.options.config, 'second')
+  assert.ok(failure.bindings instanceof Map && failure.bindings.size === 2)
+  assert.equal(failure.bindings.get('preset-first').original, originalFirst)
+  assert.equal(failure.bindings.get('preset-second').original, originalSecond)
+  assert.equal(failure.bindings.get('preset-second').appliedDigest, fingerprint(second.options.config))
+  assert.ok(events.some(([event]) => event === 'mode-disarmed'))
+  assert.ok(events.some(([event]) => event === 'mode-bind-failed'))
+  const restored = await restoreLoadedPresets(loader, failure.bindings)
+  assert.deepEqual(restored.restored.sort(), ['preset-first', 'preset-second'])
   assert.equal(first.options.config, originalFirst)
   assert.equal(second.options.config, originalSecond)
-  assert.ok(events.some(([event]) => event === 'mode-rollback'))
-  assert.ok(events.some(([event]) => event === 'mode-bind-failed'))
+})
+
+test('fail-closed disarm is pure, tolerant of unknown shapes and disables every native backend', () => {
+  const original = config('custom')
+  original.plugins.push({
+    id: 'extra-native',
+    name: PRUNER_ENGINE,
+    disabled: { __jsExpr: 'process.platform === "never"' },
+  })
+  const before = structuredClone(original)
+  const result = disarmPresetConfig(original)
+  assert.equal(result.changed, true)
+  assert.deepEqual(result.native, [BASIC_ENGINE, IMAGE_ENGINE, PRUNER_ENGINE].sort())
+  assert.deepEqual(original, before, 'the input declaration is never mutated')
+  const groupAfter = group(result.config).config
+  for (const row of groupAfter.filter(item => [BASIC_ENGINE, PRUNER_ENGINE, IMAGE_ENGINE].includes(item.name))) {
+    assert.equal(row.disabled, true)
+  }
+  assert.equal(result.config.plugins.at(-1).disabled, true, 'a conditional native row is treated as active')
+  assert.equal(result.config.plugins[0], original.plugins[0], 'unrelated rows are shared untouched')
+  assert.equal(groupAfter.find(row => row.name === '@deepseek-ai/dsh-command-compact').disabled, undefined)
+  assert.equal(disarmPresetConfig(result.config).changed, false)
+  assert.equal(disarmPresetConfig({}).changed, false)
+  assert.equal(disarmPresetConfig(null).changed, false)
+})
+
+test('disarming loaded presets registers restorable ownership, is idempotent and skips external conflicts', async () => {
+  const good = presetEntry('preset-good')
+  const bad = presetEntry('preset-bad')
+  bad.options.config.plugins[1].config.push({ id: 'third-party', name: '@third-party/compaction' })
+  const external = presetEntry('preset-external')
+  const originals = new Map([
+    ['preset-good', good.options.config],
+    ['preset-bad', bad.options.config],
+    ['preset-external', external.options.config],
+  ])
+  const loader = fakeLoader([good, bad, external])
+  const result = await disarmLoadedPresets(loader, () => {}, {
+    skip: new Set(['preset-external']),
+    bindings: new Map(),
+  })
+  assert.deepEqual(result.disarmed.sort(), ['preset-bad', 'preset-good'])
+  assert.deepEqual(result.skipped, ['preset-external'])
+  assert.equal(result.failed.length, 0)
+  assert.equal(loader.updates.some(([id]) => id === 'preset-external'), false)
+  assert.equal(external.options.config, originals.get('preset-external'))
+  assertDisarmed(good.options.config, 'good')
+  assertDisarmed(bad.options.config, 'bad')
+  assert.equal(bad.options.config.plugins[1].config.at(-1).name, '@third-party/compaction')
+  assert.equal(bad.options.config.plugins[1].config.at(-1).disabled, undefined)
+  for (const [id, saved] of result.bindings) {
+    assert.equal(saved.original, originals.get(id))
+    assert.equal(saved.appliedDigest, fingerprint(loader.store[id].options.config))
+  }
+  const before = loader.updates.length
+  const again = await disarmLoadedPresets(loader, () => {}, {
+    skip: new Set(['preset-external']),
+    bindings: result.bindings,
+  })
+  assert.equal(again.disarmed.length, 0)
+  assert.equal(loader.updates.length, before, 'an already fail-closed declaration is not rewritten')
+  const restored = await restoreLoadedPresets(loader, result.bindings)
+  assert.deepEqual(restored.restored.sort(), ['preset-bad', 'preset-good'])
+  for (const [id, original] of originals) assert.equal(loader.store[id].options.config, original)
+})
+
+test('planning from an owned baseline uses the pre-takeover original while the live declaration is fail-closed', async () => {
+  const entry = presetEntry('preset-standard')
+  const original = entry.options.config
+  const originalDigest = fingerprint(original)
+  const disarmed = disarmPresetConfig(original).config
+  entry.options.config = disarmed
+  const loader = fakeLoader([entry])
+  const baseline = new Map([['preset-standard', {
+    original,
+    originalDigest,
+    applied: disarmed,
+    appliedDigest: fingerprint(disarmed),
+  }]])
+  const livePlan = planLoadedPresets(loader)
+  assert.equal(livePlan[0].changed, false, 'without a baseline a fail-closed declaration looks inactive')
+  const plans = planLoadedPresets(loader, baseline)
+  assert.equal(plans[0].original, original)
+  assert.equal(plans[0].originalDigest, originalDigest)
+  assert.equal(plans[0].liveDigest, fingerprint(disarmed))
+  assert.equal(plans[0].changed, true)
+  assert.equal(plans[0].appliedDigest, fingerprint(bindPresetConfig(original).config))
+  const result = await bindLoadedPresetsDetailed(loader, () => {}, { baselines: baseline })
+  assert.equal(result.applied, 1)
+  assert.equal(entry.options.config.plugins[1].config[0].name, CURATOR_ENGINE)
+  assert.equal(result.bindings.get('preset-standard').original, original)
+  assert.equal(result.bindings.get('preset-standard').appliedDigest, fingerprint(entry.options.config))
+  assert.equal(loader.updates.some(([, options]) => options.config === original), false,
+    'the retry never writes the active native original back')
+  const restored = await restoreLoadedPresets(loader, result.bindings)
+  assert.deepEqual(restored.restored, ['preset-standard'])
+  assert.equal(entry.options.config, original)
 })
 
 test('rollback reports a leftover instead of claiming the takeover was undone', async () => {

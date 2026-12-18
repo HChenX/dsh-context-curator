@@ -18,7 +18,7 @@ import { planClearInputs } from './clear-apply.js'
 import { READ_ONLY_TOOLS, POLL_TOOLS } from '../runtime/config.js'
 import { captureFocusSnapshot, registerFocus } from '../focus/focus.js'
 import { writeFocusSnapshot } from '../focus/focus-store.js'
-import { neutralizeSummary, summarizeCurator } from './summarize.js'
+import { summarizeCurator } from './summarize.js'
 import { clearStagingNotes } from './staging.js'
 import { readJournalTombstone, refreshJournal, workingSet } from '../memory/journal.js'
 import { memoryDeletedError } from '../memory/store.js'
@@ -66,14 +66,45 @@ function errorCode(error, code) {
   return error !== null && typeof error === 'object' && error.code === code
 }
 
-function isOwnershipFailure(error) {
+function isPersistenceFailure(error) {
+  const code = error !== null && typeof error === 'object' ? error.code : undefined
+  return typeof code === 'string' && code.startsWith('CURATION_PERSISTENCE_')
+}
+
+function isRecoveryFailure(error) {
+  const code = error !== null && typeof error === 'object' ? error.code : undefined
+  return code === 'CURATION_RECOVERY_REQUIRED'
+    || (typeof code === 'string' && (
+      code.startsWith('STATE_')
+      || code.startsWith('CURATION_STATE_')
+      || code.startsWith('CURATION_TERMINAL_')
+    ))
+}
+
+function isFatalCompactionFailure(error) {
   return errorCode(error, 'CURATION_BUSY')
-    || errorCode(error, 'CURATION_PERSISTENCE_UNCERTAIN')
-    || errorCode(error, 'CURATION_PERSISTENCE_UNAVAILABLE')
+    || isPersistenceFailure(error)
+    || isRecoveryFailure(error)
 }
 
 function isMemoryDeletedFailure(error) {
   return errorCode(error, 'MEMORY_DELETED')
+}
+
+/** Unwrap top-level schemastery refs from a directly composed engine row. */
+function unwrapConfigRefs(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  let unwrapped = false
+  const plain = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (value !== null && typeof value === 'object' && typeof value.get === 'function') {
+      plain[key] = value.get()
+      unwrapped = true
+    } else {
+      plain[key] = value
+    }
+  }
+  return unwrapped ? plain : raw
 }
 
 function systemHeadSeq(session) {
@@ -149,21 +180,23 @@ export class CuratorEngine extends CompactionEngine {
       // quiet fallback to engine defaults would make the UI and behaviour lie.
       return runtime.currentConfig()
     }
-    const raw = this.initialConfig ?? {}
-    const nested = ['memory', 'focus', 'clear', 'summary', 'modelPolicies'].some(key => raw[key] !== undefined)
-    if (!nested) return mergeSettings(this.defaults, raw)
-    // A directly composed engine row may use the nested internal config form
-    // (memory/focus objects) or the flat settings form. Resolve nested fields
-    // first, then apply any flat overrides that accompany them.
-    const structured = {}
-    for (const key of [
-      'triggerPercent', 'targetPercent', 'retainPercent', 'minShadowPercent',
-      'summarizationProvider', 'summarizationModel', 'stateDir', 'modelPolicies',
-      'clear', 'summary', 'memory', 'focus',
-    ]) {
-      if (raw[key] !== undefined) structured[key] = raw[key]
+    const raw = unwrapConfigRefs(this.initialConfig ?? {})
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return mergeSettings(this.defaults, raw)
+    const nestedKeys = ['clear', 'summary', 'memory', 'focus']
+    if (!nestedKeys.some(key => Object.hasOwn(raw, key))) return mergeSettings(this.defaults, raw)
+    // A directly composed engine row may mix the nested internal config form
+    // with flat live fields. Resolve only the nested objects here; every other
+    // key is validated and applied by the flat settings merger (including
+    // unknown-key rejection), with flat overrides winning on conflicts.
+    const nested = {}
+    for (const key of nestedKeys) {
+      if (raw[key] !== undefined) nested[key] = raw[key]
     }
-    return mergeSettings(resolveConfig(structured), raw)
+    const flat = {}
+    for (const [key, value] of Object.entries(raw)) {
+      if (!nestedKeys.includes(key)) flat[key] = value
+    }
+    return mergeSettings(resolveConfig(nested), flat)
   }
 
   async [Service.init]() {
@@ -211,6 +244,9 @@ export class CuratorEngine extends CompactionEngine {
               rootMode: takeover.rootMode,
               boundModes: takeover.boundModes,
               legacyNativeRevisions: takeover.legacyNativeRevisions,
+              failClosed: takeover.failClosed,
+              nativeResidual: takeover.nativeResidual,
+              failClosedReport: takeover.failClosedReport ?? null,
               retry: takeover.retry,
               capabilities: takeover.capabilities,
             },
@@ -279,7 +315,7 @@ export class CuratorEngine extends CompactionEngine {
           this.failureBackoff.delete(agent.session)
         } catch (error) {
           signal.throwIfAborted()
-          if (isOwnershipFailure(error) || isMemoryDeletedFailure(error)) throw error
+          if (isFatalCompactionFailure(error) || isMemoryDeletedFailure(error)) throw error
           const safety = await this.withinAdmission(agent.session, switched, signal, pendingTokens).catch(() => null)
           if (safety?.safe === true) {
             this.noteFailure(agent.session, error)
@@ -320,7 +356,7 @@ export class CuratorEngine extends CompactionEngine {
         await this.overflow(agent, signal)
       } catch (error) {
         if (isMemoryDeletedFailure(error)) throw error
-        if (isOwnershipFailure(error)) {
+        if (isFatalCompactionFailure(error)) {
           this.log('overflow-recovery-blocked', {
             error: error instanceof Error ? error.message : String(error),
             errorCode: error?.code,
@@ -525,6 +561,23 @@ export class CuratorEngine extends CompactionEngine {
         })
         throw error
       }
+    }
+  }
+
+  /** Treat an unclassified session-prepare failure as requiring recovery, not deferral. */
+  async prepareForCompaction(session) {
+    try {
+      await this.prepareSession(session)
+    } catch (error) {
+      if (error !== null && typeof error === 'object') {
+        if (typeof error.code === 'string' && error.code.length > 0) throw error
+      }
+      const failure = new Error(
+        `context-curator: session recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      )
+      failure.code = 'CURATION_RECOVERY_REQUIRED'
+      throw failure
     }
   }
 
@@ -793,10 +846,9 @@ export class CuratorEngine extends CompactionEngine {
         }
       }
     }
-    const result = neutralizeSummary(await summarizeCurator(
+    return summarizeCurator(
       this.ctx, config, enriched, agent, signal, policy, headerOverride,
-    ))
-    return result
+    )
   }
 
   /**
@@ -808,7 +860,7 @@ export class CuratorEngine extends CompactionEngine {
     const { ignoreTrigger = false, recordBackoff = false, pendingTokens = 0 } = options
     const session = agent.session
     if (header === undefined) return null
-    await this.prepareSession(session)
+    await this.prepareForCompaction(session)
     const target = routeOf(header)
     if (target === null) return null
     const config = applyModelPolicy(this.effective(), target.provider, target.model)
@@ -823,7 +875,7 @@ export class CuratorEngine extends CompactionEngine {
     let measurement = effective()
     // Freeze urgency for this recovery. A later round becoming smaller does
     // not make an unavailable memory store safe to hide again in the same run.
-    const memoryFailureAllowed = measurement.totalTokens > policy.admission
+    const memoryFailureAllowed = ignoreTrigger || measurement.totalTokens > policy.admission
     if (!ignoreTrigger && measurement.totalTokens < policy.trigger) {
       this.publishHealth(session, {
         phase: 'idle',
@@ -893,7 +945,7 @@ export class CuratorEngine extends CompactionEngine {
         if (range === null) {
           if (last === null) {
             if (ignoreTrigger) {
-              const reduction = reduceOversizedResults(this.ctx, session)
+              const reduction = reduceOversizedResults(this.ctx, session, measurement.nodes)
               if (reduction !== null) {
                 await this.committedFlush(session)
                 measurement = effective()
@@ -1075,7 +1127,7 @@ export class CuratorEngine extends CompactionEngine {
       } catch (error) {
         if (signal?.aborted) throw error
         if (isMemoryDeletedFailure(error)) throw error
-        if (isOwnershipFailure(error)) throw error
+        if (isFatalCompactionFailure(error)) throw error
         // A failed proactive rewrite is a degraded state, not proof that the
         // current request is unsafe. Admit it only after a fresh measurement
         // against the hard envelope; the failure and retry time remain visible.
@@ -1111,7 +1163,7 @@ export class CuratorEngine extends CompactionEngine {
 
   async compactRegion(start, end, agent, signal) {
     return this.serializer.run(agent.session, async () => {
-      await this.prepareSession(agent.session)
+      await this.prepareForCompaction(agent.session)
       const config = this.effective()
       const header = agent.session.requestHeader()
       const target = routeOf(header) ?? routeOf(agent.options)
@@ -1148,13 +1200,14 @@ export class CuratorEngine extends CompactionEngine {
 
   async compactNow(agent, signal, sourceCommandId) {
     signal.throwIfAborted()
+    let maintenance
     try {
-      return await agent.runMaintenance(async agentSignal => {
+      maintenance = agent.runMaintenance(async agentSignal => {
         const operationSignal = AbortSignal.any([agentSignal, signal])
         try {
           operationSignal.throwIfAborted()
           return await this.serializer.run(agent.session, async () => {
-            await this.prepareSession(agent.session)
+            await this.prepareForCompaction(agent.session)
             const committed = committedForCommand(agent.session, sourceCommandId)
             if (committed !== null) {
               this.log('manual-compaction-replayed', {
@@ -1214,13 +1267,27 @@ export class CuratorEngine extends CompactionEngine {
             throw new ManualCompactionError('cancelled', 'manual compaction was cancelled', { cause: error })
           }
           operationSignal.throwIfAborted()
-          if (error?.code === 'MEMORY_DELETED') throw error
           throw error
         }
       })
     } catch (error) {
-      if (signal.aborted || error instanceof ManualCompactionError || error?.code === 'MEMORY_DELETED') throw error
+      // DSH runMaintenance throws synchronously when the agent is not idle.
       throw new ManualCompactionError('busy', 'manual compaction requires an idle agent with no queued waking work', { cause: error })
+    }
+    try {
+      return await maintenance
+    } catch (error) {
+      if (signal.aborted || error instanceof ManualCompactionError || isMemoryDeletedFailure(error)) throw error
+      if (errorCode(error, 'CURATION_BUSY')) {
+        throw new ManualCompactionError('busy', 'context curation is already active for this session', { cause: error })
+      }
+      if (isPersistenceFailure(error)) {
+        throw new ManualCompactionError('persistence', 'manual compaction could not confirm session persistence', { cause: error })
+      }
+      if (isRecoveryFailure(error)) {
+        throw new ManualCompactionError('commit', 'manual compaction requires session recovery before retrying', { cause: error })
+      }
+      throw error
     }
   }
 

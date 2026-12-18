@@ -7,6 +7,8 @@ import {
   CURATOR_ENGINE,
   IMAGE_ENGINE,
   PRUNER_ENGINE,
+  disarmPresetConfig,
+  fingerprint,
 } from '../src/runtime/mode-binding.js'
 
 function root() {
@@ -33,6 +35,21 @@ function presetConfig(id) {
       ],
     }],
   }
+}
+
+function nativeRows(config) {
+  const group = config.plugins.find(row => row.id === 'compaction')
+  assert.ok(group, 'compaction group is present')
+  return group.config.filter(row => [BASIC_ENGINE, PRUNER_ENGINE, IMAGE_ENGINE].includes(row.name))
+}
+
+function assertNoActiveNative(config, label = '') {
+  const group = config.plugins.find(row => row.id === 'compaction')
+  assert.equal(group.config.some(row => row.name === CURATOR_ENGINE), false, `${label}: no curator engine in fail-closed state`)
+  for (const row of nativeRows(config)) {
+    assert.equal(row.disabled, true, `${label}: native ${row.name} must be disabled`)
+  }
+  assert.equal(disarmPresetConfig(config).changed, false, `${label}: declaration is fail-closed`)
 }
 
 function rootEntry(id, name, extra = {}) {
@@ -192,34 +209,48 @@ test('a complete takeover verifies the new revision and reports all bound modes'
   assert.equal(runtime.modeBindings.size, 0)
 })
 
-test('an incompatible preset rejects the whole takeover before any write', async () => {
+test('an incompatible preset fails closed: all loaded presets are disarmed and teardown still restores native', async () => {
   const fixture = hostFixture({ presets: ['standard', 'custom'], compositions: [] })
   fixture.store['preset-custom'].options.config.plugins[0].config.push({
     id: 'third-party', name: '@third-party/compaction',
   })
-  const good = fixture.store['preset-standard'].options.config
-  const bad = fixture.store['preset-custom'].options.config
+  const originalStandard = fixture.store['preset-standard'].options.config
+  const originalCustom = fixture.store['preset-custom'].options.config
   const { runtime } = runtimeWith(fixture)
   await assert.rejects(() => runtime.bindModes(), error => (
     error.code === 'CURATOR_TAKEOVER_INCOMPATIBLE' && error.reason === 'unexpected-compaction-row'
   ))
-  assert.equal(fixture.getUpdates(), 0)
-  assert.equal(fixture.store['preset-standard'].options.config, good)
-  assert.equal(fixture.store['preset-custom'].options.config, bad)
+  const standard = fixture.store['preset-standard'].options.config
+  const custom = fixture.store['preset-custom'].options.config
+  assert.equal(fixture.getUpdates(), 2, 'only the two fail-closed disarms are written')
+  assert.notEqual(standard, originalStandard)
+  assert.notEqual(custom, originalCustom)
+  assertNoActiveNative(standard, 'standard')
+  assertNoActiveNative(custom, 'custom')
+  assert.equal(custom.plugins[0].config.at(-1).name, '@third-party/compaction',
+    'the incompatible third-party row is preserved')
+  assert.equal(custom.plugins[0].config.at(-1).disabled, undefined)
   const modes = runtime.snapshot().modes
   assert.equal(modes.phase, 'error')
   assert.equal(modes.complete, false)
   assert.equal(modes.reason, 'unexpected-compaction-row')
   assert.deepEqual(modes.bound, [])
   assert.equal(modes.retry.lastResult, 'not-scheduled')
-  assert.equal(modes.applied.length, 0)
+  assert.deepEqual([...modes.applied].sort(), ['preset-custom', 'preset-standard'])
+  assert.equal(modes.failClosed, true)
+  assert.deepEqual(modes.nativeResidual.presets, [])
+  assert.deepEqual(modes.nativeResidual.root, [])
+  assert.equal(runtime.modeBindings.get('preset-standard').original, originalStandard)
+  assert.equal(runtime.modeBindings.get('preset-custom').original, originalCustom)
   await runtime.teardown()
+  assert.equal(fixture.store['preset-standard'].options.config, originalStandard)
+  assert.equal(fixture.store['preset-custom'].options.config, originalCustom)
 })
 
-test('an active root native provider or global Curator row fails before preset edits', async () => {
-  for (const mutate of [
-    fixture => { fixture.store['compaction-basic'].disabled = false },
-    fixture => { fixture.store.extra = rootEntry('extra', CURATOR_ENGINE) },
+test('an active root native provider or global Curator row fails and presets are disarmed without masking the root residual', async () => {
+  for (const [label, mutate] of [
+    ['native', fixture => { fixture.store['compaction-basic'].disabled = false }],
+    ['global-curator', fixture => { fixture.store.extra = rootEntry('extra', CURATOR_ENGINE) }],
   ]) {
     const fixture = hostFixture({ compositions: [] })
     const entry = fixture.store['preset-standard']
@@ -227,10 +258,21 @@ test('an active root native provider or global Curator row fails before preset e
     mutate(fixture)
     const { runtime } = runtimeWith(fixture)
     await assert.rejects(() => runtime.bindModes(), error => error.code === 'CURATOR_TAKEOVER_INCOMPATIBLE')
-    assert.equal(fixture.getUpdates(), 0)
-    assert.equal(entry.options.config, original)
-    assert.equal(runtime.snapshot().modes.root.ok, false)
+    assert.equal(fixture.getUpdates(), 1, `${label}: only the fail-closed disarm is written`)
+    assert.notEqual(entry.options.config, original)
+    assertNoActiveNative(entry.options.config, label)
+    const modes = runtime.snapshot().modes
+    assert.equal(modes.root.ok, false)
+    if (label === 'native') {
+      assert.deepEqual(modes.nativeResidual.root, [BASIC_ENGINE])
+      assert.equal(modes.failClosed, false, 'an active root native provider is residual, not fail-closed')
+    } else {
+      assert.deepEqual(modes.nativeResidual.root, [])
+      assert.equal(modes.failClosed, true, 'the disarmed presets have no native left; the error is the root owner')
+    }
+    assert.equal(modes.phase, 'error')
     await runtime.teardown()
+    assert.equal(entry.options.config, original, `${label}: teardown restores the native original`)
   }
 })
 
@@ -252,7 +294,7 @@ test('retained native revisions are reported as degraded, never as complete owne
   await runtime.teardown()
 })
 
-test('a revision that is broken or still contains native components rolls back', async () => {
+test('a revision that is broken or still contains native components is disarmed and never left native', async () => {
   for (const afterModule of [PRUNER_ENGINE, null]) {
     const fixture = hostFixture({ compositions: [] })
     const entry = fixture.store['preset-standard']
@@ -267,10 +309,18 @@ test('a revision that is broken or still contains native components rolls back',
     }
     const { runtime } = runtimeWith(fixture)
     await assert.rejects(() => runtime.bindModes(), error => error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED')
-    assert.equal(entry.options.config, original)
-    assert.equal(runtime.modeBindings.size, 0)
-    assert.equal(runtime.snapshot().modes.phase, 'error')
+    assert.notEqual(entry.options.config, original)
+    assertNoActiveNative(entry.options.config, String(afterModule))
+    assert.equal(runtime.modeBindings.size, 1)
+    assert.equal(runtime.modeBindings.get('preset-standard').original, original)
+    assert.equal(runtime.modeBindings.get('preset-standard').appliedDigest, fingerprint(entry.options.config))
+    const modes = runtime.snapshot().modes
+    assert.equal(modes.phase, 'error')
+    assert.equal(modes.complete, false)
+    assert.equal(modes.failClosed, true)
+    assert.deepEqual(modes.nativeResidual.presets, [])
     await runtime.teardown()
+    assert.equal(entry.options.config, original, 'teardown restores the active native original')
   }
 })
 
@@ -287,6 +337,12 @@ test('a later third-party edit invalidates health and is never overwritten by te
   assert.equal(view.complete, false)
   assert.equal(view.reason, 'binding-modified-externally')
   assert.deepEqual(view.lostBindings, ['preset-standard'])
+  assert.equal(view.failClosed, false, 'third-party content with active native is residual, not disarmed')
+  assert.deepEqual(view.nativeResidual.presets, [{
+    entry: 'preset-standard',
+    preset: 'standard',
+    nativeModules: [BASIC_ENGINE, IMAGE_ENGINE, PRUNER_ENGINE].sort(),
+  }])
   await assert.rejects(() => runtime.teardown(), error => (
     error.code === 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE'
       && error.reason === 'teardown-restore-incomplete'
@@ -301,11 +357,13 @@ test('a later third-party edit invalidates health and is never overwritten by te
   assert.deepEqual(afterTeardown.rollbackIncomplete, ['preset-standard'])
 })
 
-test('a rolled-back transient failure records attempts and an explicit retry succeeds', async () => {
+test('a disarmed transient failure records attempts and an explicit retry succeeds', async () => {
   let failures = 1
+  const written = []
   const fixture = hostFixture({
     compositions: [],
-    updateHook: async ({ entry }) => {
+    updateHook: async ({ entry, options }) => {
+      written.push(options.config)
       if (failures > 0 && entry.options.id === 'preset-standard') {
         failures -= 1
         throw new Error('injected transient failure')
@@ -316,16 +374,24 @@ test('a rolled-back transient failure records attempts and an explicit retry suc
   await assert.rejects(() => runtime.bindModes(), error => error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED')
   const failed = runtime.snapshot().modes
   assert.equal(failed.phase, 'error')
+  assert.equal(failed.failClosed, true, 'the failed attempt disarmed the native original')
+  assert.equal(runtime.modeBindings.size, 1)
   assert.equal(failed.attempts, 1)
   assert.equal(failed.retry.lastResult, 'scheduled')
   assert.ok(failed.retry.nextAt)
+  assert.equal(written.some(config => nativeRows(config).some(row => row.disabled !== true)), false,
+    'no failure-path write ever contains an active native backend')
   const retried = await runtime.retryTakeover()
   assert.equal(retried.ok, true)
   assert.equal(retried.modes.complete, true)
   assert.equal(retried.modes.attempts, 2)
   assert.equal(retried.modes.retry.lastResult, 'succeeded')
   assert.equal(retried.modes.retry.nextAt, null)
+  assert.equal(retried.modes.failClosed, true)
+  assert.equal(written.some(config => nativeRows(config).some(row => row.disabled !== true)), false,
+    'the retry takes over from the disarmed declaration without restoring the active native original')
   await runtime.teardown()
+  assert.equal(fixture.store['preset-standard'].options.config.plugins[0].config[0].name, BASIC_ENGINE)
 })
 
 test('a preset loaded while binding is marked dirty and reconciled after the takeover settles', async () => {
@@ -434,9 +500,10 @@ test('own loader events during persistent failure do not bypass the retry backof
   const { runtime, ctx } = await initializedRuntime(fixture)
   ctxRef = ctx
   await assert.rejects(() => runtime.bindModes(),
-    error => error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED')
+    error => error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+      && error.reason === 'apply-failed-disarmed')
   const updatesAfterFailure = fixture.getUpdates()
-  assert.equal(updatesAfterFailure, 2, 'one apply and one failed rollback')
+  assert.equal(updatesAfterFailure, 2, 'one apply and one fail-closed disarm')
   const failed = runtime.snapshot().modes
   assert.equal(failed.attempts, 1)
   assert.equal(failed.consecutiveFailures, 1)
@@ -448,11 +515,14 @@ test('own loader events during persistent failure do not bypass the retry backof
   assert.equal(fixture.getUpdates(), updatesAfterFailure,
     'no automatic update may run inside the first backoff window')
   assert.notEqual(runtime.retryTimer, undefined)
+  assert.equal(failed.failClosed, true)
+  assertNoActiveNative(fixture.store['preset-standard'].options.config, 'persistent failure')
+  assert.equal(runtime.modeBindings.get('preset-standard').originalDigest,
+    fingerprint(runtime.modeBindings.get('preset-standard').original))
   alwaysFail = false
-  await assert.rejects(() => runtime.teardown(), error => (
-    error.code === 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE'
-      && error.reason === 'teardown-restore-incomplete'
-  ))
+  const tornDown = await runtime.teardown()
+  assert.equal(tornDown.ok, true, 'teardown still restores the remembered original declaration')
+  assert.equal(fixture.store['preset-standard'].options.config.plugins[0].config[0].name, BASIC_ENGINE)
 })
 
 test('successful rebindings reset the consecutive failure budget', async () => {
@@ -772,6 +842,81 @@ test('an external sibling edit during another preset update reports a conflict a
   assert.equal(after.phase, 'degraded')
   assert.equal(after.reason, 'teardown-restore-incomplete')
   assert.ok(after.rollbackIncomplete.includes('include:preset-first'))
+})
+
+test('an update that fails before applying still disarms the untouched native original and teardown restores it', async () => {
+  let failFirst = true
+  const fixture = hostFixture({
+    compositions: [],
+    updateHook: async ({ entry }) => {
+      if (failFirst && entry.options.id === 'preset-standard') {
+        failFirst = false
+        throw new Error('injected failure before the host applied the declaration')
+      }
+    },
+  })
+  const entry = fixture.store['preset-standard']
+  const original = entry.options.config
+  const { runtime } = await initializedRuntime(fixture)
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED' && error.reason === 'apply-failed-disarmed'
+  ))
+  assert.equal(fixture.getUpdates(), 2, 'the untouched original is disarmed in place')
+  assert.deepEqual(entry.options.config, disarmPresetConfig(original).config)
+  assertNoActiveNative(entry.options.config, 'failed-before-apply')
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'error')
+  assert.equal(modes.failClosed, true)
+  assert.ok(modes.applied.includes('preset-standard'))
+  assert.equal(runtime.modeBindings.size, 1)
+  const saved = runtime.modeBindings.get('preset-standard')
+  assert.equal(saved.original, original)
+  assert.equal(saved.originalDigest, fingerprint(original))
+  assert.equal(saved.appliedDigest, fingerprint(entry.options.config))
+  await runtime.teardown()
+  assert.equal(entry.options.config, original)
+})
+
+test('a disarm the host rejects leaves residual native visible and a later retry takes over from the original', async () => {
+  let refuse = true
+  const fixture = hostFixture({
+    compositions: [],
+    updateHook: async ({ entry }) => {
+      if (refuse && entry.options.id === 'preset-standard') {
+        throw new Error('host refused the declaration update')
+      }
+    },
+  })
+  const entry = fixture.store['preset-standard']
+  const original = entry.options.config
+  const { runtime } = await initializedRuntime(fixture)
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+      && error.reason === 'rollback-incomplete'
+      && error.details.rollback.failed.includes('preset-standard')
+  ))
+  assert.equal(fixture.getUpdates(), 2, 'apply and disarm were attempted; neither was accepted by the host')
+  assert.equal(entry.options.config, original, 'the host never changed the declaration')
+  const failed = runtime.snapshot().modes
+  assert.equal(failed.phase, 'error')
+  assert.equal(failed.complete, false)
+  assert.equal(failed.failClosed, false, 'native is still active, so the runtime must not claim fail-closed')
+  assert.deepEqual(failed.rollbackIncomplete, ['preset-standard'])
+  assert.equal(failed.nativeResidual.inspected, true)
+  assert.equal(failed.nativeResidual.presets.length, 1)
+  assert.equal(failed.nativeResidual.presets[0].entry, 'preset-standard')
+  assert.deepEqual(failed.nativeResidual.presets[0].nativeModules, [BASIC_ENGINE, IMAGE_ENGINE, PRUNER_ENGINE].sort())
+  assert.equal(runtime.modeBindings.size, 0, 'a rejected write never becomes owned')
+  refuse = false
+  const retried = await runtime.retryTakeover()
+  assert.equal(retried.ok, true)
+  assert.equal(retried.modes.complete, true)
+  assert.equal(retried.modes.failClosed, true)
+  assert.deepEqual(retried.modes.nativeResidual.presets, [])
+  assert.equal(entry.options.config.plugins[0].config[0].name, CURATOR_ENGINE)
+  assert.equal(runtime.modeBindings.get('preset-standard').original, original)
+  await runtime.teardown()
+  assert.equal(entry.options.config, original)
 })
 
 for (const restoreTo of ['original', 'applied']) {

@@ -2,7 +2,6 @@
 
 export const SAFETY_RATIO = 0.05
 export const DERIVED = Object.freeze({
-  clearAt: 0.75,
   standardClear: 0.13,
   ptcClear: 0.007,
   summary: 0.12,
@@ -56,7 +55,6 @@ export function resolvePolicy(config, info, header) {
     target,
     retain,
     minShadowTokens,
-    clearAt: Math.floor(trigger * DERIVED.clearAt),
     minClearTokens: Math.max(1, Math.floor(trigger * DERIVED.standardClear)),
     ptcMinClearTokens: Math.max(1, Math.floor(trigger * DERIVED.ptcClear)),
     summaryTokens: Math.max(512, Math.floor(target * DERIVED.summary)),

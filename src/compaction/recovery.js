@@ -2,10 +2,11 @@
  * Curator-owned emergency reduction for an oversized tool result.
  *
  * This is deliberately separate from optional stale-result clearing: when a
- * provider confirms an overflow and no normal checkpoint range can help, the
- * newest/largest text result is still eligible. The replacement keeps a
- * bounded head/tail preview and the original raw log sequence; the append-only
- * log remains the authoritative copy of the full result.
+ * provider confirms an overflow and no normal checkpoint range can help, a
+ * large result is still eligible. The replacement keeps a bounded head/tail
+ * preview and the original raw log sequence; the append-only log remains the
+ * authoritative copy of the full result. Original savings use the routed
+ * token price; the logged prune shadow price stays the fixed heuristic price.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -15,10 +16,6 @@ import { SessionSeq } from '@deepseek-ai/dsh-session'
 const PREVIEW_HEAD = 900
 const PREVIEW_TAIL = 300
 const MAX_REPLACEMENTS = 3
-
-function chars(text) {
-  return [...String(text)].length
-}
 
 function previewText(text) {
   const points = [...String(text)]
@@ -31,7 +28,18 @@ function previewText(text) {
   ].join('\n')
 }
 
-export function planEmergencyReductions(ctx, session) {
+export function planEmergencyReductions(ctx, session, routeNodes) {
+  let routed = Array.isArray(routeNodes)
+  if (!routed && typeof ctx.tokenMeter?.measure === 'function') {
+    try {
+      routeNodes = ctx.tokenMeter.measure(session).nodes
+      routed = Array.isArray(routeNodes)
+    } catch {
+      routeNodes = []
+    }
+  }
+  const routeTokens = new Map()
+  for (const node of routeNodes ?? []) routeTokens.set(Number(node.seq), node.tokens)
   const planned = []
   for (const seq of session.surface.nodes) {
     const event = session.eventAt(SessionSeq(seq))
@@ -41,13 +49,22 @@ export function planEmergencyReductions(ctx, session) {
     const content = Array.isArray(original.content) ? original.content : []
     const text = content.filter(block => block?.type === 'text').map(block => block.text).join('\n')
     const nonText = content.filter(block => block?.type !== 'text')
-    if (chars(text) < 1_200 && nonText.length === 0) continue
-    let tokensBefore
+    let tokensBefore = routeTokens.get(Number(seq))
+    if (!Number.isFinite(tokensBefore) && !routed) {
+      try {
+        tokensBefore = ctx.tokenMeter.estimateMessage(original)
+      } catch {
+        continue
+      }
+    }
+    if (!Number.isFinite(tokensBefore) || tokensBefore <= 0) continue
+    let shadowPrice
     try {
-      tokensBefore = ctx.tokenMeter.estimateMessage(original)
+      shadowPrice = ctx.tokenMeter.estimateMessage(original)
     } catch {
       continue
     }
+    if (!Number.isFinite(shadowPrice)) continue
     const preview = previewText(text)
     const attachments = nonText.map(block => {
       const attachment = block?.attachment
@@ -72,7 +89,7 @@ export function planEmergencyReductions(ctx, session) {
       continue
     }
     const saving = tokensBefore - tokensAfter
-    if (saving <= 0) continue
+    if (!Number.isFinite(tokensAfter) || saving <= 0) continue
     planned.push({
       seq,
       event,
@@ -81,6 +98,7 @@ export function planEmergencyReductions(ctx, session) {
       tokensBefore,
       tokensAfter,
       saving,
+      shadowPrice,
       reason: nonText.length > 0 ? 'oversized-result-with-attachments' : 'oversized-result',
     })
   }
@@ -92,7 +110,7 @@ function replacementInputs(entry) {
     ['compaction/prune', {
       shadowedRange: { start: entry.event.seq, end: entry.event.seq },
       shadowedSeqs: [entry.event.seq],
-      shadowedTokenCount: entry.tokensBefore,
+      shadowedTokenCount: entry.shadowPrice,
     }],
     ['tool/result', { ...entry.event.data, message: entry.replacementMessage }, {
       surfaceOp: { op: 'replace', startSeq: entry.event.seq, endSeq: entry.event.seq },
@@ -106,8 +124,8 @@ function replacementInputs(entry) {
  * serializer/lease and must request the durability flush after this returns.
  * The raw original event is never edited; only its surface projection shrinks.
  */
-export function reduceOversizedResults(ctx, session) {
-  const planned = planEmergencyReductions(ctx, session)
+export function reduceOversizedResults(ctx, session, routeNodes) {
+  const planned = planEmergencyReductions(ctx, session, routeNodes)
   if (planned.length === 0) return null
   const inputs = planned.flatMap(replacementInputs)
   try {

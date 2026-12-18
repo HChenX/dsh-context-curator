@@ -526,7 +526,7 @@ test('empty, invalid, cancelled and non-shrinking summaries become retryable fai
   }
 })
 
-test('a validated summary whose sidecar persistence fails becomes uncertain and blocks retry', async () => {
+test('a validated summary whose sidecar write failed before publishing closes as retryable failed', async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-valid-uncertain-'))
   const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
   const { session, ctx } = setup()
@@ -546,9 +546,28 @@ test('a validated summary whose sidecar persistence fails becomes uncertain and 
     transactionConfig: config,
     transactionStore: store,
   }), /summary_ready write failure/)
-  const [txn] = listPendingTransactions(config, session.id)
-  assert.equal(txn.state, 'uncertain')
-  assert.equal(txn.reason, 'summary-produced-but-not-persisted')
+  const [txn] = listTransactions(config, session.id)
+  assert.equal(txn.state, 'failed')
+  assert.equal(typeof txn.closeFlushedAt, 'string')
+  assert.equal(listPendingTransactions(config, session.id).length, 0)
+  const log = inspectLogTransaction(session, txn.txnId)
+  assert.ok(log.end?.data?.error, 'the stale start is closed with the original diagnostic')
+  const engine = engineFor(config)
+  await engine.prepareSession(session, config)
+  assert.equal(readTransaction(config, session.id, txn.txnId).state, 'failed')
+})
+
+test('a genuinely uncertain transaction still fails closed for operator review', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-genuinely-uncertain-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session } = setup()
+  const txnId = 'txn-genuinely-uncertain'
+  beginTransaction(config, {
+    txnId, sessionId: session.id, kind: 'automatic', turn: 1, preconditions: {},
+  })
+  session.append('compaction/start', { compactionId: txnId, turn: 1 })
+  updateTransaction(config, session.id, txnId, { state: 'summary_started' })
+  updateTransaction(config, session.id, txnId, { state: 'uncertain' })
   const engine = engineFor(config)
   await assert.rejects(() => engine.prepareSession(session, config),
     error => error.code === 'CURATION_RECOVERY_REQUIRED')
@@ -674,26 +693,68 @@ test('a sidecar write failure during recovery keeps the transaction pending and 
   assert.deepEqual(counts(session, txnId), { summary: 1, replacement: 1, end: 1 })
 })
 
-test('automatic recovery requires the current open turn to equal the start turn', async () => {
+test('an automatic summary_ready from a crash-closed turn is downgraded to retryable failed', async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-turn-mismatch-'))
   const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
   const { session, ctx } = setup()
   const txnId = 'txn-turn-mismatch'
   pendingTransaction(session, ctx, config, txnId)
-  session.append('turn/end', { turn: 1, reason: 'completed' })
+  // What DSH's interruptedTurnClosers appends when reopening a crashed log.
+  session.append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
   session.append('turn/start', { turn: 2 })
   const before = session.seq
   const flush = countingFlush()
-  await assert.rejects(() => recoverSavedTransaction({
+  const recovered = await recoverSavedTransaction({
     ctx,
     session,
     txn: readTransaction(config, session.id, txnId),
     flush: flush.flush,
     config,
-  }), error => error.code === 'CURATION_RECOVERY_REQUIRED' && /turn/.test(error.message))
-  assert.equal(session.seq, before)
-  assert.equal(flush.calls(), 0)
-  assert.notEqual(readTransaction(config, session.id, txnId).state, 'committed')
+  })
+  assert.equal(recovered.status, 'recovered-failed')
+  assert.equal(recovered.reason, 'automatic-turn-ended-before-commit')
+  assert.equal(session.seq, before + 1, 'only an error close marker is appended')
+  assert.equal(flush.calls(), 1)
+  const txn = readTransaction(config, session.id, txnId)
+  assert.equal(txn.state, 'failed')
+  assert.equal(typeof txn.closeFlushedAt, 'string')
+  const log = inspectLogTransaction(session, txnId)
+  assert.equal(log.summary, undefined)
+  assert.equal(log.replacement, undefined)
+  assert.ok(log.end?.data?.error)
+  const engine = engineFor(config)
+  await engine.prepareSession(session, config)
+})
+
+test('a failed flush while downgrading a stale automatic summary resumes without a duplicate close', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-turn-downgrade-retry-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session, ctx } = setup()
+  const txnId = 'txn-turn-downgrade-retry'
+  pendingTransaction(session, ctx, config, txnId)
+  session.append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
+  const failedFlush = countingFlush(async () => false)
+  await assert.rejects(() => recoverSavedTransaction({
+    ctx,
+    session,
+    txn: readTransaction(config, session.id, txnId),
+    flush: failedFlush.flush,
+    config,
+  }), error => error.code === 'CURATION_PERSISTENCE_UNCERTAIN')
+  assert.equal(readTransaction(config, session.id, txnId).state, 'summary_ready')
+  assert.equal(counts(session, txnId).end, 1)
+  const retryFlush = countingFlush()
+  const recovered = await recoverSavedTransaction({
+    ctx,
+    session,
+    txn: readTransaction(config, session.id, txnId),
+    flush: retryFlush.flush,
+    config,
+  })
+  assert.equal(recovered.status, 'recovered-failed')
+  assert.equal(retryFlush.calls(), 1)
+  assert.equal(counts(session, txnId).end, 1, 'the already-appended close marker is not duplicated')
+  assert.equal(readTransaction(config, session.id, txnId).state, 'failed')
 })
 
 test('recovery remeasures the selected span with the current header and rejects a no-longer-shrinking image offload', async () => {

@@ -4,9 +4,12 @@
  * DSH has no multi-preset transaction. Takeover therefore uses a two-phase
  * protocol within the plugin's controllable boundary: validate the whole
  * loaded composition first (phase one), then update one declaration at a time
- * and verify each resulting revision (phase two). A failure restores only the
- * exact objects this module wrote, in reverse order. A declaration that a
- * third party replaced or mutated is never overwritten.
+ * and verify each resulting revision (phase two). A failure never restores an
+ * active-native original: declarations this module wrote (or an untouched
+ * preflight original it was about to replace) are disarmed so native
+ * compaction stays off while ownership remains recoverable. Only teardown
+ * restores the original. A declaration that a third party replaced or mutated
+ * is never overwritten.
  *
  * The structural contract below is intentionally narrower than "any preset
  * shaped object". It is the shipped DSH 0.3.0-rc.2 preset shape. A mismatch is
@@ -305,6 +308,48 @@ export function bindPresetConfig(config) {
   return { config: plan.config, changed: plan.changed, state: plan.state }
 }
 
+/**
+ * Fail-closed variant of a preset declaration: disable every native context
+ * backend wherever it appears, without requiring the strict takeover shape and
+ * without removing or rewriting any other row. This is deliberately tolerant:
+ * after a failed takeover the runtime must be able to leave no active native
+ * compaction behind even for a declaration it could not fully understand.
+ */
+export function disarmPresetConfig(config) {
+  if (!isRecord(config) || !Array.isArray(config.plugins)) {
+    return { config, changed: false, native: [] }
+  }
+  const native = new Set()
+  const walk = rows => {
+    let changed = false
+    const next = rows.map(row => {
+      if (!isRecord(row)) return row
+      let result = row
+      if (Array.isArray(row.config)) {
+        const children = walk(row.config)
+        if (children.changed) {
+          result = { ...result, config: children.rows }
+          changed = true
+        }
+      }
+      if (NATIVE_BACKENDS.includes(result.name) && result.disabled !== true) {
+        native.add(result.name)
+        result = { ...result, disabled: true }
+        changed = true
+      }
+      return result
+    })
+    return { rows: changed ? next : rows, changed }
+  }
+  const walked = walk(config.plugins)
+  if (!walked.changed) return { config, changed: false, native: [] }
+  return {
+    config: { ...config, plugins: walked.rows },
+    changed: true,
+    native: [...native].sort(),
+  }
+}
+
 function assertLoader(loader) {
   const problems = []
   if (loader === null || loader === undefined || (typeof loader !== 'object' && typeof loader !== 'function')) {
@@ -380,20 +425,39 @@ function presetEntries(loader) {
   return entries
 }
 
-/** All-or-nothing preflight of every loaded preset declaration. */
-export function planLoadedPresets(loader) {
+/**
+ * All-or-nothing preflight of every loaded preset declaration. `baselines`
+ * carries declarations this runtime already owns; when the live declaration is
+ * the fail-closed edit it wrote, planning uses the remembered pre-takeover
+ * original so a retry never has to re-enable native compaction first.
+ */
+export function planLoadedPresets(loader, baselines = new Map()) {
   assertLoader(loader)
   const plans = []
   const seenPresetIds = new Set()
   for (const entry of presetEntries(loader)) {
     const entryId = entryKey(entry)
-    const config = entry.options.config
+    const live = entry.options.config
+    const liveDigest = fingerprint(live)
+    const saved = baselines instanceof Map ? baselines.get(entryId) : undefined
+    let alreadyCurator = false
+    try {
+      const livePlan = planPresetConfig(live)
+      alreadyCurator = livePlan.changed === false && livePlan.state === 'already-owned'
+    } catch {
+      // Incompatible declarations are reported by the plan below.
+    }
+    let original = live
+    if (saved !== undefined && !alreadyCurator && liveDigest === saved.appliedDigest
+      && fingerprint(saved.original) === saved.originalDigest) {
+      original = saved.original
+    }
     let plan
     try {
-      plan = planPresetConfig(config)
+      plan = planPresetConfig(original)
     } catch (error) {
       if (error instanceof TakeoverError) {
-        error.details = { ...error.details, entry: entryId, preset: typeof config?.id === 'string' ? config.id : null }
+        error.details = { ...error.details, entry: entryId, preset: typeof live?.id === 'string' ? live.id : null }
       }
       throw error
     }
@@ -404,8 +468,9 @@ export function planLoadedPresets(loader) {
     plans.push({
       ...plan,
       entryId,
-      original: config,
-      originalDigest: fingerprint(config),
+      original,
+      originalDigest: plan.changed || original !== live ? fingerprint(original) : liveDigest,
+      liveDigest,
       applied: plan.config,
       appliedDigest: fingerprint(plan.config),
     })
@@ -413,8 +478,105 @@ export function planLoadedPresets(loader) {
   return plans
 }
 
+/**
+ * Disarm every safely writable loaded preset declaration. This is the
+ * fail-closed companion to planning: it never writes the original active-native
+ * declaration back and never overwrites third-party content or a declaration
+ * this runtime no longer owns. Successful writes are registered as owned
+ * bindings whose `original` is still restorable by teardown.
+ */
+export async function disarmLoadedPresets(loader, report = () => {}, options = {}) {
+  const result = { bindings: new Map(), disarmed: [], skipped: [], failed: [] }
+  if (loader === undefined || loader === null || typeof loader.update !== 'function'
+    || !isRecord(loader.store)) return result
+  const existing = options.bindings instanceof Map ? options.bindings : new Map()
+  const skip = options.skip instanceof Set ? options.skip : new Set(options.skip ?? [])
+  let entries
+  try {
+    entries = loaderEntries(loader)
+  } catch {
+    return result
+  }
+  for (const entry of entries) {
+    if (entry?.options?.name !== PRESET_ENGINE) continue
+    const id = entryKey(entry)
+    if (typeof id !== 'string' || id.length === 0) continue
+    let disabled
+    try {
+      disabled = entry.disabled !== undefined ? Boolean(entry.disabled) : entry.options?.disabled === true
+    } catch {
+      disabled = false
+    }
+    if (disabled) continue
+    if (skip.has(id)) {
+      result.skipped.push(id)
+      report('mode-disarm-skipped', { entry: id, reason: 'declared-external-conflict' })
+      continue
+    }
+    const live = entry.options?.config
+    if (!isRecord(live)) continue
+    const liveDigest = fingerprint(live)
+    const saved = existing.get(id)
+    if (saved !== undefined && liveDigest !== saved.appliedDigest) {
+      result.skipped.push(id)
+      report('mode-disarm-skipped', { entry: id, reason: 'declaration-not-own-exact-content' })
+      continue
+    }
+    // Disarm only what is actually active in the live declaration. A Curator
+    // owned declaration already has every native backend disabled and must not
+    // be replaced by the disarmed form of its remembered original.
+    const target = disarmPresetConfig(live)
+    const targetDigest = fingerprint(target.config)
+    if (!target.changed || liveDigest === targetDigest) continue
+    if (saved !== undefined && fingerprint(saved.original) !== saved.originalDigest) {
+      result.failed.push(id)
+      report('mode-disarm-failed', { entry: id, reason: 'original-declaration-changed' })
+      continue
+    }
+    const makeBinding = () => saved !== undefined ? saved : {
+      original: live,
+      originalDigest: liveDigest,
+      entryId: id,
+      presetId: typeof live?.id === 'string' ? live.id : null,
+    }
+    options.onUpdateStart?.(id, [liveDigest, targetDigest])
+    try {
+      await loader.update(id, { config: target.config })
+      const applied = await settleEntry(loader, id)
+      if (fingerprint(applied?.options?.config) !== targetDigest) {
+        throw new Error('loader did not retain the fail-closed declaration content')
+      }
+      const binding = makeBinding()
+      binding.applied = target.config
+      binding.appliedDigest = targetDigest
+      result.bindings.set(id, binding)
+      result.disarmed.push(id)
+      report('mode-disarmed', { entry: id })
+    } catch (error) {
+      const after = fingerprint(findEntry(loader, id)?.options?.config)
+      if (after === targetDigest) {
+        const binding = makeBinding()
+        binding.applied = target.config
+        binding.appliedDigest = targetDigest
+        result.bindings.set(id, binding)
+        result.disarmed.push(id)
+        report('mode-disarmed', { entry: id })
+      } else {
+        result.failed.push(id)
+        report('mode-disarm-failed', {
+          entry: id,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    } finally {
+      options.onUpdateEnd?.(id)
+    }
+  }
+  return result
+}
+
 async function rollbackApplied(loader, bindings, report = () => {}, options = {}) {
-  const reportResult = { restored: [], skipped: [], failed: [] }
+  const reportResult = { disarmed: [], skipped: [], failed: [] }
   const entries = [...bindings.entries()].reverse()
   for (const [id, saved] of entries) {
     const entry = findEntry(loader, id)
@@ -424,29 +586,47 @@ async function rollbackApplied(loader, bindings, report = () => {}, options = {}
     // raw reference identity; any third-party content change still mismatches.
     if (fingerprint(current) !== saved.appliedDigest) {
       reportResult.skipped.push(id)
-      report('mode-rollback-skipped', { entry: id, reason: 'declaration-not-own-exact-content' })
+      report('mode-disarm-skipped', { entry: id, reason: 'declaration-not-own-exact-content' })
       continue
     }
     if (fingerprint(saved.original) !== saved.originalDigest) {
       reportResult.failed.push(id)
-      report('mode-rollback-failed', { entry: id, reason: 'original-declaration-changed' })
+      report('mode-disarm-failed', { entry: id, reason: 'original-declaration-changed' })
       continue
     }
-    options.onUpdateStart?.(id, [saved.appliedDigest, saved.originalDigest])
+    const target = disarmPresetConfig(saved.original)
+    const targetDigest = fingerprint(target.config)
+    if (targetDigest === saved.appliedDigest) {
+      reportResult.disarmed.push(id)
+      continue
+    }
+    options.onUpdateStart?.(id, [saved.appliedDigest, targetDigest])
     try {
-      await loader.update(id, { config: saved.original })
-      const restoredEntry = await settleEntry(loader, id)
-      if (fingerprint(restoredEntry?.options?.config) !== saved.originalDigest) {
-        throw new Error('loader did not install the restored declaration content')
+      await loader.update(id, { config: target.config })
+      const disarmedEntry = await settleEntry(loader, id)
+      if (fingerprint(disarmedEntry?.options?.config) !== targetDigest) {
+        throw new Error('loader did not install the fail-closed declaration content')
       }
-      reportResult.restored.push(id)
-      report('mode-rollback', { entry: id })
+      saved.applied = target.config
+      saved.appliedDigest = targetDigest
+      reportResult.disarmed.push(id)
+      report('mode-disarmed', { entry: id })
     } catch (error) {
-      reportResult.failed.push(id)
-      report('mode-rollback-failed', {
-        entry: id,
-        error: error instanceof Error ? error.message : String(error),
-      })
+      const after = fingerprint(findEntry(loader, id)?.options?.config)
+      if (after === targetDigest) {
+        // The host may have installed the declaration before reporting an
+        // error. The postcondition is what matters; own that exact content.
+        saved.applied = target.config
+        saved.appliedDigest = targetDigest
+        reportResult.disarmed.push(id)
+        report('mode-disarmed', { entry: id })
+      } else {
+        reportResult.failed.push(id)
+        report('mode-disarm-failed', {
+          entry: id,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
     } finally {
       options.onUpdateEnd?.(id)
     }
@@ -461,7 +641,7 @@ async function rollbackApplied(loader, bindings, report = () => {}, options = {}
 export async function bindLoadedPresetsDetailed(loader, report = () => {}, options = {}) {
   assertLoader(loader)
   await loader.await()
-  const plans = planLoadedPresets(loader)
+  const plans = planLoadedPresets(loader, options.baselines)
   const bindings = new Map()
   const coverage = []
   let appliedCount = 0
@@ -480,7 +660,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
     let updateAttempted = false
     try {
       const live = findEntry(loader, plan.entryId)?.options?.config
-      if (fingerprint(live) !== plan.originalDigest) {
+      if (fingerprint(live) !== plan.liveDigest) {
         const conflict = new Error(
           `preset declaration ${plan.entryId} changed after preflight and will not be overwritten`,
         )
@@ -488,7 +668,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         throw conflict
       }
       updateAttempted = true
-      options.onUpdateStart?.(plan.entryId, [plan.originalDigest, plan.appliedDigest])
+      options.onUpdateStart?.(plan.entryId, [plan.liveDigest, plan.appliedDigest])
       let ownUpdateActive = true
       try {
         await loader.update(plan.entryId, { config: plan.applied })
@@ -514,9 +694,10 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         if (ownUpdateActive) options.onUpdateEnd?.(plan.entryId)
       }
     } catch (error) {
-      // Only an entry this call actually updated can become owned. A
-      // third-party declaration that already equals appliedDigest is still a
-      // conflict and must never be rolled back to the preflight original.
+      // A failed takeover must leave no active native compaction behind. Only
+      // declarations this call wrote, and still-exact preflight originals that
+      // this call was about to write, are disarmed; third-party content is
+      // never rewritten.
       const failedDigest = fingerprint(findEntry(loader, plan.entryId)?.options?.config)
       if (updateAttempted && failedDigest === plan.appliedDigest) {
         bindings.set(plan.entryId, {
@@ -528,12 +709,29 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
           presetId: plan.presetId,
         })
       }
+      const disarmCandidates = new Map(bindings)
+      if (updateAttempted && failedDigest === plan.originalDigest && !bindings.has(plan.entryId)) {
+        disarmCandidates.set(plan.entryId, {
+          original: plan.original,
+          originalDigest: plan.originalDigest,
+          applied: plan.original,
+          appliedDigest: plan.originalDigest,
+          entryId: plan.entryId,
+          presetId: plan.presetId,
+        })
+      }
       const externallyModified = updateAttempted
         && failedDigest !== plan.appliedDigest
         && failedDigest !== plan.originalDigest
+        && failedDigest !== plan.liveDigest
         ? [plan.entryId]
         : []
-      const rollback = await rollbackApplied(loader, bindings, report, options)
+      const rollback = await rollbackApplied(loader, disarmCandidates, report, options)
+      const ownedNow = new Map(bindings)
+      for (const id of rollback.disarmed) {
+        const saved = disarmCandidates.get(id)
+        if (saved !== undefined) ownedNow.set(id, saved)
+      }
       const leftovers = new Map()
       for (const id of [...rollback.failed, ...rollback.skipped]) {
         const saved = bindings.get(id)
@@ -546,10 +744,10 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         incompleteRollback ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED' : 'CURATOR_TAKEOVER_UPDATE_FAILED',
         incompleteRollback
           ? 'rollback-incomplete'
-          : conflict ? 'declaration-changed-during-takeover' : 'apply-failed-rolled-back',
+          : conflict ? 'declaration-changed-during-takeover' : 'apply-failed-disarmed',
         `context-curator: preset takeover failed for ${plan.entryId}: ${cause}`
           + (incompleteRollback
-            ? `; rollback incomplete (skipped: ${rollback.skipped.join(', ') || 'none'}; failed: ${rollback.failed.join(', ') || 'none'})`
+            ? `; fail-closed disarm incomplete (skipped: ${rollback.skipped.join(', ') || 'none'}; failed: ${rollback.failed.join(', ') || 'none'})`
             : ''),
         {
           entry: plan.entryId,
@@ -558,14 +756,16 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
           cause,
           originalDigest: plan.originalDigest,
           appliedDigest: plan.appliedDigest,
+          failClosed: !incompleteRollback,
         },
       )
       wrapped.leftovers = leftovers
+      wrapped.bindings = ownedNow
       wrapped.cause = error
       if (externallyModified.length > 0) wrapped.externallyModified = externallyModified
       report('mode-bind-failed', {
         entry: plan.entryId,
-        rolledBack: !incompleteRollback,
+        disarmed: !incompleteRollback,
         error: cause,
       })
       throw wrapped

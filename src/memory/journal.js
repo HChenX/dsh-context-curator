@@ -36,8 +36,9 @@ export {
 
 const JOURNAL_VERSION = 2
 const PRIORITY = { goal: 0, directive: 1, todo: 2, error: 3, file: 4 }
-const RESIDENT_QUOTA = { goal: 4, directive: 12, todo: 40, error: 20, file: 20 }
+const RESIDENT_FILE_LIMIT = 20
 const RESIDENT_CHARS = { goal: 800, directive: 1200, todo: 800, error: 800, file: 400 }
+const OMISSIONS_ITEM_ID = 'M-OMISSIONS'
 
 function digest(value) {
   return createHash('sha256').update(String(value)).digest('hex').slice(0, 20)
@@ -95,6 +96,122 @@ function archiveMissing(entries, kind, keep) {
       existing.updatedAt = new Date().toISOString()
     }
   }
+}
+
+function todoText(todo) {
+  return `${todo.status === 'in_progress' ? '[in progress] ' : '[open] '}${todo.content}`
+}
+
+function todoContentOf(entry) {
+  if (typeof entry.todoContent === 'string') return entry.todoContent
+  const text = String(entry.text ?? '')
+  if (text.startsWith('[in progress] ')) return text.slice('[in progress] '.length)
+  if (text.startsWith('[open] ')) return text.slice('[open] '.length)
+  return text
+}
+
+/**
+ * Apply one successful complete todo snapshot. A todo occurrence is the
+ * content's contiguous presence across snapshots; identifying it by its start
+ * sequence lets a forgotten occurrence stay deleted while a genuinely new,
+ * later occurrence with the same wording becomes visible again.
+ */
+function applyTodoSnapshot(journal, snapshot) {
+  const seq = Number(snapshot?.seq)
+  if (!Number.isSafeInteger(seq) || seq < 0 || !Array.isArray(snapshot.items)) return
+  const previousSeq = Number.isSafeInteger(journal.todoSnapshotSeq) ? journal.todoSnapshotSeq : null
+  const items = snapshot.items.filter(todo => todo !== null && typeof todo === 'object'
+    && typeof todo.content === 'string')
+  const open = items.filter(todo => todo.status !== 'completed')
+  const completed = new Set(items.filter(todo => todo.status === 'completed').map(todo => todo.content))
+  const keep = new Set()
+  const handled = new Set()
+
+  for (const todo of open) {
+    if (handled.has(todo.content)) continue
+    handled.add(todo.content)
+    const content = todo.content
+    const text = todoText(todo)
+    const candidates = journal.entries.filter(existing => existing.kind === 'todo'
+      && todoContentOf(existing) === content)
+    // During a replay from an older cursor, ranges already recorded by later
+    // snapshots identify their original occurrence; replay must not mint a
+    // duplicate or resurrect a deleted one.
+    let chosen = candidates.find(existing => {
+      const occurrence = Number(existing.occurrenceSeq)
+      const lastSeen = Number(existing.lastSeenSeq)
+      return Number.isSafeInteger(occurrence) && Number.isSafeInteger(lastSeen)
+        && occurrence <= seq && seq <= lastSeen
+    })
+    if (chosen === undefined && previousSeq !== null && seq > previousSeq) {
+      chosen = candidates
+        .filter(existing => (existing.status === 'active' || existing.status === 'deleted')
+          && existing.occurrenceClosed !== true
+          && (existing.lastSeenSeq === undefined || Number(existing.lastSeenSeq) === previousSeq))
+        .concat(candidates.filter(existing => existing.pinned === true && existing.status === 'active'))
+        .sort((left, right) => Number(right.lastSeenSeq ?? right.sourceSeq ?? 0)
+          - Number(left.lastSeenSeq ?? left.sourceSeq ?? 0))[0]
+    }
+    if (chosen === undefined && previousSeq === null) {
+      // Legacy journals predate occurrence tracking. Continue the existing
+      // active/deleted occurrence once and start tracking it from this snapshot.
+      chosen = candidates
+        .filter(existing => existing.status === 'active' || existing.status === 'deleted')
+        .sort((left, right) => Number(right.sourceSeq ?? 0) - Number(left.sourceSeq ?? 0))[0]
+    }
+    if (chosen !== undefined) {
+      const occurrence = Number.isSafeInteger(chosen.occurrenceSeq)
+        ? chosen.occurrenceSeq
+        : (Number.isSafeInteger(chosen.sourceSeq) ? chosen.sourceSeq : seq)
+      if (chosen.status === 'deleted') {
+        chosen.occurrenceSeq = occurrence
+        chosen.lastSeenSeq = Math.max(Number.isFinite(Number(chosen.lastSeenSeq)) ? Number(chosen.lastSeenSeq) : occurrence, seq)
+        chosen.occurrenceClosed = false
+        chosen.todoContent = content
+        continue
+      }
+      if (chosen.status === 'archived') continue
+      if (chosen.status === 'active') {
+        const value = entry('todo', content, text, { sourceSeq: seq })
+        value.id = chosen.id
+        value.todoContent = content
+        value.occurrenceSeq = occurrence
+        value.lastSeenSeq = seq
+        value.occurrenceClosed = false
+        keep.add(value.id)
+        upsert(journal.entries, value)
+        continue
+      }
+    }
+    const value = entry('todo', content, text, {
+      sourceSeq: seq,
+      identity: `${content}\u0000occurrence\u0000${seq}`,
+    })
+    value.todoContent = content
+    value.occurrenceSeq = seq
+    value.lastSeenSeq = seq
+    value.occurrenceClosed = false
+    upsert(journal.entries, value)
+    keep.add(value.id)
+  }
+
+  for (const existing of journal.entries) {
+    if (existing.kind !== 'todo') continue
+    const content = todoContentOf(existing)
+    if (!completed.has(content) || handled.has(content)) continue
+    if ((existing.status === 'active' && existing.occurrenceClosed !== true)
+      || (existing.status === 'deleted' && existing.occurrenceClosed !== true
+        && (previousSeq === null || Number(existing.lastSeenSeq) === previousSeq))) {
+      if (!Number.isSafeInteger(existing.occurrenceSeq)) {
+        existing.occurrenceSeq = Number.isSafeInteger(existing.sourceSeq) ? existing.sourceSeq : seq
+      }
+      existing.lastSeenSeq = seq
+      existing.occurrenceClosed = true
+      existing.todoContent = content
+    }
+  }
+  archiveMissing(journal.entries, 'todo', keep)
+  journal.todoSnapshotSeq = seq
 }
 
 /**
@@ -158,24 +275,28 @@ export function ingestJournal(previous, ctx, agent, limits = {}) {
     }
   }
 
-  if (facts.todos !== null) {
-    const keep = new Set()
-    for (const todo of facts.todos.items) {
-      if (todo?.status === 'completed' || typeof todo?.content !== 'string') continue
-      const value = entry('todo', todo.content, `${todo.status === 'in_progress' ? '[in progress] ' : '[open] '}${todo.content}`, {
-        sourceSeq: facts.todos.seq,
-      })
-      keep.add(value.id)
-      upsert(journal.entries, value)
-    }
-    archiveMissing(journal.entries, 'todo', keep)
+  const todoSnapshots = Array.isArray(facts.todoSnapshots) && facts.todoSnapshots.length > 0
+    ? facts.todoSnapshots
+    : (facts.todos === null || facts.todos === undefined ? [] : [facts.todos])
+  for (const snapshot of todoSnapshots) {
+    const seq = Number(snapshot?.seq)
+    const applied = Number.isSafeInteger(journal.todoSnapshotSeq) ? journal.todoSnapshotSeq : null
+    if (!Number.isSafeInteger(seq) || (applied !== null && seq <= applied)) continue
+    applyTodoSnapshot(journal, snapshot)
   }
 
   const goal = currentGoal(ctx, agent)
   if (goal.available) {
     const keep = new Set()
     if (goal.goal !== null) {
-      const value = entry('goal', goal.goal.text, goal.goal.text, { sourceSeq: Number(session.seq) - 1 })
+      // The host goal id is the occurrence identity. Editing the objective
+      // updates that goal, while a later goal with identical wording is new.
+      const identity = goal.goal.id ?? `text:${goal.goal.text}`
+      const value = entry('goal', goal.goal.text, goal.goal.text, {
+        identity,
+        sourceSeq: Number(session.seq) - 1,
+      })
+      if (goal.goal.id !== undefined) value.goalId = goal.goal.id
       keep.add(value.id)
       upsert(journal.entries, value)
     }
@@ -226,8 +347,8 @@ function ranked(entries) {
   return entries
     .filter(item => item.status === 'active')
     .sort((left, right) => (
-      Number(right.pinned === true) - Number(left.pinned === true)
-      || (PRIORITY[left.kind] ?? 9) - (PRIORITY[right.kind] ?? 9)
+      (PRIORITY[left.kind] ?? 9) - (PRIORITY[right.kind] ?? 9)
+      || Number(right.pinned === true) - Number(left.pinned === true)
       || Number(right.sourceSeq ?? 0) - Number(left.sourceSeq ?? 0)
       || String(left.id).localeCompare(String(right.id))
     ))
@@ -241,86 +362,93 @@ function measureBlock(ctx, block) {
   }
 }
 
+function residentItem(source) {
+  const limit = RESIDENT_CHARS[source.kind] ?? 800
+  const clipped = [...source.text].length > limit
+  return clipped
+    ? {
+      ...source,
+      key: undefined,
+      text: `${[...source.text].slice(0, limit).join('')}\n[residency preview; full stored text via context_recall id=${source.id}]`,
+    }
+    : { ...source, key: undefined }
+}
+
+function renderWorkingSet(ctx, selected, omittedEssential) {
+  const items = [...selected]
+  if (omittedEssential.length > 0) {
+    const pointers = omittedEssential.map(item => `context_recall id=${item.id}`).join('; ')
+    items.push({
+      id: OMISSIONS_ITEM_ID,
+      kind: 'omission-manifest',
+      text: `Required facts not shown above; retrieve each by exact ID: ${pointers}`,
+      protected: false,
+    })
+  }
+  const block = renderLedgerBlock({ version: 1, items })
+  return { block, tokens: measureBlock(ctx, block) }
+}
+
 /**
- * Select a bounded resident set. Excluded facts stay active and durable in the
- * journal; they are not silently deleted or turned into a fatal checkpoint.
+ * Select a bounded resident set. Required facts (goals, directives, todos,
+ * errors and pinned facts) always either fit in full or appear in an explicit
+ * omission manifest with executable exact-ID pointers. The manifest is
+ * mandatory metadata, not a place where omitted facts disappear. If even that
+ * manifest cannot fit, fail closed instead of emitting a misleading ledger.
+ * Unpinned files are an optional recency index and may be silently omitted.
  */
 export function workingSet(ctx, journal, maxTokens) {
-  const selected = []
   const active = ranked(journal.entries)
-  let block = ''
-  let tokens = 0
-  let omitted = 0
-  const omittedIds = []
-  let mandatoryOverflow = null
-  const considered = new Set()
-  for (const kind of ['goal', 'todo', 'error', 'directive', 'file']) {
-    const allOfKind = active.filter(item => item.kind === kind)
-    const pinned = allOfKind.filter(item => item.pinned === true)
-    const ordinary = allOfKind.filter(item => item.pinned !== true).slice(0, RESIDENT_QUOTA[kind])
-    const candidates = [...pinned, ...ordinary]
-    for (const source of candidates) {
-      considered.add(source.id)
-      // A very long single fact must not consume the whole resident allowance
-      // or disappear. The resident rendering is explicitly bounded and cites
-      // the full searchable record in the journal.
-      const limit = RESIDENT_CHARS[kind] ?? 800
-      const clipped = [...source.text].length > limit
-      const item = clipped
-        ? {
-          ...source,
-          key: undefined,
-          text: `${[...source.text].slice(0, limit).join('')}\n[residency preview; full stored text via context_recall ${source.id}]`,
-        }
-        : { ...source, key: undefined }
-      const candidate = [...selected, item]
-      const nextBlock = renderLedgerBlock({ version: 1, items: candidate })
-      const nextTokens = measureBlock(ctx, nextBlock)
-      if (nextTokens > maxTokens) {
-        omitted += 1
-        if (omittedIds.length < 64) omittedIds.push(source.id)
-        const essential = kind === 'goal' || kind === 'todo' || kind === 'error'
-          || kind === 'directive' || source.pinned === true
-        if (essential && mandatoryOverflow === null) {
-          mandatoryOverflow = source.id
-        }
-        if (essential) {
-          // Keep a tiny, actionable pointer when the full fact cannot fit.
-          // This lets a checkpoint proceed without silently pretending the
-          // fact was included or blocking emergency compression forever.
-          const stub = {
-            ...source,
-            key: undefined,
-            text: `[${kind} ${source.id} omitted from resident memory; retrieve it with context_recall ${source.id}]`,
-          }
-          const stubBlock = renderLedgerBlock({ version: 1, items: [...selected, stub] })
-          const stubTokens = measureBlock(ctx, stubBlock)
-          if (stubTokens <= maxTokens) {
-            selected.push(stub)
-            block = stubBlock
-            tokens = stubTokens
-          }
-        }
-        continue
-      }
-      selected.push(item)
-      block = nextBlock
-      tokens = nextTokens
+  const essential = active.filter(item => item.kind !== 'file' || item.pinned === true)
+  const ordinaryFiles = active
+    .filter(item => item.kind === 'file' && item.pinned !== true)
+    .slice(0, RESIDENT_FILE_LIMIT)
+  const selected = []
+  let omittedEssential = []
+
+  // First give content slots to the highest-priority essential facts. Then
+  // move the lowest-priority full entries into the compact ID-only manifest
+  // until both content and retrieval pointers fit the budget.
+  for (const source of essential) {
+    const trial = [...selected, residentItem(source)]
+    if (measureBlock(ctx, renderLedgerBlock({ version: 1, items: trial })) <= maxTokens) {
+      selected.push(trial.at(-1))
     }
   }
-  const unconsidered = active.filter(item => !considered.has(item.id))
-  for (const item of unconsidered) {
-    omitted += 1
-    if (omittedIds.length < 64) omittedIds.push(item.id)
+  while (true) {
+    const selectedIds = new Set(selected.map(item => item.id))
+    omittedEssential = essential.filter(item => !selectedIds.has(item.id))
+    const rendered = renderWorkingSet(ctx, selected, omittedEssential)
+    if (rendered.tokens <= maxTokens) break
+    if (selected.length === 0) {
+      const error = new Error(
+        `context-curator: required memory facts need an explicit omission manifest above the ${maxTokens}-token budget; `
+        + 'increase the memory allowance or disable memory rather than silently dropping them',
+      )
+      error.code = 'LEDGER_OVERFLOW'
+      throw error
+    }
+    selected.pop()
   }
+
+  for (const source of ordinaryFiles) {
+    const trial = [...selected, residentItem(source)]
+    const rendered = renderWorkingSet(ctx, trial, omittedEssential)
+    if (rendered.tokens <= maxTokens) selected.push(trial.at(-1))
+  }
+
+  const selectedIds = new Set(selected.map(item => item.id))
+  omittedEssential = essential.filter(item => !selectedIds.has(item.id))
+  const rendered = renderWorkingSet(ctx, selected, omittedEssential)
+  const omittedAll = active.filter(item => !selectedIds.has(item.id))
   return {
-    block,
-    tokens,
+    block: rendered.block,
+    tokens: rendered.tokens,
     included: selected.length,
-    omitted,
-    omittedIds,
+    omitted: omittedAll.length,
+    omittedIds: omittedAll.slice(0, 64).map(item => item.id),
     active: active.length,
-    mandatoryOverflow,
+    mandatoryOverflow: omittedEssential.length > 0 ? omittedEssential[0].id : null,
   }
 }
 
@@ -331,6 +459,9 @@ export function workingSet(ctx, journal, maxTokens) {
 export function recallEntries(journal, options = {}) {
   const query = typeof options.query === 'string' ? options.query.trim().toLowerCase() : ''
   const terms = query.length === 0 ? [] : query.split(/\s+/).filter(Boolean).slice(0, 12)
+  const exactId = typeof options.id === 'string' && options.id.trim().length > 0
+    ? options.id.trim()
+    : null
   const kind = typeof options.kind === 'string' && options.kind.length > 0 ? options.kind : null
   const requested = Number.isSafeInteger(options.limit) ? options.limit : 8
   const limit = Math.max(1, Math.min(20, requested))
@@ -351,9 +482,14 @@ export function recallEntries(journal, options = {}) {
       continue
     }
     if (kind !== null && item.kind !== kind) continue
+    if (exactId !== null) {
+      if (item.id !== exactId) continue
+    }
     const haystack = `${item.kind} ${item.text}`.toLowerCase()
-    if (terms.some(term => !haystack.includes(term))) continue
-    let score = terms.reduce((sum, term) => sum + (haystack.includes(term) ? 1 : 0), 0)
+    if (exactId === null && terms.some(term => !haystack.includes(term))) continue
+    let score = exactId !== null
+      ? 0
+      : terms.reduce((sum, term) => sum + (haystack.includes(term) ? 1 : 0), 0)
     if (item.status === 'active') score += 0.25
     if (item.protected === true) score += 0.1
     scored.push({ item, score, sourceSeq: Number(item.sourceSeq ?? 0) })

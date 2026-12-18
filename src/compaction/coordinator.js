@@ -738,6 +738,63 @@ export async function recoverSavedTransaction(options) {
   if (txn.state !== 'summary_ready' && txn.state !== 'committing') {
     throw recoveryRequired(`transaction state ${JSON.stringify(txn.state)} is not recoverable automatically`)
   }
+  // DSH closes an interrupted turn with a synthetic turn/end when it reopens a
+  // crashed log. A pending automatic summary that never reached the log can no
+  // longer be committed inside its original turn; close the orphaned start and
+  // leave a retryable failure instead of wedging every later compaction.
+  if (txn.kind === 'automatic' && !log.duplicate && log.start !== undefined
+    && log.summary === undefined && log.replacement === undefined) {
+    const entry = inspectEntryState(session)
+    const turn = log.start.data?.turn
+    const stale = typeof turn === 'number'
+      && (entry.openTurn !== turn
+        || (entry.latestSeed !== undefined && entry.latestSeed > log.start.seq))
+    if (stale) {
+      validateStartAgainstSidecar(log, txn)
+      if (log.end !== undefined && log.end.data?.error === undefined) {
+        throw recoveryRequired('a successful compaction end exists without its replacement event')
+      }
+      const lifecycle = {
+        compactionId: txn.txnId,
+        ...(log.start.data?.sourceCommandId === undefined
+          ? {}
+          : { sourceCommandId: log.start.data.sourceCommandId }),
+        turn: turn ?? null,
+      }
+      if (log.end === undefined) {
+        session.append('compaction/end', {
+          ...lifecycle,
+          error: 'curator downgraded a stale automatic checkpoint before surface replacement',
+        })
+      }
+      // The close marker is part of the log authority. Only a host-confirmed
+      // flush allows the sidecar to become terminal and retryable.
+      await confirmFlush(flush, flushTimeoutMs)
+      const closedLog = inspectLogTransaction(session, txn.txnId)
+      if (closedLog.duplicate || closedLog.summary !== undefined || closedLog.replacement !== undefined
+        || closedLog.end === undefined || closedLog.end.data?.error === undefined) {
+        throw recoveryRequired('the stale automatic transaction could not be closed cleanly for retry')
+      }
+      let pruneWarnings = []
+      if (config !== undefined) {
+        store.update(config, txn.sessionId, txn.txnId, {
+          state: 'failed',
+          reason: 'automatic-turn-ended-before-commit',
+          error: 'curator recovered an automatic transaction whose turn ended before its checkpoint could be committed; a retry is allowed',
+          failedAt: new Date().toISOString(),
+          closeFlushedAt: new Date().toISOString(),
+          recoveredAt: new Date().toISOString(),
+        }, { allowUnpublishedRollback: true })
+        pruneWarnings = collectPruneWarnings(config, txn.sessionId)
+      }
+      return {
+        status: 'recovered-failed',
+        compactionId: txn.txnId,
+        reason: 'automatic-turn-ended-before-commit',
+        ...(pruneWarnings.length === 0 ? {} : { transactionStoreWarnings: pruneWarnings }),
+      }
+    }
+  }
   validateLogOrder(log)
   if (log.start === undefined) {
     throw recoveryRequired('transaction has no recoverable start/summary pair')
@@ -1194,6 +1251,7 @@ export async function compactRangeDurable(options) {
     // directory fsync/readback. Re-read the integrity-checked sidecar before
     // downgrading: a matching higher state means the summary is persisted.
     let summaryFailureUncertain = false
+    let summaryFailureRetryable = false
     if (summaryValidated && !summaryPersisted && transactionConfig !== undefined) {
       let observed
       let readFailed = false
@@ -1212,7 +1270,12 @@ export async function compactRangeDurable(options) {
             'the persisted transaction state holds a different summary or preconditions; operator review required',
           )
         }
-      } else if (readFailed || observed?.state === 'summary_started') {
+      } else if (observed?.state === 'summary_started') {
+        // The on-disk state proves that no validated result was published.
+        // Close the transaction like any other pre-summary failure instead of
+        // poisoning it with an unrecoverable `uncertain` state.
+        summaryFailureRetryable = true
+      } else if (readFailed) {
         summaryFailureUncertain = true
       }
     }
@@ -1234,10 +1297,10 @@ export async function compactRangeDurable(options) {
       // than being converted into a retryable failure or lost summary.
       throw error
     }
-    if (summaryValidated) {
-      // Uncertain is only legal when the on-disk sidecar was confirmed still
-      // summary_started or was genuinely unreadable. A higher state is never
-      // overwritten with a failure diagnostic.
+    if (summaryValidated && !summaryFailureRetryable) {
+      // Uncertain is only legal when the on-disk sidecar was genuinely
+      // unreadable. A confirmed summary_started transaction is closed below as
+      // retryable failed; a higher state is never downgraded.
       if (!summaryFailureUncertain) throw error
       if (transactionConfig !== undefined) {
         try {

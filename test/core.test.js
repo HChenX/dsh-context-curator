@@ -42,8 +42,11 @@ test('defaults keep factor budgets and memory limits', () => {
   assert.equal(config.targetPercent, 21)
   assert.equal(config.retainPercent, 4)
   assert.equal(config.minShadowPercent, 11)
-  assert.deepEqual(config.memory, { enabled: true, maxActiveDirectives: 64, maxArchived: 2_000 })
+  assert.deepEqual(config.memory, { enabled: true, maxArchived: 2_000 })
   assert.throws(() => resolveConfig({ memory: { maxArchived: -1 } }), /memory\.maxArchived/)
+  assert.throws(() => resolveConfig({ memory: { maxActiveDirectives: 4 } }), /unknown memory key/)
+  assert.throws(() => resolveConfig({ clear: [] }), /clear must be an object/)
+  assert.throws(() => resolveConfig({ clear: { enabled: false }, notAKey: true }), /unknown config key/)
 })
 
 test('settings update applies explicit policies and preserves other values', () => {
@@ -65,12 +68,12 @@ test('settings update applies explicit policies and preserves other values', () 
 test('settings merge validates integers, pair settings and memory', () => {
   const base = resolveConfig({})
   const merged = mergeSettings(base, {
-    triggerPercent: 60.9,
+    triggerPercent: 60,
     summarizationProvider: 'provider',
     summarizationModel: 'model',
     memoryEnabled: false,
   })
-  assert.equal(merged.triggerPercent, 61)
+  assert.equal(merged.triggerPercent, 60)
   assert.equal(merged.summarizationProvider, 'provider')
   assert.equal(merged.summarizationModel, 'model')
   assert.equal(merged.memory.enabled, false)
@@ -84,6 +87,13 @@ test('settings merge validates integers, pair settings and memory', () => {
     retainPercent: 10,
     minShadowPercent: 10,
   }), /targetPercent must be below triggerPercent/)
+  assert.throws(() => mergeSettings(base, { triggerPercent: 60.9 }), /integer/)
+  assert.throws(() => mergeSettings(base, { triggerPercent: '60' }), /integer/)
+  assert.throws(() => mergeSettings(base, { memoryEnabled: 'false' }), /boolean/)
+  assert.throws(() => mergeSettings(base, { stateDir: 5 }), /stateDir must be a string/)
+  assert.throws(() => mergeSettings(base, { summaryLanguage: 'fr' }), /summary\.language/)
+  assert.throws(() => mergeSettings(base, { memory: { enabled: false } }), /unknown config key/)
+  assert.throws(() => mergeSettings(base, { bogusKey: true }), /unknown config key/)
 })
 
 test('old fixed-token settings are rejected as unknown keys', () => {
@@ -148,7 +158,6 @@ test('resolvePolicy keeps target inside the usable budget on small windows', () 
   assert.equal(policy.admission, 105_216)
   assert.equal(policy.target, 22_095)
   assert.equal(policy.retain, 4_208)
-  assert.ok(policy.clearAt < policy.trigger)
   assert.ok(policy.summaryTokens < policy.target)
 })
 
@@ -177,7 +186,6 @@ test('defaults are calibrated for a 1M window with a 384k output reservation', (
   assert.equal(policy.target, 118_860)
   assert.equal(policy.retain, 22_640)
   assert.equal(policy.minShadowTokens, 62_260)
-  assert.equal(policy.clearAt, 224_985)
 })
 
 test('tool results use the retention budget instead of a fixed count', () => {

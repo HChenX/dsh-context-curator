@@ -1,0 +1,3 @@
+- insert:
+    - id: curator-host-probe
+      name: '@local/context-curator-host-probe'

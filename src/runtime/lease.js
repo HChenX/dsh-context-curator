@@ -1,124 +1,122 @@
 /**
- * Local filesystem writer lease for the curator's private journal.
+ * Local filesystem writer lease for the curator's private state.
  *
- * All acquisitions, releases, and stale-owner recovery pass through one gate
- * directory. That removes the old check-then-rename race where two contenders
- * could both decide an owner was dead and one could quarantine the other's
- * newly created live lease. This is a coordination device, not the authority
- * for session-log commits; those require the host's single-writer guarantee.
+ * The lease is a coordination device, not the authority for session-log
+ * commits; those still require the host's single-writer guarantee. Ownership
+ * is proven with host identity + PID + process-start identity. Missing or
+ * unverifiable identity, another host, and unreadable legacy records are
+ * treated as live/unknown and never stolen; an operator must resolve them.
+ * Timestamps are audit fields only and are never used to break a lock.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { journalDirectory } from '../memory/journal.js'
+import { writeDurableText } from './state-store.js'
+import {
+  buildLeaseOwner,
+  leaseEnvironment,
+  ownerState,
+} from './lease-owner.js'
 
 const GATE_WAIT_MS = 15_000
-const ORPHAN_GRACE_MS = 5_000
-const GATE_ORPHAN_GRACE_MS = 30_000
 
 function hashSession(session) {
-  return createHash('sha256').update(String(session.id ?? session.sessionId ?? 'session')).digest('hex').slice(0, 32)
+  return createHash('sha256')
+    .update(String(session.id ?? session.sessionId ?? 'session'))
+    .digest('hex')
+    .slice(0, 32)
+}
+
+function curatorRoot(config) {
+  if (typeof config?.stateDir === 'string' && config.stateDir.length > 0) return config.stateDir
+  return path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'context-curator')
 }
 
 function leasePath(config, session) {
-  return path.join(journalDirectory(config), '..', 'leases', hashSession(session))
-}
-
-function alive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return error?.code === 'EPERM'
-  }
+  return path.join(curatorRoot(config), 'leases', hashSession(session))
 }
 
 function readOwner(directory) {
   try {
-    return JSON.parse(readFileSync(path.join(directory, 'owner.json'), 'utf8'))
+    const parsed = JSON.parse(readFileSync(path.join(directory, 'owner.json'), 'utf8'))
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
   } catch {
     return null
   }
 }
 
-function ownProcess() {
-  return {
-    pid: process.pid,
-    hostname: os.hostname(),
-    startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
-  }
-}
-
-function ownerIsAlive(owner) {
-  if (owner === null || typeof owner !== 'object') return false
-  if (typeof owner.hostname === 'string' && owner.hostname !== os.hostname()) {
-    // A local PID probe says nothing about a process on another host. Treat it
-    // as live rather than corrupting its lease; an operator must resolve it.
-    return true
-  }
-  return alive(owner.pid)
-}
-
-function oldEnough(directory, milliseconds) {
-  try {
-    return Date.now() - statSync(directory).mtimeMs > milliseconds
-  } catch {
-    return true
-  }
-}
-
-function isStale(directory) {
-  const owner = readOwner(directory)
-  if (owner !== null) return !ownerIsAlive(owner)
-  return oldEnough(directory, ORPHAN_GRACE_MS)
+function writeOwner(directory, owner) {
+  const file = path.join(directory, 'owner.json')
+  writeFileSync(file, `${JSON.stringify(owner)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'w' })
+  const descriptor = openSync(file, 'r+')
+  try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
 }
 
 function sleep(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds))
 }
 
-function busyError(message) {
+function busyError(message, extra = {}) {
   const error = new Error(message)
   error.code = 'COMPACTION_BUSY'
+  error.reason = extra.reason ?? 'busy'
+  if (extra.path !== undefined) error.path = extra.path
   return error
 }
 
-/**
- * Serialise every lease mutation behind one mkdir gate. A crashed gate holder
- * is recovered only when it is provably dead (or, without owner metadata, old
- * enough that no acquisition still in progress could have created it).
- */
-async function withGate(directory, task) {
+function operatorMessage(pathname, state) {
+  return state === 'unknown'
+    ? `context-curator: cannot prove the owner at ${pathname} is dead (another host, missing/legacy identity, or unavailable process-start evidence). Refusing to steal it; stop the owning process and remove this lease manually after confirming it is inactive.`
+    : `context-curator: lease at ${pathname} is owned by another live curator writer`
+}
+
+function contention(error, pathname) {
+  if (error?.code === 'EEXIST' || error?.code === 'ENOTEMPTY') return true
+  return ['EPERM', 'EACCES'].includes(error?.code) && existsSync(pathname)
+}
+
+function recoverDead(directory, state, env) {
+  if (state !== 'dead') return false
+  const quarantine = `${directory}.stale-${randomUUID()}`
+  try {
+    renameSync(directory, quarantine)
+    rmSync(quarantine, { recursive: true, force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function withGate(directory, task, env, options = {}) {
   const gate = `${directory}.gate`
-  mkdirSync(path.dirname(gate), { recursive: true })
+  mkdirSync(path.dirname(gate), { recursive: true, mode: 0o700 })
   const token = randomUUID()
   const started = Date.now()
   for (;;) {
+    let created = false
     try {
-      mkdirSync(gate)
-      writeFileSync(path.join(gate, 'owner.json'), JSON.stringify({ token, ...ownProcess() }), { mode: 0o600 })
+      mkdirSync(gate, { mode: 0o700 })
+      created = true
+      writeOwner(gate, buildLeaseOwner(token, env, { purpose: 'gate' }))
       break
     } catch (error) {
-      if (error?.code !== 'EEXIST') throw error
+      if (created) {
+        try { rmSync(gate, { recursive: true, force: true }) } catch { /* leave explicit */ }
+      }
+      if (!contention(error, gate)) throw error
       const owner = readOwner(gate)
-      const stale = owner === null
-        ? oldEnough(gate, GATE_ORPHAN_GRACE_MS)
-        : !ownerIsAlive(owner)
-      if (stale) {
-        const quarantine = `${gate}.stale-${token}`
-        try {
-          renameSync(gate, quarantine)
-          rmSync(quarantine, { recursive: true, force: true })
-        } catch {
-          // Another waiter recovered it; retry the atomic mkdir.
-        }
+      const state = ownerState(owner, env)
+      if (state === 'dead') {
+        recoverDead(gate, state, env)
         continue
       }
-      if (Date.now() - started >= GATE_WAIT_MS) {
-        throw busyError('context-curator: timed out waiting for the local lease gate')
+      if (Date.now() - started >= (options.gateWaitMs ?? GATE_WAIT_MS)) {
+        throw busyError(operatorMessage(gate, state === 'unknown' ? 'unknown' : 'live'), {
+          reason: state === 'unknown' ? 'lease-identity-unknown' : 'gate-busy',
+          path: gate,
+        })
       }
       await sleep(20 + Math.floor(Math.random() * 30))
     }
@@ -129,56 +127,118 @@ async function withGate(directory, task) {
     try {
       if (readOwner(gate)?.token === token) rmSync(gate, { recursive: true, force: true })
     } catch {
-      // A leftover gate is recovered by liveness or age on the next operation.
+      // A leftover gate remains fail-closed for the next owner.
     }
   }
 }
 
+function nextEpoch(directory) {
+  const file = `${directory}.epoch`
+  let previous = 0
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (Number.isSafeInteger(parsed) && parsed >= 0) previous = parsed
+  } catch {
+    try {
+      const value = Number(readFileSync(file, 'utf8').trim())
+      if (Number.isSafeInteger(value) && value >= 0) previous = value
+    } catch {
+      previous = 0
+    }
+  }
+  const next = previous + 1
+  writeDurableText(file, `${JSON.stringify(next)}\n`)
+  return next
+}
+
 /**
- * Acquire a per-session local lease. Acquisition and release are asynchronous
- * because contenders may briefly wait for the recovery gate.
+ * Acquire a per-session local lease. Tests may pass explicit identity/probe
+ * overrides as the third argument; production callers pass none.
  */
-export async function acquireSessionLease(config, session) {
+export async function acquireSessionLease(config, session, options = {}) {
+  const env = leaseEnvironment(options)
   const directory = leasePath(config, session)
   return withGate(directory, () => {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        mkdirSync(directory)
-        const token = randomUUID()
-        writeFileSync(path.join(directory, 'owner.json'), JSON.stringify({ token, ...ownProcess() }), { mode: 0o600 })
-        let released = false
-        return {
-          directory,
-          async release() {
-            if (released) return
-            await withGate(directory, () => {
-              if (readOwner(directory)?.token !== token) {
-                released = true
-                return
-              }
-              // Report a failed release instead of claiming success while the
-              // live-owner marker is still on disk. The caller may safely
-              // retry; recovery still never steals a live owner merely by age.
-              rmSync(directory, { recursive: true, force: true })
-              released = true
-            })
-          },
-        }
-      } catch (error) {
-        if (error?.code !== 'EEXIST') throw error
-        if (!isStale(directory)) {
-          throw busyError('context-curator: another live curator writer owns this session')
-        }
-        const quarantine = `${directory}.stale-${randomUUID()}`
-        try {
-          renameSync(directory, quarantine)
-          rmSync(quarantine, { recursive: true, force: true })
-        } catch {
-          // Another contender recovered it while we held the gate; re-check.
-          if (existsSync(directory)) continue
-        }
+    try {
+      mkdirSync(directory, { mode: 0o700 })
+    } catch (error) {
+      if (!contention(error, directory)) throw error
+      const state = ownerState(readOwner(directory), env)
+      if (state !== 'dead') {
+        throw busyError(operatorMessage(directory, state), {
+          reason: state === 'unknown' ? 'lease-identity-unknown' : 'lease-busy',
+          path: directory,
+        })
       }
+      if (!recoverDead(directory, state, env)) {
+        throw busyError('context-curator: dead lease changed while recovering; retry', {
+          reason: 'lease-recovery-contended',
+          path: directory,
+        })
+      }
+      mkdirSync(directory, { mode: 0o700 })
     }
-    throw busyError('context-curator: could not acquire the session writer lease')
-  })
+    const token = randomUUID()
+    const epoch = nextEpoch(directory)
+    try {
+      writeOwner(directory, buildLeaseOwner(token, env, {
+        epoch,
+        purpose: options.purpose ?? 'writer',
+      }))
+    } catch (error) {
+      try { rmSync(directory, { recursive: true, force: true }) } catch { /* explicit stale lease remains */ }
+      throw error
+    }
+    let released = false
+    return {
+      directory,
+      token,
+      epoch,
+      async release() {
+        if (released) return
+        await withGate(directory, () => {
+          if (readOwner(directory)?.token !== token) {
+            released = true
+            return
+          }
+          rmSync(directory, { recursive: true, force: true })
+          released = true
+        }, env)
+      },
+    }
+  }, env, options)
+}
+
+/**
+ * Hold the exact same per-session filesystem lease as the runtime writer and
+ * deletion. Set waitMs when a caller (deletion) should give an in-flight
+ * writer a chance to finish; fact mutations use the default fail-fast policy.
+ * A held lease is reported as MEMORY_IN_USE rather than silently ignored.
+ */
+export async function withCuratorLease(config, sessionId, task, options = {}) {
+  const session = { id: String(sessionId) }
+  const waitMs = Number.isFinite(options.waitMs) ? Math.max(0, options.waitMs) : 0
+  const deadline = Date.now() + waitMs
+  let lease
+  for (;;) {
+    try {
+      lease = await acquireSessionLease(config, session, options)
+      break
+    } catch (error) {
+      if (error?.code !== 'COMPACTION_BUSY') throw error
+      if (Date.now() < deadline) {
+        await sleep(20)
+        continue
+      }
+      const busy = new Error('context-curator: memory is in use by another curator writer')
+      busy.code = 'MEMORY_IN_USE'
+      busy.cause = error
+      throw busy
+    }
+  }
+  try {
+    return await task(lease)
+  } finally {
+    await lease.release()
+  }
 }

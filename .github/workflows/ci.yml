@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.x
+          node-version: 24.22.3
       - name: Install local dependencies
         shell: bash
         run: npm install --no-package-lock --ignore-scripts --no-audit --no-fund
@@ -36,7 +36,17 @@ jobs:
       - name: Verify automatic installation composition
         shell: bash
         run: npm run verify:profile
+      - name: Verify real host lifecycle in throwaway profiles
+        shell: bash
+        run: npm run verify:host
+      - name: Verify settings page in a real browser
+        shell: bash
+        run: npm run verify:browser
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: context-curator-${{ matrix.os }}
-          path: dist/*.tgz
+          name: context-curator-artifacts-${{ matrix.os }}
+          path: |
+            dist/*.tgz
+            dist/verify-artifacts/**
+          if-no-files-found: warn

@@ -70,10 +70,11 @@ function clip(text, max) {
  * @returns text with the framing tags escaped.
  */
 export function escapeCheckpointTags(text) {
-  return String(text).replaceAll(
-    /<\/?compacted-summary>/gi,
-    tag => `<\\${tag.slice(1)}`,
-  )
+  return String(text)
+    .replace(/<\/?compacted-summary>/gi, tag => `<\\${tag.slice(1)}`)
+    // Model output must not synthesize the framing tags used by the
+    // deterministic memory ledger, even if prompted to copy one from tools.
+    .replace(/<\/?context-ledger>/gi, tag => `<\\${tag.slice(1)}`)
 }
 
 /**

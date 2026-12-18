@@ -214,7 +214,7 @@ export function applyModelPolicy(config, provider, model) {
   if (!Array.isArray(policies) || policies.length === 0) return config
   const match = policies.find(policy => policy.provider === provider && policy.model === model)
   if (match === undefined) return config
-  return { ...config, ...match }
+  return deepFreeze({ ...config, ...match })
 }
 
 /** Freeze a configuration tree in place. */

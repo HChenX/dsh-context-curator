@@ -1,6 +1,8 @@
 # Installing and enabling the bundle claims context ownership automatically.
-# Root-level native providers are disabled here; the runtime also binds the
-# nested compaction groups of loaded agent presets after startup.
+# Root-level native providers are disabled here. After startup the runtime
+# either binds every loaded agent preset's compaction group or, in a profile
+# without presets, mounts the root Curator engine. A root engine is not
+# inserted here because its Agent hooks would also run for preset Agents.
 - id: compaction-basic
   name: '@deepseek-ai/dsh-compaction-basic'
   disabled: true
@@ -13,7 +15,4 @@
 - insert:
     - id: curator-runtime
       name: '@hchenx/dsh-context-curator'
-      config: {}
-    - id: curator-compaction
-      name: '@hchenx/dsh-context-curator/engine'
       config: {}

@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { killTimedOutSync } from './process.mjs'
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const { version } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
@@ -18,7 +19,13 @@ const profile = 'curator-verify'
 const run = (command, args, shell = process.platform === 'win32') => {
   const quote = value => `"${String(value).replaceAll('"', '""')}"`
   const executable = shell ? [command, ...args].map(quote).join(' ') : command
-  const result = spawnSync(executable, shell ? [] : args, { encoding: 'utf8', env, shell })
+  const result = spawnSync(executable, shell ? [] : args, {
+    encoding: 'utf8', env, shell, windowsHide: true, timeout: 120_000,
+  })
+  if (result.error) {
+    killTimedOutSync(result)
+    throw result.error
+  }
   if (result.status !== 0) {
     throw new Error(`${command} ${args.join(' ')} failed: ${(result.stderr || result.stdout || '').trim().slice(0, 800)}`)
   }
@@ -41,11 +48,11 @@ try {
   run('dsh', ['plugin', '--profile', profile, 'add', `file:${path.resolve(tarball)}`])
   if (readFileSync(patch, 'utf8') !== original) throw new Error('plugin installation edited the manual profile layer')
   const installed = dump()
-  if (engines(installed) === 0) throw new Error('installation did not insert a curator engine')
-  const curatorRoot = rootRow(installed, 'curator-compaction')
-  if (!curatorRoot.includes('@hchenx/dsh-context-curator/engine') || /^\s+disabled: true/m.test(curatorRoot)) {
-    throw new Error('curator root provider is missing or disabled')
+  const runtimeRoot = rootRow(installed, 'curator-runtime')
+  if (!runtimeRoot.includes('@hchenx/dsh-context-curator') || /^\s+disabled: true/m.test(runtimeRoot)) {
+    throw new Error('curator runtime row is missing or disabled')
   }
+  if (engines(installed) !== 0) throw new Error('static bundle inserted an unscoped root Curator engine')
   for (const id of ['compaction-basic', 'tool-result-pruner', 'image-offload']) {
     if (!/^\s+disabled: true/m.test(rootRow(installed, id))) {
       throw new Error(`root native provider remains enabled: ${id}`)
@@ -55,6 +62,7 @@ try {
     ok: true,
     hostProfile: 'throwaway',
     automaticInstall: true,
+    curatorRuntimeStatic: true,
     curatorEnginesInStaticComposition: engines(installed),
     rootNativeProvidersDisabled: true,
     manualProfileLayerUntouched: true,

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Context curator",
-    "description": "A standalone compaction provider with transactional checkpoints, durable memory and focus. Enabling it automatically takes over context compaction for the current profile, with no manual configuration.",
+    "description": "A standalone compaction provider with versioned, recovery-aware checkpoints, durable memory and focus. Installing the bundle enables it automatically: it takes over verified compaction groups in loaded presets for this profile, or mounts a guarded root engine when no presets are loaded, and reports incomplete ownership explicitly. No manual attach is needed. Compaction sends the selected span to the configured model route and may use additional model requests.",
     "detail": "docs/DETAIL.md"
   }
 }

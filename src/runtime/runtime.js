@@ -1,16 +1,78 @@
 /**
- * Host-level settings and health service.
+ * Host-level settings, automatic ownership and content-free health.
  *
- * Loaded agent presets are bound automatically after service init yields, so
- * installing and enabling the bundle requires no manual profile edit. The root
- * bundle patch handles root-level providers, and disposal restores only the
- * exact in-memory preset edits made here.
+ * Installing and enabling the bundle disables the root native components and
+ * inserts the Curator engine. Loaded agent presets are then bound by a
+ * two-phase takeover: preflight every loaded declaration, apply each verified
+ * edit, and audit the newly mounted revision. Teardown restores only the exact
+ * declaration objects this runtime wrote; a later third-party edit is never
+ * overwritten.
  */
 
 import { Service } from '@deepseek-ai/cordis'
 import { resolveConfig } from './config.js'
 import { Config, mergeSettings } from './settings.js'
-import { bindLoadedPresets, restoreLoadedPresets } from './mode-binding.js'
+import { CuratorEngine } from '../compaction/engine.js'
+import {
+  NATIVE_BACKENDS,
+  PRUNER_ENGINE,
+  BASIC_ENGINE,
+  IMAGE_ENGINE,
+  CURATOR_ENGINE,
+  PRESET_ENGINE,
+  TakeoverError,
+  bindLoadedPresetsDetailed,
+  entryKey,
+  findEntry,
+  fingerprint,
+  planPresetConfig,
+  probeRootOwnership,
+  restoreLoadedPresets,
+} from './mode-binding.js'
+
+const RETRY_DELAYS_MS = [1_500, 5_000, 15_000]
+// Let initial import/apply tasks register their preset declarations before the
+// first all-or-nothing reconciliation pass. Binding still awaits loader.await
+// again inside the pass; this only avoids reacting to a half-settled startup.
+const INITIAL_BIND_DELAY_MS = 50
+const NATIVE_MODULES = new Set([BASIC_ENGINE, PRUNER_ENGINE, IMAGE_ENGINE])
+
+function errorMessage(error, fallback = 'unknown error') {
+  const text = error instanceof Error ? error.message : String(error)
+  return text.length > 600 ? `${text.slice(0, 600)}…` : text
+}
+
+function now() {
+  return new Date().toISOString()
+}
+
+function moduleNames(composition) {
+  if (!Array.isArray(composition?.modules)) return []
+  return composition.modules
+    .map(module => (typeof module === 'string' ? module : module?.moduleName))
+    .filter(name => typeof name === 'string')
+}
+
+function compositionKey(composition) {
+  return JSON.stringify([
+    composition?.id ?? null,
+    moduleNames(composition),
+    Array.isArray(composition?.leakedServices) ? composition.leakedServices : [],
+  ])
+}
+
+function addedCompositions(before, after) {
+  const remaining = new Map()
+  for (const key of before ?? []) remaining.set(key, (remaining.get(key) ?? 0) + 1)
+  const added = []
+  for (const item of after ?? []) {
+    const key = compositionKey(item)
+    const count = remaining.get(key) ?? 0
+    if (count > 0) remaining.set(key, count - 1)
+    else added.push(item)
+  }
+  return added
+}
 
 export class CuratorRuntime extends Service {
   static Config = Config
@@ -24,37 +86,218 @@ export class CuratorRuntime extends Service {
     this.health = new Map()
     this.modeBindings = new Map()
     this.modeLoader = undefined
+    this.rootEngineFiber = undefined
+    this.rootEngineActive = false
     this.bindTimer = undefined
     this.bindPromise = undefined
+    this.retryTimer = undefined
+    this.reconcileTimer = undefined
+    this.disposed = false
+    this._binding = false
+    this._restoring = false
+    this._ownUpdateIds = new Map()
+    this._ownUpdateDepth = 0
+    this._presetBaselineDigests = new Map()
+    this.externalConflicts = new Map()
+    this.modeDirty = false
+    this.teardownResult = undefined
+    this.modeState = {
+      phase: 'waiting',
+      complete: false,
+      bound: [],
+      boundModes: [],
+      applied: [],
+      coverage: [],
+      root: null,
+      legacyNativeRevisions: [],
+      reason: null,
+      error: null,
+      errorCode: null,
+      attempts: 0,
+      consecutiveFailures: 0,
+      retry: { attempts: 0, consecutiveFailures: 0, lastAt: null, lastResult: null, nextAt: null },
+    }
+    this.capabilities = {}
     this.ctx.effect(() => () => this.teardown(), 'context-curator.runtime')
   }
 
   async [Service.init]() {
-    const loader = this.ctx.get?.('loader') ?? this.ctx.loader
+    const loader = this.ctx.get?.('loader')
     this.modeLoader = loader
+    this.capabilities = this.probeCapabilities()
+    this.health.set('modes', this.modeState)
     // The loader is waiting for this init to settle; bind on the next turn.
     this.bindTimer = setTimeout(() => {
       this.bindTimer = undefined
-      this.bindPromise = this.bindModes().catch(error => {
-        this.health.set('modes', {
-          bound: [],
-          error: error instanceof Error ? error.message : String(error),
-        })
-      })
-    }, 0)
+      this.enqueueBind()
+    }, INITIAL_BIND_DELAY_MS)
+    this.bindTimer.unref?.()
+
+    // A preset bundle installed or edited after startup is reconciled. Our own
+    // edits set `_binding`; third-party edits are detected rather than
+    // overwritten when the next ownership check runs.
+    this.ctx.on?.('loader/partial-dispose', entry => {
+      if (this.disposed) return
+      if (entry?.options?.name !== PRESET_ENGINE) return
+      this.noteLoaderEvent(entry)
+    })
+    this.ctx.on?.('loader/entry-init', entry => {
+      if (this.disposed) return
+      if (entry?.options?.name !== PRESET_ENGINE) return
+      this.noteLoaderEvent(entry)
+    })
   }
 
-  async bindModes() {
-    this.modeBindings = await bindLoadedPresets(this.modeLoader, (event, fields) => {
-      try {
-        this.ctx.logger?.info?.(
-          `[context-curator] ${JSON.stringify({ event, at: new Date().toISOString(), ...fields })}`,
-        )
-      } catch {
-        // Binding diagnostics never alter ownership.
+  noteLoaderEvent(entry) {
+    if (this.disposed) return
+    const id = entryKey(entry)
+    const live = typeof id === 'string' ? findEntry(this.modeLoader, id) : undefined
+    if (typeof id === 'string' && live !== undefined) {
+      const currentDigest = fingerprint(live?.options?.config)
+      // Only the entry this call updates, and only in its before/after
+      // declaration states, belongs to our synchronous write window.
+      if (this._ownUpdateIds.has(id)) {
+        const allowed = this._ownUpdateIds.get(id)
+        if (allowed === undefined || allowed.size === 0 || allowed.has(currentDigest)) return
       }
-    })
-    this.health.set('modes', { bound: [...this.modeBindings.keys()] })
+      // Re-applying an include-nested sibling as a side effect of our own
+      // write leaves the exact declaration this instance already applied.
+      // Any third-party content change has a different digest and stays
+      // visible instead of being swallowed by a global preset scope.
+      const saved = this.modeBindings.get(id)
+      if (saved !== undefined && currentDigest === saved.appliedDigest) return
+      const baseline = this._presetBaselineDigests.get(id)
+      if (baseline !== undefined && baseline.has(currentDigest)
+        && (this._ownUpdateDepth > 0 || this._binding || this._restoring)) return
+      if (this._restoring && saved !== undefined && currentDigest === saved.originalDigest) return
+    }
+    if (this._restoring) {
+      this.modeDirty = true
+      return
+    }
+    if (this._binding) {
+      this.modeDirty = true
+      return
+    }
+    this.scheduleReconcile()
+  }
+
+  beginOwnUpdate(id, digests = []) {
+    if (typeof id === 'string' && id.length > 0) {
+      this._ownUpdateIds.set(id, new Set(
+        Array.isArray(digests) ? digests.filter(digest => typeof digest === 'string') : [],
+      ))
+    }
+    this._ownUpdateDepth += 1
+  }
+
+  endOwnUpdate(id) {
+    if (typeof id === 'string') this._ownUpdateIds.delete(id)
+    this._ownUpdateDepth = Math.max(0, this._ownUpdateDepth - 1)
+  }
+
+  capturePresetDigests(loader = this.modeLoader) {
+    const digests = new Map()
+    if (loader === undefined || loader === null) return digests
+    try {
+      const entries = typeof loader.entries === 'function'
+        ? [...loader.entries()]
+        : Object.values(loader.store ?? {})
+      for (const entry of entries) {
+        if (entry?.options?.name !== PRESET_ENGINE) continue
+        const id = entryKey(entry)
+        if (typeof id !== 'string') continue
+        const originalDigest = fingerprint(entry.options.config)
+        const allowed = new Set([originalDigest])
+        try {
+          const plan = planPresetConfig(entry.options.config)
+          if (plan.changed) allowed.add(fingerprint(plan.config))
+        } catch {
+          // Incompatible declarations are reported by the subsequent bind.
+        }
+        digests.set(id, allowed)
+      }
+    } catch {
+      // A transiently unreadable loader snapshot simply reduces event
+      // suppression; the subsequent bind still performs its own preflight.
+    }
+    return digests
+  }
+
+  /**
+   * Re-read every remembered external conflict. A declaration restored to a
+   * safely re-takeable original, or to the exact applied content this instance
+   * can verify, clears the stale conflict and releases the retry path.
+   */
+  recheckExternalConflicts(loader = this.modeLoader) {
+    if (loader === undefined || loader === null) return
+    for (const [id, conflict] of [...this.externalConflicts]) {
+      const live = findEntry(loader, id)
+      if (live === undefined) continue
+      const digest = fingerprint(live?.options?.config)
+      const binding = conflict?.binding ?? null
+      if (conflict?.digest === digest) continue
+      if (binding !== null) {
+        if (digest === binding.appliedDigest) {
+          this.externalConflicts.delete(id)
+          this.modeBindings.set(id, binding)
+          continue
+        }
+        if (digest === binding.originalDigest) {
+          this.externalConflicts.delete(id)
+          this.modeBindings.delete(id)
+          continue
+        }
+      } else if (conflict?.originalDigest === digest || conflict?.appliedDigest === digest) {
+        this.externalConflicts.delete(id)
+        continue
+      }
+      this.externalConflicts.set(id, { ...conflict, digest })
+    }
+  }
+
+  probeCapabilities() {
+    const loader = this.modeLoader
+    const registry = this.ctx.get?.('agentPresets')
+    const sessions = this.ctx.get?.('sessions')
+    let version = null
+    try {
+      const runtime = this.ctx.get?.('runtime')
+      if (runtime !== undefined && runtime !== null) {
+        const value = runtime.version?.get?.() ?? runtime.version ?? runtime.getVersion?.(process.pid)
+        if (typeof value === 'string' && value.length <= 64) version = value
+      }
+    } catch {
+      // Version discovery is optional. Structural probes below are authoritative.
+    }
+    return {
+      hostVersion: version,
+      loader: {
+        await: typeof loader?.await === 'function',
+        update: typeof loader?.update === 'function',
+        store: loader?.store !== null && typeof loader?.store === 'object',
+        entries: typeof loader?.entries === 'function',
+      },
+      agentPresets: {
+        present: registry !== undefined && registry !== null,
+        revisionInventory: typeof registry?.inspectCompositions === 'function',
+        diagnostics: typeof registry?.list === 'function',
+      },
+      sessionFlush: typeof sessions?.flush === 'function',
+      configEditor: Boolean(this.ctx.get?.('configEditor')),
+      exactWireTokens: false,
+      hostFencing: false,
+      ownershipWithoutPlugin: false,
+      rootEngine: {
+        supported: typeof this.ctx.plugin === 'function',
+        mounted: this.rootEngineActive,
+        mode: this.hasActivePresetDeclarations() ? 'preset' : 'root',
+      },
+    }
+  }
+
+  refreshCapabilities() {
+    this.capabilities = { ...this.capabilities, ...this.probeCapabilities() }
   }
 
   currentConfig() {
@@ -72,32 +315,888 @@ export class CuratorRuntime extends Service {
     this.health.set(scope, state)
   }
 
+  compositionSnapshot() {
+    const registry = this.ctx.get?.('agentPresets')
+    if (registry === undefined || registry === null || typeof registry.inspectCompositions !== 'function') return null
+    try {
+      const compositions = registry.inspectCompositions()
+      return Array.isArray(compositions) ? compositions.map(composition => ({ id: composition.id, key: compositionKey(composition), modules: moduleNames(composition), leakedServices: Array.isArray(composition.leakedServices) ? [...composition.leakedServices] : [] })) : null
+    } catch {
+      return null
+    }
+  }
+
+  async verifyPresetRevision(plan, before) {
+    const registry = this.ctx.get?.('agentPresets')
+    if (registry === undefined || registry === null || before === null) return
+    if (typeof registry.list === 'function') {
+      const rows = await registry.list()
+      const row = Array.isArray(rows) ? rows.find(item => item?.id === plan.presetId) : undefined
+      if (row === undefined) throw new Error(`agent preset ${plan.presetId} is no longer registered`)
+      if (typeof row.broken === 'string' && row.broken.length > 0) {
+        throw new Error(`agent preset ${plan.presetId} is broken after binding: ${row.broken}`)
+      }
+    }
+    if (typeof registry.inspectCompositions !== 'function') return
+    const after = this.compositionSnapshot()
+    if (after === null) throw new Error('agent preset revision inventory is unavailable')
+    const added = addedCompositions(before.map(item => item.key), after)
+      .filter(item => item.id === plan.presetId)
+    if (added.length !== 1) {
+      throw new Error(`expected one new revision for ${plan.presetId}, observed ${added.length}`)
+    }
+    const revision = added[0]
+    if (revision.leakedServices.length > 0) throw new Error(`preset ${plan.presetId} revision leaks services`)
+    if (!Array.isArray(revision.modules) || !revision.modules.includes(CURATOR_ENGINE)) {
+      throw new Error(`preset ${plan.presetId} revision is not composed with Curator`)
+    }
+    if (revision.modules.some(name => NATIVE_MODULES.has(name))) {
+      throw new Error(`preset ${plan.presetId} revision still contains a native compaction component`)
+    }
+  }
+
+  legacyNativeRevisions() {
+    const compositions = this.compositionSnapshot()
+    if (compositions === null) return { supported: false, items: [] }
+    const items = []
+    for (const composition of compositions) {
+      const native = composition.modules.filter(name => NATIVE_MODULES.has(name))
+      if (native.length === 0) continue
+      items.push({
+        preset: typeof composition.id === 'string' ? composition.id : 'unknown',
+        nativeModules: [...new Set(native)].sort(),
+      })
+    }
+    return { supported: true, items }
+  }
+
+  report(event, fields) {
+    try {
+      this.ctx.logger?.info?.(
+        `[context-curator] ${JSON.stringify({ event, at: now(), ...fields })}`,
+      )
+    } catch {
+      // Diagnostics never alter ownership.
+    }
+  }
+
+  reportWarning(event, fields) {
+    try {
+      const line = `[context-curator] ${JSON.stringify({ level: 'warn', event, at: now(), ...fields })}`
+      const logger = this.ctx.logger
+      if (typeof logger?.warn === 'function') logger.warn(line)
+      else if (typeof logger?.error === 'function') logger.error(line)
+      else logger?.info?.(line)
+    } catch {
+      // Diagnostics never alter ownership.
+    }
+  }
+
+  clearTimer(timer) {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+
+  scheduleReconcile() {
+    if (this.disposed) return
+    if (this._binding || this._restoring) {
+      this.modeDirty = true
+      return
+    }
+    if (this.retryTimer !== undefined) {
+      this.modeDirty = true
+      return
+    }
+    if (this.reconcileTimer !== undefined) return
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = undefined
+      if (this.disposed) return
+      if (this._binding || this._restoring || this.retryTimer !== undefined) {
+        this.modeDirty = true
+        return
+      }
+      this.modeDirty = false
+      this.enqueueBind()
+    }, 50)
+    this.reconcileTimer.unref?.()
+  }
+
+  enqueueBind() {
+    if (this.disposed) return Promise.resolve(undefined)
+    this.bindPromise = this.bindModes().catch(() => undefined)
+    return this.bindPromise
+  }
+
+  scheduleRetryIfAllowed(error) {
+    if (this.disposed) return
+    const code = error?.code
+    const transient = code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+      || code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+      || code === 'CURATOR_TAKEOVER_UNSUPPORTED'
+    if (!transient) {
+      this.modeState.retry = { ...this.modeState.retry, lastResult: 'not-scheduled', nextAt: null }
+      return
+    }
+    if (this.retryTimer !== undefined) return
+    const failures = Math.max(1, Number.isSafeInteger(this.modeState.consecutiveFailures)
+      ? this.modeState.consecutiveFailures
+      : 1)
+    const index = failures - 1
+    if (index >= RETRY_DELAYS_MS.length) {
+      this.modeState.retry = { ...this.modeState.retry, lastResult: 'exhausted', nextAt: null }
+      return
+    }
+    const delay = RETRY_DELAYS_MS[index]
+    const nextAt = new Date(Date.now() + delay).toISOString()
+    this.modeState.retry = {
+      ...this.modeState.retry,
+      attempts: index + 1,
+      consecutiveFailures: failures,
+      nextAt,
+      lastResult: 'scheduled',
+    }
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined
+      this.modeDirty = false
+      this.enqueueBind()
+    }, delay)
+    this.retryTimer.unref?.()
+  }
+
+  liveBindingsLost() {
+    const lost = []
+    const loader = this.modeLoader
+    for (const [id, saved] of this.modeBindings) {
+      const current = findEntry(loader, id)?.options?.config
+      if (fingerprint(current) !== saved.appliedDigest) lost.push(id)
+    }
+    return lost
+  }
+
+  hasActivePresetDeclarations() {
+    const loader = this.modeLoader
+    if (loader === undefined || loader === null) return false
+    let entries
+    try {
+      entries = typeof loader.entries === 'function' ? [...loader.entries()] : Object.values(loader.store ?? {})
+    } catch {
+      // An uninspectable loader cannot prove the absence of presets.
+      return true
+    }
+    for (const entry of entries) {
+      if (entry?.options?.name !== PRESET_ENGINE) continue
+      try {
+        const disabled = entry.disabled !== undefined ? Boolean(entry.disabled) : entry.options.disabled === true
+        if (!disabled) return true
+      } catch {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * The root Loader may not have started every configured entry when this
+   * runtime's own init settles. Wait briefly until each enabled entry has a
+   * fiber/task and the current tasks settle, so the preflight hook and preset
+   * enumeration see a complete initial composition rather than a partial one.
+   */
+  async waitForLoaderStartup(loader) {
+    if (typeof loader.getTasks !== 'function') {
+      await loader.await?.()
+      return
+    }
+    const deadline = Date.now() + 1_000
+    let quiet = 0
+    while (Date.now() < deadline) {
+      let entries = []
+      try {
+        entries = typeof loader.entries === 'function' ? [...loader.entries()] : Object.values(loader.store ?? {})
+      } catch {
+        entries = []
+      }
+      let waiting = false
+      for (const entry of entries) {
+        if (entry?.options?.group === true) continue
+        let disabled = false
+        try {
+          disabled = entry?.disabled !== undefined ? Boolean(entry.disabled) : entry?.options?.disabled === true
+        } catch {
+          disabled = false
+        }
+        if (disabled) continue
+        if (entry?.fiber === undefined && (entry?._initTask !== undefined || typeof entry?.options?.name === 'string')) {
+          waiting = true
+          break
+        }
+      }
+      await loader.await?.()
+      if (!waiting) {
+        quiet += 1
+        if (quiet >= 2) break
+      } else {
+        quiet = 0
+      }
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    await loader.await?.()
+  }
+
+  /**
+   * Profiles without agent presets use Curator at the root. Preset profiles
+   * must not mount this root engine: its Agent hooks would be global and would
+   * shadow every preset's own compaction owner.
+   */
+  async ensureRootEngine(hasPresets) {
+    if (hasPresets) {
+      if (this.rootEngineFiber !== undefined) {
+        const fiber = this.rootEngineFiber
+        try {
+          await fiber.dispose?.()
+        } catch (error) {
+          this.report('root-engine-dispose-failed', { error: errorMessage(error) })
+          // A failed release leaves a live handle. Keep both the handle and
+          // the active/degraded state so the caller cannot report success.
+          throw new TakeoverError(
+            'CURATOR_TAKEOVER_UPDATE_FAILED',
+            'root-engine-dispose-failed',
+            `context-curator: the root fallback engine could not be released: ${errorMessage(error)}`,
+            { cause: errorMessage(error), disposeError: errorMessage(error), rootEngineResidual: true },
+          )
+        }
+        if (this.rootEngineFiber === fiber) {
+          this.rootEngineFiber = undefined
+          this.rootEngineActive = false
+        }
+      } else if (this.rootEngineActive) {
+        throw new TakeoverError(
+          'CURATOR_TAKEOVER_UPDATE_FAILED',
+          'root-engine-dispose-failed',
+          'context-curator: the root fallback engine is active without a releasable handle',
+        )
+      }
+      return false
+    }
+    if (this.rootEngineFiber !== undefined) {
+      if (this.rootEngineActive) return true
+      // A failed activation may have left a residual handle whose disposal
+      // also failed. Retry releasing that exact handle before mounting a new
+      // engine; never forget it merely because activation never succeeded.
+      const residual = this.rootEngineFiber
+      try {
+        await residual.dispose?.()
+      } catch (error) {
+        this.reportWarning('root-engine-dispose-failed', {
+          error: errorMessage(error),
+          residual: true,
+        })
+        throw new TakeoverError(
+          'CURATOR_TAKEOVER_UPDATE_FAILED',
+          'root-engine-dispose-failed',
+          `context-curator: the residual root fallback engine handle could not be released: ${errorMessage(error)}`,
+          { cause: errorMessage(error), disposeError: errorMessage(error), rootEngineResidual: true },
+        )
+      }
+      if (this.rootEngineFiber === residual) {
+        this.rootEngineFiber = undefined
+        this.rootEngineActive = false
+      }
+    }
+    if (typeof this.ctx.plugin !== 'function') {
+      throw new TakeoverError(
+        'CURATOR_TAKEOVER_UNSUPPORTED',
+        'root-plugin-mount-unavailable',
+        'context-curator: this DSH host cannot mount the root fallback engine',
+      )
+    }
+    const fiber = this.ctx.plugin(CuratorEngine, {})
+    this.rootEngineFiber = fiber
+    try {
+      await fiber
+      this.rootEngineActive = true
+    } catch (error) {
+      this.rootEngineActive = false
+      let disposeError
+      try {
+        await fiber?.dispose?.()
+      } catch (failure) {
+        disposeError = failure
+      }
+      if (disposeError !== undefined) {
+        // Keep the residual handle until a retry actually disposes it.
+        this.rootEngineFiber = fiber
+        const activationText = errorMessage(error)
+        const disposeText = errorMessage(disposeError)
+        this.reportWarning('root-engine-dispose-failed', {
+          error: disposeText,
+          activationError: activationText,
+          residual: true,
+        })
+        throw new TakeoverError(
+          'CURATOR_TAKEOVER_UPDATE_FAILED',
+          'root-engine-activation-failed',
+          `context-curator: the root engine did not activate (${activationText}) `
+            + `and its residual handle could not be disposed (${disposeText})`,
+          {
+            cause: activationText,
+            activationError: activationText,
+            disposeError: disposeText,
+            rootEngineResidual: true,
+          },
+        )
+      }
+      if (this.rootEngineFiber === fiber) {
+        this.rootEngineFiber = undefined
+        this.rootEngineActive = false
+      }
+      throw new TakeoverError(
+        'CURATOR_TAKEOVER_UPDATE_FAILED',
+        'root-engine-activation-failed',
+        `context-curator: the root engine did not activate: ${errorMessage(error)}`,
+        { cause: errorMessage(error) },
+      )
+    }
+    await this.modeLoader?.await?.()
+    return true
+  }
+
+  liveModesView() {
+    if (!this._binding) this.recheckExternalConflicts(this.modeLoader)
+    const view = structuredClone(this.modeState)
+    view.complete = this.modeState.complete === true
+    view.phase = this.modeState.phase
+    view.retry = { ...this.modeState.retry }
+    view.bound = [...(this.modeState.bound ?? [])]
+    view.boundModes = [...(this.modeState.boundModes ?? [])]
+    view.applied = [...this.modeBindings.keys()]
+    view.legacyNativeRevisions = [...(view.legacyNativeRevisions ?? [])]
+    view.capabilities = structuredClone(this.capabilities)
+
+    if (this.modeLoader !== undefined) {
+      const hasPresets = this.hasActivePresetDeclarations()
+      const root = probeRootOwnership(this.modeLoader, {
+        expectRootEngine: !hasPresets,
+        mountedRootEngine: this.rootEngineActive,
+      })
+      view.root = root
+      if (!root.ok && view.phase !== 'waiting' && view.phase !== 'binding' && view.phase !== 'error') {
+        view.complete = false
+        view.phase = 'degraded'
+        view.reason = root.reason
+        view.errorCode = root.code
+        view.error = root.message
+      }
+    }
+    const hasPresets = this.modeLoader === undefined ? true : this.hasActivePresetDeclarations()
+    const legacy = this.legacyNativeRevisions()
+    view.legacyNativeRevisions = legacy.items
+    if (hasPresets && legacy.supported && legacy.items.length > 0) {
+      view.complete = false
+      if (view.phase === 'complete') {
+        view.phase = 'degraded'
+        view.reason = 'retained-legacy-revisions'
+      }
+    }
+    const lost = this.liveBindingsLost()
+    for (const id of this.externalConflicts.keys()) {
+      if (!lost.includes(id)) lost.push(id)
+    }
+    if (lost.length > 0) {
+      view.lostBindings = lost
+      view.complete = false
+      // Preserve an explicit rollout/recovery error (including skipped
+      // rollback ownership) instead of hiding it behind a generic degraded
+      // view; the lost bindings remain visible alongside the real failure.
+      if (view.phase !== 'error'
+        && view.reason !== 'teardown-restore-incomplete'
+        && view.reason !== 'teardown-restore-failed') {
+        view.phase = 'degraded'
+        view.reason = 'binding-modified-externally'
+        view.errorCode = 'CURATOR_TAKEOVER_INCOMPATIBLE'
+        view.error = 'one or more preset declarations were changed after takeover; they were not overwritten'
+      }
+    }
+    return view
+  }
+
   /** A detached, serialisable health view; diagnostics never expose content. */
   snapshot() {
-    return structuredClone(Object.fromEntries(this.health))
+    const view = structuredClone(Object.fromEntries(this.health))
+    view.modes = this.liveModesView()
+    return structuredClone(view)
+  }
+
+  async bindModes() {
+    if (this.disposed) return null
+    if (this.bindPromise !== undefined && this._binding === true) return this.bindPromise
+    const run = this._bindModesOnce()
+    this.bindPromise = run
+    try {
+      return await run
+    } finally {
+      if (this.bindPromise === run) this.bindPromise = undefined
+    }
+  }
+
+  async _bindModesOnce() {
+    const loader = this.modeLoader
+    const previous = this.modeState
+    const attempt = (previous.attempts ?? 0) + 1
+    const previousConsecutiveFailures = Number.isSafeInteger(previous.consecutiveFailures)
+      ? previous.consecutiveFailures
+      : Number.isSafeInteger(previous.retry?.consecutiveFailures)
+        ? previous.retry.consecutiveFailures
+        : 0
+    const lastAt = now()
+    this.clearTimer(this.retryTimer)
+    this.retryTimer = undefined
+    this.clearTimer(this.reconcileTimer)
+    this.reconcileTimer = undefined
+    this._binding = true
+    this.modeDirty = false
+    this._ownUpdateIds.clear()
+    this._ownUpdateDepth = 0
+    this.refreshCapabilities()
+    this.modeState = {
+      ...previous,
+      phase: 'binding',
+      attempts: attempt,
+      error: null,
+      errorCode: null,
+      reason: null,
+      consecutiveFailures: previousConsecutiveFailures,
+      retry: {
+        attempts: Number.isSafeInteger(previous.retry?.attempts) ? previous.retry.attempts : 0,
+        consecutiveFailures: previousConsecutiveFailures,
+        lastAt: attempt > 1 ? lastAt : previous.retry?.lastAt ?? null,
+        lastResult: attempt > 1 ? 'running' : previous.retry?.lastResult ?? null,
+        nextAt: null,
+      },
+    }
+    this.health.set('modes', this.modeState)
+    let root = null
+    let coverage = []
+    let rollbackReport = null
+    let hasPresets = true
+    try {
+      this.recheckExternalConflicts(loader)
+      if (this.externalConflicts.size > 0) {
+        throw new TakeoverError(
+          'CURATOR_TAKEOVER_INCOMPATIBLE',
+          'binding-modified-externally',
+          `context-curator: preset declaration(s) changed externally during takeover: ${[...this.externalConflicts.keys()].join(', ')}`,
+          { lost: [...this.externalConflicts.keys()] },
+        )
+      }
+      // First settle any rollback this runtime could not complete earlier.
+      if (this.modeBindings.size > 0) {
+        const lost = this.liveBindingsLost()
+        if (lost.length > 0) {
+          for (const id of lost) {
+            const saved = this.modeBindings.get(id)
+            const live = findEntry(loader, id)
+            const digest = live === undefined ? null : fingerprint(live?.options?.config)
+            if (!this.externalConflicts.has(id)) {
+              this.externalConflicts.set(id, { digest, binding: saved ?? null })
+            }
+          }
+          throw new TakeoverError(
+            'CURATOR_TAKEOVER_INCOMPATIBLE',
+            'binding-modified-externally',
+            `context-curator: preset declaration(s) changed after takeover: ${lost.join(', ')}`,
+            { lost },
+          )
+        }
+        if (previous.phase === 'error') {
+          this._presetBaselineDigests = this.capturePresetDigests(loader)
+          this._restoring = true
+          let restored
+          try {
+            restored = await restoreLoadedPresets(
+              loader,
+              this.modeBindings,
+              (event, fields) => this.report(event, fields),
+              {
+                onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
+                onUpdateEnd: id => this.endOwnUpdate(id),
+              },
+            )
+          } finally {
+            this._restoring = false
+          }
+          rollbackReport = restored
+          const remaining = new Map()
+          for (const id of [...restored.failed, ...restored.skipped]) {
+            const saved = this.modeBindings.get(id)
+            if (saved !== undefined) remaining.set(id, saved)
+          }
+          this.modeBindings = remaining
+          if (remaining.size > 0) {
+            throw new TakeoverError(
+              'CURATOR_TAKEOVER_ROLLBACK_FAILED',
+              'rollback-incomplete',
+              `context-curator: could not restore preset declaration(s): ${[...remaining.keys()].join(', ')}`,
+              { rollback: restored },
+            )
+          }
+        }
+      }
+
+      if (loader === undefined || loader === null || typeof loader.await !== 'function'
+        || typeof loader.update !== 'function' || loader.store === null || typeof loader.store !== 'object') {
+        throw new TakeoverError(
+          'CURATOR_TAKEOVER_UNSUPPORTED',
+          'unsupported-loader',
+          'context-curator: the DSH loader does not expose the verified store/update/await contract',
+        )
+      }
+      await this.waitForLoaderStartup(loader)
+      // Read-only extension point for host diagnostics/tests that need to
+      // observe or pin the pre-takeover revisions before any declaration edit.
+      // Handlers run inside the takeover attempt; a thrown handler fails the
+      // attempt closed and leaves every declaration untouched.
+      if (typeof this.ctx.waterfall === 'function') {
+        await this.ctx.waterfall('curator/takeover-preflight', {
+          loader,
+          attempt,
+          runtime: this,
+        }, () => undefined)
+      }
+      hasPresets = this.hasActivePresetDeclarations()
+      await this.ensureRootEngine(hasPresets)
+      root = probeRootOwnership(loader, {
+        expectRootEngine: !hasPresets,
+        mountedRootEngine: this.rootEngineActive,
+      })
+      if (!root.ok) {
+        throw new TakeoverError(root.code, root.reason, root.message, { root })
+      }
+
+      this._presetBaselineDigests = this.capturePresetDigests(loader)
+      const result = await bindLoadedPresetsDetailed(loader, (event, fields) => this.report(event, fields), {
+        snapshot: () => this.compositionSnapshot(),
+        verify: (plan, before) => this.verifyPresetRevision(plan, before),
+        onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
+        onUpdateEnd: id => this.endOwnUpdate(id),
+      })
+
+      const nextBindings = new Map(this.modeBindings)
+      for (const [id, saved] of result.bindings) nextBindings.set(id, saved)
+      const conflicts = []
+      for (const [id, saved] of nextBindings) {
+        const live = findEntry(loader, id)
+        const currentDigest = live === undefined ? null : fingerprint(live?.options?.config)
+        if (live === undefined || currentDigest !== saved.appliedDigest) {
+          this.externalConflicts.set(id, { digest: currentDigest, binding: saved })
+          conflicts.push(id)
+        }
+      }
+      this.modeBindings = nextBindings
+      if (conflicts.length > 0) {
+        throw new TakeoverError(
+          'CURATOR_TAKEOVER_INCOMPATIBLE',
+          'binding-modified-externally',
+          `context-curator: preset declaration(s) changed during takeover and will not be overwritten: ${conflicts.join(', ')}`,
+          { lost: conflicts },
+        )
+      }
+      coverage = result.coverage.map(item => ({
+        ...item,
+        state: nextBindings.has(item.entry) && item.state !== 'curator' ? 'curator' : item.state,
+      }))
+
+      const rootAfter = probeRootOwnership(loader, {
+        expectRootEngine: !hasPresets,
+        mountedRootEngine: this.rootEngineActive,
+      })
+      root = rootAfter
+      if (!rootAfter.ok) throw new TakeoverError(rootAfter.code, rootAfter.reason, rootAfter.message, { root: rootAfter })
+      const legacy = this.legacyNativeRevisions()
+      const activeWithoutCurator = coverage.filter(item => item.state === 'inactive')
+      const presetCoverageComplete = hasPresets
+        ? coverage.length > 0 && activeWithoutCurator.length === 0
+        : true
+      const rootComplete = hasPresets
+        ? true
+        : rootAfter.ok && this.rootEngineActive === true
+      const legacyComplete = hasPresets
+        ? legacy.supported && legacy.items.length === 0
+        : true
+      const complete = rootComplete && legacyComplete
+        && activeWithoutCurator.length === 0 && presetCoverageComplete
+      let phase = 'complete'
+      let reason = null
+      if (!complete) {
+        phase = 'degraded'
+        reason = !rootComplete
+          ? 'root-engine-not-active'
+          : hasPresets && legacy.items.length > 0
+          ? 'retained-legacy-revisions'
+          : hasPresets && !legacy.supported
+            ? 'revision-inventory-unavailable'
+            : 'preset-without-active-compaction'
+      }
+      const boundModes = coverage
+        .filter(item => item.state === 'curator' || item.state === 'external-curator')
+        .map(item => ({ entry: item.entry, preset: item.preset, state: item.state }))
+      const priorRetry = this.modeState.retry
+      this.modeState = {
+        phase,
+        complete,
+        reason,
+        error: null,
+        errorCode: null,
+        bound: boundModes.map(item => item.entry),
+        boundModes,
+        applied: [...this.modeBindings.keys()],
+        coverage,
+        root: rootAfter,
+        rootMode: hasPresets ? 'preset' : 'root',
+        rootEngineActive: this.rootEngineActive,
+        legacyNativeRevisions: legacy.items,
+        rollback: rollbackReport,
+        attempts: attempt,
+        consecutiveFailures: 0,
+        lastAttemptAt: lastAt,
+        retry: {
+          attempts: 0,
+          consecutiveFailures: 0,
+          lastAt: attempt > 1 ? lastAt : priorRetry?.lastAt ?? null,
+          lastResult: attempt > 1 ? 'succeeded' : priorRetry?.lastResult ?? null,
+          nextAt: null,
+        },
+      }
+      this.health.set('modes', this.modeState)
+      return result
+    } catch (error) {
+      this._restoring = false
+      const takeover = error instanceof TakeoverError
+        ? error
+        : new TakeoverError(
+          'CURATOR_TAKEOVER_UPDATE_FAILED',
+          'unexpected-takeover-error',
+          `context-curator: preset takeover failed: ${errorMessage(error)}`,
+          { cause: errorMessage(error) },
+        )
+      const leftovers = error?.leftovers instanceof Map ? error.leftovers : null
+      if (leftovers !== null && leftovers.size > 0) {
+        this.modeBindings = new Map([...this.modeBindings, ...leftovers])
+      }
+      for (const id of takeover.externallyModified ?? takeover.details?.externallyModified ?? []) {
+        const live = findEntry(this.modeLoader, id)
+        if (live !== undefined) {
+          const existing = this.externalConflicts.get(id)
+          this.externalConflicts.set(id, {
+            digest: fingerprint(live?.options?.config),
+            binding: existing?.binding ?? this.modeBindings.get(id) ?? null,
+            ...(existing?.originalDigest === undefined && takeover.details?.originalDigest === undefined
+              ? {}
+              : { originalDigest: existing?.originalDigest ?? takeover.details?.originalDigest }),
+            ...(existing?.appliedDigest === undefined && takeover.details?.appliedDigest === undefined
+              ? {}
+              : { appliedDigest: existing?.appliedDigest ?? takeover.details?.appliedDigest }),
+          })
+        }
+      }
+      const priorRetry = this.modeState.retry
+      const transient = takeover.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+        || takeover.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+        || takeover.code === 'CURATOR_TAKEOVER_UNSUPPORTED'
+      const consecutiveFailures = transient ? previousConsecutiveFailures + 1 : 0
+      const rollback = error?.details?.rollback ?? rollbackReport
+      const rollbackIncomplete = rollback === null || rollback === undefined
+        ? []
+        : [...new Set([...(rollback.skipped ?? []), ...(rollback.failed ?? [])])]
+      this.modeState = {
+        phase: 'error',
+        complete: false,
+        reason: takeover.reason,
+        error: errorMessage(takeover),
+        errorCode: takeover.code,
+        bound: [],
+        boundModes: [],
+        applied: [...this.modeBindings.keys()],
+        coverage: coverage.filter(item => this.modeBindings.has(item.entry)),
+        root,
+        legacyNativeRevisions: this.legacyNativeRevisions().items,
+        rollback,
+        rollbackIncomplete,
+        attempts: attempt,
+        consecutiveFailures,
+        lastAttemptAt: lastAt,
+        retry: {
+          attempts: Number.isSafeInteger(priorRetry?.attempts) ? priorRetry.attempts : 0,
+          consecutiveFailures,
+          lastAt: attempt > 1 ? lastAt : priorRetry?.lastAt ?? null,
+          lastResult: 'failed',
+          nextAt: null,
+        },
+        ...(takeover.details?.rootEngineResidual === true ? {
+          rootEngineResidual: true,
+          rootEngineActivationError: takeover.details.activationError ?? null,
+          rootEngineDisposeError: takeover.details.disposeError ?? null,
+        } : {}),
+      }
+      const conflict = takeover.reason === 'declaration-changed-during-takeover'
+      if (conflict) {
+        // A verification-window change is world-state dirtiness, not a
+        // transient provider failure: re-read and reconcile promptly.
+        this.modeDirty = true
+        this.modeState = {
+          ...this.modeState,
+          retry: { ...this.modeState.retry, lastResult: 'reconcile-scheduled', nextAt: null },
+        }
+      } else {
+        this.scheduleRetryIfAllowed(takeover)
+      }
+      this.health.set('modes', this.modeState)
+      this.report('takeover-failed', {
+        code: takeover.code,
+        reason: takeover.reason,
+        error: errorMessage(takeover),
+        attempts: attempt,
+        consecutiveFailures,
+        rollbackIncomplete,
+      })
+      throw takeover
+    } finally {
+      this._binding = false
+      this._ownUpdateIds.clear()
+      this._ownUpdateDepth = 0
+      this._presetBaselineDigests.clear()
+      if (!this.disposed && this.modeDirty && this.retryTimer === undefined) {
+        this.scheduleReconcile()
+      }
+    }
+  }
+
+  /** Explicit bounded retry; automatic retries only cover transient failures. */
+  async retryTakeover() {
+    this.clearTimer(this.retryTimer)
+    this.retryTimer = undefined
+    try {
+      await this.bindModes()
+      return { ok: true, modes: this.snapshot().modes }
+    } catch (error) {
+      return { ok: false, error: errorMessage(error), modes: this.snapshot().modes }
+    }
   }
 
   async teardown() {
-    if (this.bindTimer !== undefined) {
-      clearTimeout(this.bindTimer)
-      this.bindTimer = undefined
-    }
+    this.disposed = true
+    this.clearTimer(this.bindTimer)
+    this.bindTimer = undefined
+    this.clearTimer(this.retryTimer)
+    this.retryTimer = undefined
+    this.clearTimer(this.reconcileTimer)
+    this.reconcileTimer = undefined
     try {
       await this.bindPromise
     } catch {
-      // A failed bind has no applied declarations to restore.
+      // A failed bind has already rolled back, or reports its leftovers below.
     }
-    await restoreLoadedPresets(this.modeLoader, this.modeBindings, (event, fields) => {
-      try {
-        this.ctx.logger?.info?.(
-          `[context-curator] ${JSON.stringify({ event, at: new Date().toISOString(), ...fields })}`,
-        )
-      } catch {
-        // Restore diagnostics are best-effort.
+    this._restoring = true
+    this._presetBaselineDigests = this.capturePresetDigests(this.modeLoader)
+    let rollback = null
+    let unreleased = null
+    if (this.modeBindings.size > 0) {
+      rollback = await restoreLoadedPresets(
+        this.modeLoader,
+        this.modeBindings,
+        (event, fields) => this.report(event, fields),
+        {
+          onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
+          onUpdateEnd: id => this.endOwnUpdate(id),
+        },
+      )
+      if (rollback.restored.length > 0) this.modeBindings = new Map([...this.modeBindings].filter(([id]) => !rollback.restored.includes(id)))
+      // Skipped entries are still external content; retain the ownership
+      // handle so teardown diagnostics and later recovery keep their evidence.
+      unreleased = {
+        skipped: [...rollback.skipped],
+        failed: [...rollback.failed],
+        entries: [...new Set([...rollback.failed, ...rollback.skipped])],
       }
-    })
-    this.modeBindings.clear()
+      this.report('teardown', {
+        restored: rollback.restored,
+        skipped: rollback.skipped,
+        failed: rollback.failed,
+      })
+      if (unreleased.entries.length > 0) {
+        this.reportWarning('teardown-restore-incomplete', {
+          unreleased: unreleased.entries,
+          skipped: unreleased.skipped,
+          failed: unreleased.failed,
+        })
+      }
+    }
+    if (this.rootEngineFiber !== undefined) {
+      const fiber = this.rootEngineFiber
+      try {
+        await fiber.dispose?.()
+        if (this.rootEngineFiber === fiber) {
+          this.rootEngineFiber = undefined
+          this.rootEngineActive = false
+        }
+      } catch (error) {
+        this.reportWarning('root-engine-dispose-failed', { error: errorMessage(error) })
+        this.teardownResult = {
+          ok: false,
+          rollback,
+          unreleased,
+          rootEngineError: errorMessage(error),
+          rootEngineResidual: true,
+        }
+        this.modeState = {
+          ...this.modeState,
+          phase: 'degraded',
+          complete: false,
+          reason: 'root-engine-dispose-failed',
+          error: errorMessage(error),
+          errorCode: 'CURATOR_TAKEOVER_UPDATE_FAILED',
+          rootEngineResidual: true,
+          rootEngineDisposeError: errorMessage(error),
+        }
+        this.health.set('modes', this.modeState)
+        this._restoring = false
+        this._ownUpdateIds.clear()
+        this._presetBaselineDigests.clear()
+        if (error !== null && typeof error === 'object') error.teardownResult = this.teardownResult
+        throw error
+      }
+    }
+    this._restoring = false
+    this._ownUpdateIds.clear()
+    this._presetBaselineDigests.clear()
+    if (unreleased !== null && unreleased.entries.length > 0) {
+      const failed = unreleased.failed.length > 0
+      const message = `context-curator: preset teardown left ${unreleased.entries.length} unreleased ownership record(s): `
+        + `skipped=[${unreleased.skipped.join(', ')}] failed=[${unreleased.failed.join(', ')}]`
+      this.modeState = {
+        ...this.modeState,
+        phase: failed ? 'error' : 'degraded',
+        complete: false,
+        reason: failed ? 'teardown-restore-failed' : 'teardown-restore-incomplete',
+        errorCode: failed ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED' : 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE',
+        error: message,
+        rollback,
+        rollbackIncomplete: [...unreleased.entries],
+      }
+      this.health.set('modes', this.modeState)
+      this.teardownResult = { ok: false, rollback, unreleased }
+      // Both failed and skipped-only unreleased ownership are observable
+      // failures, never a resolved "success" on a log line alone.
+      const error = new TakeoverError(
+        failed ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED' : 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE',
+        failed ? 'teardown-restore-failed' : 'teardown-restore-incomplete',
+        message,
+        { rollback, unreleased },
+      )
+      error.teardownResult = this.teardownResult
+      throw error
+    }
+    this.teardownResult = { ok: true, rollback, unreleased }
     this.health.clear()
+    return this.teardownResult
   }
 }
 

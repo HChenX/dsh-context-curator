@@ -1,0 +1,121 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import Config, { mergeSettings } from '../src/runtime/settings.js'
+import { DEFAULTS, applyModelPolicy, resolveConfig } from '../src/runtime/config.js'
+import { CuratorEngine } from '../src/compaction/engine.js'
+import { resolveConfig as resolveHostConfig } from '@deepseek-ai/cordis'
+
+test('the Host Config schema rejects illegal cross-field settings before they can persist', () => {
+  assert.equal(Config.type, 'object')
+  assert.equal(Config['~standard'].vendor, 'schemastery')
+  assert.ok(Object.keys(Config.dict).includes('triggerPercent'))
+  assert.throws(() => Config({ triggerPercent: 20, targetPercent: 24 }), /targetPercent must be below triggerPercent/)
+  assert.throws(() => Config({ targetPercent: 5, retainPercent: 6 }), /retainPercent must be below targetPercent/)
+  assert.throws(() => Config({ summarizationProvider: 'p' }), /set together/)
+  assert.throws(() => Config({ summarizationModel: 'm' }), /set together/)
+  assert.throws(() => Config({ modelPolicies: [null] }), /must be an object/)
+  assert.throws(() => Config({ modelPolicies: [{
+    provider: 'p', model: 'm', triggerPercent: 60,
+  }] }), /must set all four/)
+  assert.throws(() => Config({ modelPolicies: [{
+    provider: 'p', model: 'm', summarizationProvider: 'sp',
+  }] }), /set together/)
+  const valid = Config({ triggerPercent: 60, summarizationProvider: 'sp', summarizationModel: 'sm' })
+  assert.equal(valid.triggerPercent.get(), 60)
+  assert.deepEqual(Config.simplify(valid), {
+    triggerPercent: 60,
+    summarizationProvider: 'sp',
+    summarizationModel: 'sm',
+  })
+  assert.throws(() => mergeSettings(DEFAULTS, { summarizationProvider: 'only-one' }), /set together/)
+})
+
+test('model policy snapshots are frozen as a whole, not just their nested values', () => {
+  const config = resolveConfig({
+    modelPolicies: [{
+      provider: 'p', model: 'm', triggerPercent: 60, targetPercent: 20, retainPercent: 5,
+      minShadowPercent: 8, summarizationProvider: 'sp', summarizationModel: 'sm',
+    }],
+  })
+  const effective = applyModelPolicy(config, 'p', 'm')
+  assert.equal(Object.isFrozen(effective), true)
+  assert.equal(effective.summarizationProvider, 'sp')
+})
+
+test('a root engine defers to the preset-scoped compaction owner for preset Agents', () => {
+  const owner = {
+    serializer: Symbol('curator-owner'),
+    ctx: {
+      get(name) {
+        if (name !== 'agentPresets') return undefined
+        return {
+          composedPreset(agentCtx) { return agentCtx.preset },
+          serviceFor(agent) { return agent.owner },
+        }
+      },
+    },
+  }
+  const foreign = { ctx: { preset: 'standard' }, owner: { serializer: Symbol('native') } }
+  const local = { ctx: { preset: 'standard' }, owner }
+  const rootAgent = { ctx: {}, owner: undefined }
+  assert.equal(CuratorEngine.prototype.ownsAgent.call(owner, foreign), false)
+  assert.equal(CuratorEngine.prototype.ownsAgent.call(owner, local), true)
+  assert.equal(CuratorEngine.prototype.ownsAgent.call(owner, rootAgent), true)
+  const failing = {
+    serializer: owner.serializer,
+    ctx: { get: () => ({
+      composedPreset() { return 'standard' },
+      serviceFor() { throw new Error('registry unavailable') },
+    }) },
+  }
+  assert.equal(CuratorEngine.prototype.ownsAgent.call(failing, foreign), false)
+  assert.equal(CuratorEngine.prototype.ownsAgent.call({ ctx: { get: () => undefined } }, foreign), true)
+})
+
+test('the Host standard-schema validation entry rejects illegal settings directly, without the browser', () => {
+  const standard = Config['~standard']
+  assert.equal(standard.vendor, 'schemastery')
+  for (const invalid of [
+    { triggerPercent: 20, targetPercent: 24 },
+    { targetPercent: 5, retainPercent: 6 },
+    { summarizationProvider: 'only-one' },
+    { summarizationModel: 'only-one' },
+    { modelPolicies: [null] },
+    { modelPolicies: [{ provider: 'p', model: 'm', triggerPercent: 60 }] },
+    { modelPolicies: [{
+      provider: 'p', model: 'm', summarizationProvider: 'sp',
+    }] },
+  ]) {
+    const result = standard.validate(invalid)
+    assert.equal('issues' in result, true, `${JSON.stringify(invalid)} must return validation issues`)
+    assert.throws(() => resolveHostConfig({ Config }, invalid), /invalid|below|together|object|four/i)
+    assert.throws(() => Config(invalid), /below|together|object|four/i)
+  }
+})
+
+test('Host validation accepts partial legal updates and explicit resets without materialising every default field', () => {
+  const standard = Config['~standard']
+  const triggerOnly = standard.validate({ triggerPercent: 60 })
+  assert.equal('issues' in triggerOnly, false)
+  assert.equal(triggerOnly.value.triggerPercent.get(), 60)
+  assert.equal(Config.simplify(triggerOnly.value).triggerPercent, 60)
+  const routeOnly = standard.validate({
+    summarizationProvider: 'sp', summarizationModel: 'sm',
+  })
+  assert.equal('issues' in routeOnly, false)
+  assert.equal(routeOnly.value.summarizationProvider.get(), 'sp')
+  const reset = standard.validate({ summarizationProvider: '', summarizationModel: '' })
+  assert.equal('issues' in reset, false)
+  const empty = standard.validate({})
+  assert.equal('issues' in empty, false)
+  const validPolicy = standard.validate({
+    modelPolicies: [{
+      provider: 'p', model: 'm', triggerPercent: 60, targetPercent: 20, retainPercent: 5,
+      minShadowPercent: 8, summarizationProvider: 'sp', summarizationModel: 'sm',
+    }],
+  })
+  assert.equal('issues' in validPolicy, false)
+  // resolveConfig on the parsed Host value must remain usable for a later compaction.
+  const runtime = resolveConfig(Config.simplify(validPolicy.value))
+  assert.equal(runtime.modelPolicies.length, 1)
+})

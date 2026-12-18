@@ -300,3 +300,34 @@ test('a retried manual command resolves to its committed checkpoint', async () =
   assert.deepEqual(committedForCommand(session, 'command-42'), result)
   assert.equal(committedForCommand(session, 'another-command'), null)
 })
+
+test('a replacement checkpoint records the source digest and explicitly supersedes prior checkpoints', async () => {
+  const { session, ctx } = setup()
+  const first = await compactRangeDurable({
+    ctx, session, agent: { session },
+    start: session.surface.nodes[1], end: session.surface.nodes[2],
+    summarize: async () => summary,
+    signal: new AbortController().signal,
+  })
+  const firstSummary = session.eventAt(first.summarySeq)
+  assert.equal(firstSummary.data.provenance.schemaVersion, 1)
+  assert.match(firstSummary.data.provenance.sourceDigest, /^[0-9a-f]{64}$/)
+  assert.deepEqual(firstSummary.data.provenance.supersedes, [])
+  const secondInputStart = session.surface.nodes[1]
+  const secondInputEnd = session.surface.nodes[2]
+  assert.equal(session.eventAt(secondInputStart).data.source.compactionId, first.compactionId)
+  const second = await compactRangeDurable({
+    ctx, session, agent: { session }, start: secondInputStart, end: secondInputEnd,
+    summarize: async () => ({ ...summary, summary: [{ type: 'text', text: 'replacement checkpoint' }] }),
+    signal: new AbortController().signal,
+  })
+  const secondSummary = session.eventAt(second.summarySeq)
+  assert.equal(secondSummary.data.provenance.supersedes.length, 1)
+  assert.deepEqual(secondSummary.data.provenance.supersedes[0], {
+    compactionId: first.compactionId,
+    checkpointSeq: secondInputStart,
+    summarySeq: first.summarySeq,
+  })
+  assert.deepEqual(second.provenance, secondSummary.data.provenance)
+  assert.notEqual(secondSummary.data.provenance.sourceDigest, firstSummary.data.provenance.sourceDigest)
+})

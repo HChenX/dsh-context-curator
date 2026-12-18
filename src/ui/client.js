@@ -77,10 +77,10 @@ window.__ModuleLoader__.load({
     })
 
     const EN = {
-      'summary': 'Budget factors and switches. They apply to every model and mode.',
+      'summary': 'Budget factors and switches. Defaults apply unless a per-model policy overrides them.',
       'loading': 'Reading settings…',
       'unavailable': 'This settings page is unavailable: the Host did not serve the curator-runtime namespace, or the stored values do not match the current schema. Edit the profile cordis.patch.yml directly to recover.',
-      'note': 'Changes apply immediately. Percentages use the current model window after its output reservation and a 5% safety margin.',
+      'note': 'Changes apply from the next transaction; an in-flight checkpoint keeps its snapshot. Percentages use the current model window after its output reservation and a 5% safety margin.',
       'reset': 'Reset',
       'resetField': 'Clear the {field} override',
       'resetAll': 'Reset all',
@@ -106,6 +106,7 @@ window.__ModuleLoader__.load({
       'importOptionError': 'Import failed: "{field}" is not an allowed option.',
       'importPoliciesError': 'Import failed: "modelPolicies" must be an array of valid route policies with complete factor sets and paired summary routes.',
       'importFileError': 'Could not read the selected file.',
+      'atomicUnavailable': 'This Host does not support atomic multi-field saves. The change was not written.',
       'writeFailed': 'Could not save “{field}”: {reason}',
       'rejected': 'the Host rejected this value; check the allowed range',
       'outOfRange': 'Enter a whole number between {min} and {max}',
@@ -136,10 +137,10 @@ window.__ModuleLoader__.load({
     }
 
     const ZH = {
-      'summary': '预算比例和开关。对所有模型和各模式生效。',
+      'summary': '预算比例和开关。默认值生效，除非被按模型策略覆盖。',
       'loading': '正在读取设置…',
       'unavailable': '该设置页暂时不可用：Host 没有提供 curator-runtime 命名空间，或已存的值不符合当前 schema；可直接编辑 profile 的 cordis.patch.yml 修正。',
-      'note': '修改即时生效。百分比按当前模型窗口计算，先扣除输出预留和 5% 安全余量。',
+      'note': '修改从下一次事务起生效；进行中的压缩继续使用开始时的快照。百分比按当前模型窗口计算，先扣除输出预留和 5% 安全余量。',
       'reset': '重置',
       'resetField': '清除「{field}」的覆盖值',
       'resetAll': '重置全部',
@@ -164,6 +165,7 @@ window.__ModuleLoader__.load({
       'importIntegerError': '导入失败：「{field}」必须是整数。',
       'importOptionError': '导入失败：「{field}」不是允许的选项。',
       'importFileError': '无法读取所选文件。',
+      'atomicUnavailable': '当前 Host 不支持多字段原子保存，本次修改未写入。',
       'writeFailed': '「{field}」没有保存：{reason}',
       'rejected': 'Host 拒绝了这次修改；请检查允许范围',
       'outOfRange': '请输入 {min} 到 {max} 之间的整数',
@@ -683,18 +685,11 @@ window.__ModuleLoader__.load({
             setImportMessage({ kind: 'success', text: successText })
             return true
           }
-          for (const action of actions) {
-            currentAction = action
-            const accepted = action.op === 'unset'
-              ? await form.unset(action.field)
-              : await form.set(action.field, action.value)
-            if (!accepted) {
-              setImportMessage({ kind: 'error', text: t('writeFailed', { field: labelFor(action.field), reason: t('rejected') }) })
-              return false
-            }
-          }
-          setImportMessage({ kind: 'success', text: successText })
-          return true
+          // A sequence of single-field writes can leave a half-paired route or
+          // partial import after a failure. Never claim atomicity without the
+          // Host's multi-operation mutate API.
+          setImportMessage({ kind: 'error', text: t('atomicUnavailable') })
+          return false
         } catch (error) {
           const field = currentAction?.field
           const message = t('writeFailed', {

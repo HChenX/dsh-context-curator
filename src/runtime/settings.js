@@ -5,7 +5,7 @@ import { DEFAULTS, mergeSettings } from './config.js'
 
 export { mergeSettings }
 
-export const Config = z.object({
+const baseConfig = z.object({
   triggerPercent: z.number().step(1).min(1).max(100).default(DEFAULTS.triggerPercent)
     .description('Start a checkpoint after this percentage of the working budget.').volatile(),
   targetPercent: z.number().step(1).min(1).max(100).default(DEFAULTS.targetPercent)
@@ -25,6 +25,66 @@ export const Config = z.object({
   summarizationProvider: z.string().default(DEFAULTS.summarizationProvider).volatile(),
   summarizationModel: z.string().default(DEFAULTS.summarizationModel).volatile(),
   modelPolicies: z.array(z.any()).default(DEFAULTS.modelPolicies).volatile(),
+})
+
+function plainParsed(parsed) {
+  const plain = {}
+  for (const [key, value] of Object.entries(parsed ?? {})) {
+    plain[key] = value !== null && typeof value === 'object' && typeof value.get === 'function'
+      ? value.get()
+      : value
+  }
+  return plain
+}
+
+function validateCrossFields(parsed) {
+  // Throws a descriptive Error on invalid relations, pairing or policies.
+  mergeSettings(DEFAULTS, plainParsed(parsed))
+  return parsed
+}
+
+const standardSchema = (() => {
+  const standard = baseConfig['~standard']
+  return {
+    version: standard.version,
+    vendor: standard.vendor,
+    validate(value) {
+      const result = standard.validate(value)
+      if ('issues' in result) return result
+      try {
+        validateCrossFields(result.value)
+        return result
+      } catch (error) {
+        return {
+          issues: [{
+            path: [],
+            message: error instanceof Error ? error.message : String(error),
+          }],
+        }
+      }
+    },
+  }
+})()
+
+/**
+ * Host configEditor/settings validate with this schema before persisting. A
+ * plain object schema only checks fields one at a time, which would allow an
+ * invalid budget relationship or a half pair of summary route fields to be
+ * written and make every later compaction fail. The proxy keeps the exact
+ * object metadata/volatile paths for Loader and config forms, while every full
+ * candidate is also checked against the same cross-field invariants the
+ * runtime uses on read. Cordis calls Config["~standard"].validate(...), not
+ * Config(...), so both entry points enforce the same invariants.
+ */
+export const Config = new Proxy(baseConfig, {
+  get(target, property, receiver) {
+    if (property === '~standard') return standardSchema
+    return Reflect.get(target, property, receiver)
+  },
+  apply(target, thisArg, args) {
+    const parsed = Reflect.apply(target, thisArg, args)
+    return validateCrossFields(parsed)
+  },
 })
 
 export default Config

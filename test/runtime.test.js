@@ -2,6 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { CuratorRuntime } from '../src/runtime/runtime.js'
+import {
+  BASIC_ENGINE,
+  CURATOR_ENGINE,
+  IMAGE_ENGINE,
+  PRUNER_ENGINE,
+} from '../src/runtime/mode-binding.js'
 
 function root() {
   const logs = []
@@ -10,12 +16,113 @@ function root() {
   return { ctx, logs }
 }
 
+function presetConfig(id) {
+  return {
+    id,
+    name: id,
+    plugins: [{
+      id: 'compaction',
+      name: 'cordis:group',
+      group: true,
+      isolate: { compaction: true, toolResultPruner: true },
+      config: [
+        { id: 'compaction-basic', name: BASIC_ENGINE },
+        { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+        { id: 'tool-result-pruner', name: PRUNER_ENGINE },
+        { id: 'image-offload', name: IMAGE_ENGINE },
+      ],
+    }],
+  }
+}
+
+function rootEntry(id, name, extra = {}) {
+  return {
+    options: { id, name, disabled: false },
+    fiber: { state: 2 },
+    disabled: false,
+    ...extra,
+  }
+}
+
+function hostFixture({ presets = ['standard'], compositions = null, updateHook, registry = true } = {}) {
+  const store = {
+    'compaction-basic': { ...rootEntry('compaction-basic', BASIC_ENGINE), disabled: true, options: { id: 'compaction-basic', name: BASIC_ENGINE, disabled: true }, fiber: { state: 1 } },
+  }
+  for (const preset of presets) {
+    const entry = {
+      options: { id: `preset-${preset}`, name: '@deepseek-ai/dsh-agent-preset', config: presetConfig(preset) },
+    }
+    store[entry.options.id] = entry
+  }
+  let updates = 0
+  const loader = {
+    store,
+    entries: () => Object.values(store),
+    async await() {},
+    async update(id, options) {
+      updates += 1
+      const entry = store[id]
+        ?? Object.values(store).find(item => item.id === id || item.options?.id === id)
+      if (updateHook) await updateHook({ entry, options, updates, loader })
+      entry.options.config = options.config
+      if (registry && compositions !== null
+        && entry.options.name === '@deepseek-ai/dsh-agent-preset') {
+        compositions.push({
+          id: entry.options.config.id,
+          modules: [{ moduleName: CURATOR_ENGINE, useHostBase: false }],
+          leakedServices: [],
+        })
+      }
+    },
+  }
+  if (registry) {
+    const registryService = {
+      async list() {
+        return Object.values(loader.store)
+          .filter(entry => entry.options.name === '@deepseek-ai/dsh-agent-preset')
+          .map(entry => ({ id: entry.options.config.id }))
+      },
+      inspectCompositions() {
+        return compositions ?? []
+      },
+    }
+    // Attach through a getter used by a per-instance Context below.
+    loader.registryService = registryService
+  }
+  return { loader, store, compositions: compositions ?? [], getUpdates: () => updates }
+}
+
+function runtimeWith(fixture, { registry = true } = {}) {
+  const { ctx } = root()
+  ctx.provide('loader', fixture.loader)
+  if (registry && fixture.loader.registryService) ctx.provide('agentPresets', fixture.loader.registryService)
+  const runtime = new CuratorRuntime(ctx, {})
+  runtime.modeLoader = fixture.loader
+  runtime.capabilities = runtime.probeCapabilities()
+  return { runtime, ctx }
+}
+
+async function initializedRuntime(fixture, { registry = true } = {}) {
+  const { ctx, logs } = root()
+  if (ctx.logger !== undefined && typeof ctx.logger.warn === 'function') {
+    ctx.logger.warn = (...args) => { logs.push(args.map(String).join(' ')) }
+  }
+  ctx.provide('loader', fixture.loader)
+  if (registry && fixture.loader.registryService) ctx.provide('agentPresets', fixture.loader.registryService)
+  const runtime = new CuratorRuntime(ctx, {})
+  await runtime[Service.init]()
+  runtime.clearTimer(runtime.bindTimer)
+  runtime.bindTimer = undefined
+  return { runtime, ctx, logs }
+}
+
 test('the runtime reflects live settings and exposes a detached health view', async () => {
   const { ctx } = root()
   const runtime = new CuratorRuntime(ctx, {})
   runtime.health.set('scope', { owner: 'curator' })
   const view = runtime.snapshot()
-  assert.deepEqual(view, { scope: { owner: 'curator' } })
+  assert.deepEqual(view.scope, { owner: 'curator' })
+  assert.equal(view.modes.phase, 'waiting')
   view.scope.owner = 'changed'
   assert.equal(runtime.health.get('scope').owner, 'curator')
   assert.equal(runtime.currentConfig().memory.enabled, true)
@@ -37,22 +144,14 @@ test('invalid paired summary routes are rejected instead of silently changing th
 
 test('enabling the runtime automatically binds loaded presets without deadlocking init', async () => {
   const { ctx } = root()
-  const original = {
-    id: 'standard',
-    plugins: [{
-      id: 'compaction',
-      name: 'cordis:group',
-      group: true,
-      config: [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' }],
-    }],
-  }
-  const entry = { options: { id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: original } }
+  const fixture = hostFixture({ compositions: [], registry: false })
+  const entry = fixture.store['preset-standard']
+  const original = entry.options.config
   let releaseLoader
   const loaderReady = new Promise(resolve => { releaseLoader = resolve })
   const loader = {
-    store: { 'preset-standard': entry },
+    ...fixture.loader,
     await() { return loaderReady },
-    async update(_id, options) { entry.options.config = options.config },
   }
   ctx.provide('loader', loader)
   const runtime = new CuratorRuntime(ctx, {})
@@ -62,10 +161,656 @@ test('enabling the runtime automatically binds loaded presets without deadlockin
   ])
   assert.equal(entry.options.config, original)
   releaseLoader()
-  await new Promise(resolve => setTimeout(resolve, 10))
-  await runtime.bindPromise
-  assert.equal(entry.options.config.plugins[0].config[0].name, '@hchenx/dsh-context-curator/engine')
-  assert.deepEqual(runtime.health.get('modes'), { bound: ['preset-standard'] })
+  await new Promise(resolve => setTimeout(resolve, 80))
+  if (runtime.bindPromise !== undefined) await runtime.bindPromise
+  assert.equal(entry.options.config.plugins[0].config[0].name, CURATOR_ENGINE)
+  const modes = runtime.health.get('modes')
+  assert.deepEqual(modes.bound, ['preset-standard'])
+  assert.equal(modes.complete, false)
+  assert.equal(modes.reason, 'revision-inventory-unavailable')
   await runtime.teardown()
   assert.equal(entry.options.config, original)
 })
+
+test('a complete takeover verifies the new revision and reports all bound modes', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const { runtime } = runtimeWith(fixture)
+  await runtime.bindModes()
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.complete, true)
+  assert.equal(modes.phase, 'complete')
+  assert.equal(modes.applied.length, 1)
+  assert.deepEqual(modes.boundModes, [{ entry: 'preset-standard', preset: 'standard', state: 'curator' }])
+  assert.equal(modes.root.ok, true)
+  assert.equal(modes.capabilities.loader.update, true)
+  assert.equal(modes.capabilities.agentPresets.revisionInventory, true)
+  assert.equal(modes.capabilities.exactWireTokens, false)
+  assert.equal(modes.capabilities.hostFencing, false)
+  // The health view contains metadata only, no preset plugin content.
+  assert.equal(JSON.stringify(modes).includes('dsh-persona'), false)
+  await runtime.teardown()
+  assert.equal(runtime.modeBindings.size, 0)
+})
+
+test('an incompatible preset rejects the whole takeover before any write', async () => {
+  const fixture = hostFixture({ presets: ['standard', 'custom'], compositions: [] })
+  fixture.store['preset-custom'].options.config.plugins[0].config.push({
+    id: 'third-party', name: '@third-party/compaction',
+  })
+  const good = fixture.store['preset-standard'].options.config
+  const bad = fixture.store['preset-custom'].options.config
+  const { runtime } = runtimeWith(fixture)
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_INCOMPATIBLE' && error.reason === 'unexpected-compaction-row'
+  ))
+  assert.equal(fixture.getUpdates(), 0)
+  assert.equal(fixture.store['preset-standard'].options.config, good)
+  assert.equal(fixture.store['preset-custom'].options.config, bad)
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'error')
+  assert.equal(modes.complete, false)
+  assert.equal(modes.reason, 'unexpected-compaction-row')
+  assert.deepEqual(modes.bound, [])
+  assert.equal(modes.retry.lastResult, 'not-scheduled')
+  assert.equal(modes.applied.length, 0)
+  await runtime.teardown()
+})
+
+test('an active root native provider or global Curator row fails before preset edits', async () => {
+  for (const mutate of [
+    fixture => { fixture.store['compaction-basic'].disabled = false },
+    fixture => { fixture.store.extra = rootEntry('extra', CURATOR_ENGINE) },
+  ]) {
+    const fixture = hostFixture({ compositions: [] })
+    const entry = fixture.store['preset-standard']
+    const original = entry.options.config
+    mutate(fixture)
+    const { runtime } = runtimeWith(fixture)
+    await assert.rejects(() => runtime.bindModes(), error => error.code === 'CURATOR_TAKEOVER_INCOMPATIBLE')
+    assert.equal(fixture.getUpdates(), 0)
+    assert.equal(entry.options.config, original)
+    assert.equal(runtime.snapshot().modes.root.ok, false)
+    await runtime.teardown()
+  }
+})
+
+test('retained native revisions are reported as degraded, never as complete ownership', async () => {
+  const compositions = [{
+    id: 'standard',
+    modules: [{ moduleName: BASIC_ENGINE, useHostBase: false }],
+    leakedServices: [],
+  }]
+  const fixture = hostFixture({ compositions })
+  const { runtime } = runtimeWith(fixture)
+  await runtime.bindModes()
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'degraded')
+  assert.equal(modes.complete, false)
+  assert.equal(modes.reason, 'retained-legacy-revisions')
+  assert.deepEqual(modes.legacyNativeRevisions, [{ preset: 'standard', nativeModules: [BASIC_ENGINE] }])
+  assert.deepEqual(modes.bound, ['preset-standard'])
+  await runtime.teardown()
+})
+
+test('a revision that is broken or still contains native components rolls back', async () => {
+  for (const afterModule of [PRUNER_ENGINE, null]) {
+    const fixture = hostFixture({ compositions: [] })
+    const entry = fixture.store['preset-standard']
+    const original = entry.options.config
+    fixture.loader.update = async (id, options) => {
+      entry.options.config = options.config
+      if (afterModule !== null) {
+        fixture.compositions.push({
+          id: 'standard', modules: [{ moduleName: CURATOR_ENGINE }, { moduleName: afterModule }], leakedServices: [],
+        })
+      }
+    }
+    const { runtime } = runtimeWith(fixture)
+    await assert.rejects(() => runtime.bindModes(), error => error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED')
+    assert.equal(entry.options.config, original)
+    assert.equal(runtime.modeBindings.size, 0)
+    assert.equal(runtime.snapshot().modes.phase, 'error')
+    await runtime.teardown()
+  }
+})
+
+test('a later third-party edit invalidates health and is never overwritten by teardown', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const entry = fixture.store['preset-standard']
+  const { runtime } = runtimeWith(fixture)
+  await runtime.bindModes()
+  assert.equal(runtime.snapshot().modes.complete, true)
+  const thirdParty = presetConfig('standard')
+  entry.options.config = thirdParty
+  const view = runtime.snapshot().modes
+  assert.equal(view.phase, 'degraded')
+  assert.equal(view.complete, false)
+  assert.equal(view.reason, 'binding-modified-externally')
+  assert.deepEqual(view.lostBindings, ['preset-standard'])
+  await assert.rejects(() => runtime.teardown(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE'
+      && error.reason === 'teardown-restore-incomplete'
+      && error.teardownResult?.ok === false
+      && error.teardownResult.unreleased.skipped.includes('preset-standard')
+  ))
+  assert.equal(entry.options.config, thirdParty)
+  const afterTeardown = runtime.snapshot().modes
+  assert.equal(afterTeardown.phase, 'degraded')
+  assert.equal(afterTeardown.reason, 'teardown-restore-incomplete')
+  assert.equal(afterTeardown.errorCode, 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE')
+  assert.deepEqual(afterTeardown.rollbackIncomplete, ['preset-standard'])
+})
+
+test('a rolled-back transient failure records attempts and an explicit retry succeeds', async () => {
+  let failures = 1
+  const fixture = hostFixture({
+    compositions: [],
+    updateHook: async ({ entry }) => {
+      if (failures > 0 && entry.options.id === 'preset-standard') {
+        failures -= 1
+        throw new Error('injected transient failure')
+      }
+    },
+  })
+  const { runtime } = runtimeWith(fixture)
+  await assert.rejects(() => runtime.bindModes(), error => error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED')
+  const failed = runtime.snapshot().modes
+  assert.equal(failed.phase, 'error')
+  assert.equal(failed.attempts, 1)
+  assert.equal(failed.retry.lastResult, 'scheduled')
+  assert.ok(failed.retry.nextAt)
+  const retried = await runtime.retryTakeover()
+  assert.equal(retried.ok, true)
+  assert.equal(retried.modes.complete, true)
+  assert.equal(retried.modes.attempts, 2)
+  assert.equal(retried.modes.retry.lastResult, 'succeeded')
+  assert.equal(retried.modes.retry.nextAt, null)
+  await runtime.teardown()
+})
+
+test('a preset loaded while binding is marked dirty and reconciled after the takeover settles', async () => {
+  let ctxRef
+  let emitted = false
+  const fixture = hostFixture({
+    compositions: [],
+    updateHook: async ({ entry, loader }) => {
+      if (entry.options.id !== 'preset-standard' || emitted) return
+      emitted = true
+      const late = {
+        options: {
+          id: 'preset-late',
+          name: '@deepseek-ai/dsh-agent-preset',
+          config: presetConfig('late'),
+        },
+      }
+      loader.store['preset-late'] = late
+      ctxRef.emit('loader/entry-init', late)
+    },
+  })
+  const { runtime, ctx } = runtimeWith(fixture)
+  ctxRef = ctx
+  await runtime[Service.init]()
+  runtime.clearTimer(runtime.bindTimer)
+  runtime.bindTimer = undefined
+  await runtime.bindModes()
+  assert.equal(runtime.modeDirty, true, 'the loader event received while binding is not dropped')
+  const deadline = Date.now() + 1500
+  while (Date.now() < deadline) {
+    const group = fixture.store['preset-late']?.options?.config?.plugins?.[0]?.config
+    if (group?.find?.(row => row.id === 'curator-compaction')?.name === CURATOR_ENGINE) break
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  const lateGroup = fixture.store['preset-late'].options.config.plugins[0].config
+  assert.equal(lateGroup.find(row => row.id === 'curator-compaction').name, CURATOR_ENGINE)
+  assert.equal(runtime.modeDirty, false)
+  await runtime.teardown()
+})
+
+test('root fallback disposal failure keeps the handle and root degraded, never reports success', async () => {
+  const fixture = hostFixture({ presets: [], compositions: [], registry: false })
+  const { runtime } = runtimeWith(fixture, { registry: false })
+  let disposeShouldFail = true
+  const fiber = Promise.resolve()
+  fiber.dispose = async () => {
+    if (disposeShouldFail) throw new Error('injected root dispose failure')
+  }
+  runtime.ctx.plugin = () => fiber
+  await runtime.ensureRootEngine(false)
+  assert.equal(runtime.rootEngineActive, true)
+  const late = {
+    options: {
+      id: 'preset-late',
+      name: '@deepseek-ai/dsh-agent-preset',
+      config: presetConfig('late'),
+    },
+  }
+  fixture.store['preset-late'] = late
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+      && error.reason === 'root-engine-dispose-failed'
+  ))
+  assert.equal(runtime.rootEngineFiber, fiber, 'failed dispose must retain the root handle')
+  assert.equal(runtime.rootEngineActive, true)
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'error')
+  assert.equal(modes.reason, 'root-engine-dispose-failed')
+  assert.equal(modes.complete, false)
+  assert.equal(modes.root.ok, false)
+  disposeShouldFail = false
+  await runtime.teardown()
+})
+
+test('root-only profiles complete without requiring preset revision inventory', async () => {
+  const fixture = hostFixture({ presets: [], compositions: [], registry: false })
+  const { runtime } = runtimeWith(fixture, { registry: false })
+  const fiber = Promise.resolve()
+  fiber.dispose = async () => {}
+  runtime.ctx.plugin = () => fiber
+  await runtime.bindModes()
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'complete')
+  assert.equal(modes.complete, true)
+  assert.equal(modes.reason, null)
+  assert.equal(modes.rootMode, 'root')
+  assert.equal(modes.root.ok, true)
+  assert.equal(modes.rootEngineActive, true)
+  await runtime.teardown()
+})
+
+test('own loader events during persistent failure do not bypass the retry backoff', async () => {
+  let ctxRef
+  let alwaysFail = true
+  const fixture = hostFixture({
+    compositions: [],
+    updateHook: async ({ entry, options }) => {
+      entry.options.config = options.config
+      ctxRef.emit('loader/partial-dispose', entry)
+      ctxRef.emit('loader/entry-init', entry)
+      if (alwaysFail && entry.options.id === 'preset-standard') {
+        throw new Error('persistent transient preset failure')
+      }
+    },
+  })
+  const { runtime, ctx } = await initializedRuntime(fixture)
+  ctxRef = ctx
+  await assert.rejects(() => runtime.bindModes(),
+    error => error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED')
+  const updatesAfterFailure = fixture.getUpdates()
+  assert.equal(updatesAfterFailure, 2, 'one apply and one failed rollback')
+  const failed = runtime.snapshot().modes
+  assert.equal(failed.attempts, 1)
+  assert.equal(failed.consecutiveFailures, 1)
+  assert.equal(failed.retry.attempts, 1)
+  assert.equal(failed.retry.lastResult, 'scheduled')
+  assert.ok(Date.parse(failed.retry.nextAt) - Date.now() > 1_000)
+  assert.equal(runtime.modeDirty, false, 'own update events are not external dirtiness')
+  await new Promise(resolve => setTimeout(resolve, 250))
+  assert.equal(fixture.getUpdates(), updatesAfterFailure,
+    'no automatic update may run inside the first backoff window')
+  assert.notEqual(runtime.retryTimer, undefined)
+  alwaysFail = false
+  await assert.rejects(() => runtime.teardown(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE'
+      && error.reason === 'teardown-restore-incomplete'
+  ))
+})
+
+test('successful rebindings reset the consecutive failure budget', async () => {
+  let ctxRef
+  let failId = null
+  let failedOnce = false
+  const fixture = hostFixture({
+    compositions: [],
+    updateHook: async ({ entry, options }) => {
+      entry.options.config = options.config
+      ctxRef.emit('loader/partial-dispose', entry)
+      ctxRef.emit('loader/entry-init', entry)
+      if (entry.options.id === failId && !failedOnce) {
+        failedOnce = true
+        throw new Error('first future failure')
+      }
+    },
+  })
+  const { runtime, ctx } = await initializedRuntime(fixture)
+  ctxRef = ctx
+  await runtime.bindModes()
+  assert.equal(runtime.snapshot().modes.consecutiveFailures, 0)
+  for (const id of ['preset-second', 'preset-third']) {
+    fixture.store[id] = {
+      options: {
+        id,
+        name: '@deepseek-ai/dsh-agent-preset',
+        config: presetConfig(id.replace(/^preset-/, '')),
+      },
+    }
+    await runtime.bindModes()
+    const modes = runtime.snapshot().modes
+    assert.equal(modes.complete, true)
+    assert.equal(modes.consecutiveFailures, 0)
+  }
+  assert.equal(runtime.snapshot().modes.attempts, 3)
+  failId = 'preset-failure'
+  fixture.store[failId] = {
+    options: {
+      id: failId,
+      name: '@deepseek-ai/dsh-agent-preset',
+      config: presetConfig('failure'),
+    },
+  }
+  await assert.rejects(() => runtime.bindModes(),
+    error => error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED')
+  const failed = runtime.snapshot().modes
+  assert.equal(failed.attempts, 4, 'lifecycle attempts keep counting')
+  assert.equal(failed.consecutiveFailures, 1, 'a new failure streak starts at one')
+  assert.equal(failed.retry.attempts, 1)
+  assert.equal(failed.retry.lastResult, 'scheduled')
+  assert.ok(Date.parse(failed.retry.nextAt) - Date.now() > 1_000,
+    'the first failure after successful rebindings gets the full first delay')
+  const updatesAfterFailure = fixture.getUpdates()
+  await new Promise(resolve => setTimeout(resolve, 250))
+  assert.equal(fixture.getUpdates(), updatesAfterFailure)
+  failId = null
+  await runtime.teardown()
+})
+
+test('runtime exposes skipped rollback ownership in the error and health', async () => {
+  const thirdParty = presetConfig('first')
+  thirdParty.plugins[0].name = '@third-party/persona'
+  let failed = false
+  const fixture = hostFixture({
+    compositions: [],
+    presets: ['first', 'second'],
+    updateHook: async ({ entry, options }) => {
+      entry.options.config = options.config
+      if (entry.options.id !== 'preset-second' || failed) return
+      failed = true
+      fixture.store['preset-first'].options.config = thirdParty
+      throw new Error('injected failure after first ownership changed externally')
+    },
+  })
+  const { runtime } = await initializedRuntime(fixture)
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+      && error.reason === 'rollback-incomplete'
+      && error.leftovers instanceof Map && error.leftovers.has('preset-first')
+      && error.details.rollback.skipped.includes('preset-first')
+  ))
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'error')
+  assert.ok(modes.rollback.skipped.includes('preset-first'))
+  assert.deepEqual(modes.rollbackIncomplete, ['preset-first'])
+  assert.ok(modes.applied.includes('preset-first'))
+  await assert.rejects(() => runtime.teardown(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE'
+      && error.reason === 'teardown-restore-incomplete'
+      && error.teardownResult?.unreleased?.skipped?.includes('preset-first')
+  ))
+})
+
+test('teardown restore failure is logged, retained in health and returned as an error', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const { runtime, logs } = await initializedRuntime(fixture)
+  await runtime.bindModes()
+  const entry = fixture.store['preset-standard']
+  const applied = entry.options.config
+  fixture.loader.update = async () => {
+    throw new Error('injected teardown restore failure')
+  }
+  await assert.rejects(() => runtime.teardown(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+      && error.reason === 'teardown-restore-failed'
+      && error.details.rollback.failed.includes('preset-standard')
+  ))
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'error')
+  assert.equal(modes.reason, 'teardown-restore-failed')
+  assert.deepEqual(modes.rollback.failed, ['preset-standard'])
+  assert.ok(modes.rollbackIncomplete.includes('preset-standard'))
+  assert.equal(runtime.modeBindings.has('preset-standard'), true)
+  assert.equal(entry.options.config, applied)
+  assert.equal(runtime.teardownResult.ok, false)
+  assert.ok(logs.some(line => /teardown-restore-incomplete/.test(line)),
+    'host logger receives an explicit unreleased-ownership warning')
+})
+
+test('loader events for the runtime own include-nested preset use the same entryKey and do not cause an extra reconcile', async () => {
+  let ctxRef
+  const fixture = hostFixture({
+    compositions: [],
+    updateHook: async ({ entry }) => {
+      // Real include presets expose ids like include:preset-standard while
+      // options.id is just preset-standard. Both beginOwnUpdate and
+      // noteLoaderEvent must use the loader entryKey.
+      ctxRef.emit('loader/partial-dispose', entry)
+      ctxRef.emit('loader/entry-init', entry)
+    },
+  })
+  fixture.store['preset-standard'].id = 'include:preset-standard'
+  const { runtime, ctx } = await initializedRuntime(fixture)
+  ctxRef = ctx
+  await runtime.bindModes()
+  assert.equal(runtime.snapshot().modes.attempts, 1)
+  assert.equal(runtime.modeDirty, false)
+  assert.equal(runtime.reconcileTimer, undefined)
+  await new Promise(resolve => setTimeout(resolve, 130))
+  assert.equal(runtime.snapshot().modes.attempts, 1,
+    'own include-nested update events must not schedule a second reconcile')
+  assert.equal(fixture.getUpdates(), 1)
+  assert.equal(runtime.modeDirty, false)
+  await runtime.teardown()
+})
+
+test('a third-party change to the same preset during verification is marked dirty, reconciled and never overwritten', async () => {
+  let ctxRef
+  const fixture = hostFixture({ compositions: [] })
+  const entry = fixture.store['preset-standard']
+  entry.id = 'include:preset-standard'
+  const thirdParty = presetConfig('standard')
+  thirdParty.plugins.push({ id: 'third-party-note', name: '@third-party/note' })
+  let modified = false
+  const originalList = fixture.loader.registryService.list
+  fixture.loader.registryService.list = async () => {
+    if (!modified) {
+      modified = true
+      // During verification (after our update landed, before verification
+      // resolves), a third party rewrites the same preset declaration and the
+      // loader emits its own update events.
+      entry.options.config = thirdParty
+      ctxRef.emit('loader/partial-dispose', entry)
+      ctxRef.emit('loader/entry-init', entry)
+    }
+    return originalList()
+  }
+  const { runtime, ctx } = await initializedRuntime(fixture)
+  ctxRef = ctx
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+      && error.reason === 'declaration-changed-during-takeover'
+  ))
+  assert.equal(entry.options.config, thirdParty,
+    'the external change during verification is preserved')
+  assert.equal(runtime.modeDirty, true, 'the third-party event is not swallowed by the own-update id set')
+  const deadline = Date.now() + 1_000
+  while (Date.now() < deadline && runtime.snapshot().modes.attempts < 2) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const modes = runtime.snapshot().modes
+  assert.ok(modes.attempts >= 2, 'a subsequent automatic reconciliation runs after the dirty window')
+  assert.equal(entry.options.config, thirdParty, 'reconciliation does not overwrite third-party content')
+  assert.equal(fixture.getUpdates(), 1, 'the already-owned preset is not updated again')
+  assert.equal(runtime.modeDirty, false)
+  assert.equal(modes.phase, 'error')
+  assert.equal(modes.reason, 'binding-modified-externally')
+  assert.equal(modes.errorCode, 'CURATOR_TAKEOVER_INCOMPATIBLE')
+  assert.ok(modes.lostBindings.includes('include:preset-standard'))
+  await runtime.teardown()
+})
+
+test('initial root engine activation failure retains a failed-dispose handle in health and can release it on retry', async () => {
+  const fixture = hostFixture({ presets: [], compositions: [], registry: false })
+  const { runtime, ctx } = runtimeWith(fixture, { registry: false })
+  let disposeShouldFail = true
+  let disposeCalls = 0
+  const failedFiber = Promise.reject(new Error('injected root activation failure'))
+  failedFiber.catch(() => {})
+  failedFiber.dispose = async () => {
+    disposeCalls += 1
+    if (disposeShouldFail) throw new Error('injected root dispose failure')
+  }
+  let pluginCalls = 0
+  const secondFiber = Promise.resolve()
+  secondFiber.dispose = async () => { disposeCalls += 1 }
+  ctx.plugin = () => {
+    pluginCalls += 1
+    return pluginCalls === 1 ? failedFiber : secondFiber
+  }
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+      && /injected root activation failure/.test(error.message)
+      && /injected root dispose failure/.test(error.message)
+      && error.details?.rootEngineResidual === true
+  ))
+  assert.equal(runtime.rootEngineFiber, failedFiber,
+    'the residual handle is retained until dispose succeeds')
+  assert.equal(runtime.rootEngineActive, false)
+  const failed = runtime.snapshot().modes
+  assert.equal(failed.phase, 'error')
+  assert.equal(failed.complete, false)
+  assert.equal(failed.rootEngineResidual, true)
+  assert.match(failed.rootEngineActivationError, /injected root activation failure/)
+  assert.match(failed.rootEngineDisposeError, /injected root dispose failure/)
+  disposeShouldFail = false
+  await runtime.bindModes()
+  assert.equal(disposeCalls, 2, 'the retained handle was retried and released before mounting again')
+  assert.equal(runtime.rootEngineFiber, secondFiber)
+  assert.equal(runtime.rootEngineActive, true)
+  assert.equal(runtime.snapshot().modes.complete, true)
+  await runtime.teardown()
+})
+
+test('teardown with only skipped unreleased ownership rejects and leaves host-visible incomplete state', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const { runtime } = await initializedRuntime(fixture)
+  await runtime.bindModes()
+  const entry = fixture.store['preset-standard']
+  const thirdParty = presetConfig('standard')
+  thirdParty.plugins.push({ id: 'external-note', name: '@third-party/note' })
+  entry.options.config = thirdParty
+  await assert.rejects(() => runtime.teardown(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE'
+      && error.reason === 'teardown-restore-incomplete'
+      && error.teardownResult?.unreleased?.failed?.length === 0
+      && error.teardownResult.unreleased.skipped.includes('preset-standard')
+  ))
+  assert.equal(entry.options.config, thirdParty, 'third-party content remains untouched')
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'degraded')
+  assert.equal(modes.reason, 'teardown-restore-incomplete')
+  assert.equal(modes.complete, false)
+  assert.equal(modes.errorCode, 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE')
+  assert.deepEqual(modes.rollbackIncomplete, ['preset-standard'])
+})
+
+test('an external sibling edit during another preset update reports a conflict and keeps both ownership handles', async () => {
+  let ctxRef
+  let firstEntry
+  let triggered = false
+  const thirdParty = presetConfig('first')
+  thirdParty.plugins.push({ id: 'third-party-note', name: '@third-party/note' })
+  const fixture = hostFixture({
+    compositions: [],
+    presets: ['first'],
+    updateHook: async ({ entry }) => {
+      if (entry.options.id !== 'preset-second' || triggered) return
+      triggered = true
+      firstEntry.options.config = thirdParty
+      ctxRef.emit('loader/partial-dispose', firstEntry)
+      ctxRef.emit('loader/entry-init', firstEntry)
+    },
+  })
+  firstEntry = fixture.store['preset-first']
+  firstEntry.id = 'include:preset-first'
+  const { runtime, ctx } = await initializedRuntime(fixture)
+  ctxRef = ctx
+  await runtime.bindModes()
+  assert.equal(runtime.snapshot().modes.complete, true)
+  const secondOriginal = presetConfig('second')
+  const secondEntry = {
+    id: 'include:preset-second',
+    options: {
+      id: 'preset-second',
+      name: '@deepseek-ai/dsh-agent-preset',
+      config: secondOriginal,
+    },
+  }
+  fixture.store['preset-second'] = secondEntry
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_INCOMPATIBLE'
+      && error.reason === 'binding-modified-externally'
+      && error.details?.lost?.includes('include:preset-first')
+  ))
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.complete, false)
+  assert.equal(modes.phase, 'error')
+  assert.equal(modes.reason, 'binding-modified-externally')
+  assert.ok(modes.lostBindings.includes('include:preset-first'))
+  assert.equal(runtime.modeBindings.has('include:preset-first'), true,
+    'the existing P1 handle is not dropped from ownership/recovery state')
+  assert.equal(runtime.modeBindings.has('include:preset-second'), true,
+    'the successful P2 update is still tracked')
+  assert.equal(firstEntry.options.config, thirdParty, 'third-party content is preserved')
+  assert.equal(secondEntry.options.config.plugins[0].config[0].name, CURATOR_ENGINE)
+  await assert.rejects(() => runtime.teardown(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE'
+      && error.teardownResult?.unreleased?.skipped?.includes('include:preset-first')
+  ))
+  assert.equal(firstEntry.options.config, thirdParty)
+  assert.deepEqual(secondEntry.options.config, secondOriginal)
+  assert.equal(runtime.modeBindings.has('include:preset-first'), true)
+  assert.equal(runtime.modeBindings.has('include:preset-second'), false)
+  const after = runtime.snapshot().modes
+  assert.equal(after.phase, 'degraded')
+  assert.equal(after.reason, 'teardown-restore-incomplete')
+  assert.ok(after.rollbackIncomplete.includes('include:preset-first'))
+})
+
+for (const restoreTo of ['original', 'applied']) {
+  test(`an external conflict self-heals after restoring the ${restoreTo} declaration`, async () => {
+    let ctxRef
+    const fixture = hostFixture({ compositions: [], presets: ['standard'] })
+    const entry = fixture.store['preset-standard']
+    entry.id = 'include:preset-standard'
+    const original = entry.options.config
+    const { runtime, ctx } = await initializedRuntime(fixture)
+    ctxRef = ctx
+    await runtime.bindModes()
+    const applied = entry.options.config
+    const thirdParty = presetConfig('standard')
+    thirdParty.plugins.push({ id: 'third-party-note', name: '@third-party/note' })
+    entry.options.config = thirdParty
+    ctxRef.emit('loader/partial-dispose', entry)
+    ctxRef.emit('loader/entry-init', entry)
+    runtime.clearTimer(runtime.reconcileTimer)
+    runtime.reconcileTimer = undefined
+    await assert.rejects(() => runtime.bindModes(), error => (
+      error.code === 'CURATOR_TAKEOVER_INCOMPATIBLE'
+        && error.reason === 'binding-modified-externally'
+    ))
+    assert.equal(runtime.externalConflicts.has('include:preset-standard'), true)
+    entry.options.config = restoreTo === 'original' ? original : applied
+    ctxRef.emit('loader/partial-dispose', entry)
+    ctxRef.emit('loader/entry-init', entry)
+    runtime.clearTimer(runtime.reconcileTimer)
+    runtime.reconcileTimer = undefined
+    runtime.snapshot()
+    assert.equal(runtime.externalConflicts.size, 0,
+      're-reading clears a conflict whose declaration returned to a safely verifiable state')
+    const retried = await runtime.retryTakeover()
+    assert.equal(retried.ok, true)
+    assert.equal(retried.modes.complete, true)
+    assert.equal(runtime.modeBindings.has('include:preset-standard'), true)
+    assert.equal(entry.options.config.plugins[0].config[0].name, CURATOR_ENGINE)
+    await runtime.teardown()
+    assert.deepEqual(entry.options.config, original)
+  })
+}

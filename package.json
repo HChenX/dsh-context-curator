@@ -37,14 +37,20 @@
     "scripts/memory.mjs",
     "scripts/verify-web.mjs",
     "scripts/verify-profile.mjs",
+    "scripts/verify-host.mjs",
+    "scripts/verify-browser.mjs",
+    "scripts/process.mjs",
+    "test/fixtures/host-probe",
     "icon.svg",
     "NOTICE"
   ],
   "scripts": {
     "pack": "node scripts/pack.mjs",
     "verify:profile": "node scripts/verify-profile.mjs",
+    "verify:host": "node scripts/verify-host.mjs",
+    "verify:browser": "node scripts/verify-browser.mjs",
     "verify:web": "node scripts/verify-web.mjs",
-    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/coordinator.test.js test/core.test.js test/engine.test.js test/image-recovery.test.js test/journal.test.js test/lease.test.js test/memory-admin.test.js test/memory-focus.test.js test/mode-binding.test.js test/recovery.test.js test/runtime.test.js test/status-tool.test.js test/summarize.test.js",
+    "test": "node --import ./test/register-dsh.mjs --test test/clear.test.js test/coordinator.test.js test/core.test.js test/engine.test.js test/facts.test.js test/image-recovery.test.js test/journal.test.js test/lease.test.js test/memory-admin.test.js test/memory-deleted.test.js test/memory-focus.test.js test/memory-migration.test.js test/memory-p0.test.js test/mode-binding.test.js test/offline-cli.test.js test/recovery.test.js test/real-session-recovery.test.js test/runtime.test.js test/state-store.test.js test/settings.test.js test/status-tool.test.js test/summarize.test.js test/transaction.test.js test/transaction-p0.test.js test/transaction-round2.test.js test/transaction-terminal.test.js",
     "bench": "node scripts/bench.mjs"
   },
   "engines": {
@@ -65,5 +71,8 @@
   },
   "dependencies": {
     "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.0"
   }
 }

@@ -319,7 +319,7 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     session.append('system/message', { content: [{ type: 'text', text: 'system prompt' }], source: { kind: 'system' } }, { surfaceOp: 'append' })
     for (let index = 0; index < 20; index += 1) {
       session.append('user/message', {
-        content: [{ type: 'text', text: `instruction ${index}: ${'evidence '.repeat(48)}` }],
+        content: [{ type: 'text', text: `Always keep instruction ${index}: ${'evidence '.repeat(48)}` }],
         source: { kind: 'user' },
       }, { surfaceOp: 'append' })
     }
@@ -337,7 +337,7 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     assert.match(JSON.stringify(session.eventAt(session.surface.nodes[1]).data), /context-ledger/)
     assert.equal(session.events.at(-1).type, 'compaction/end')
     assert.equal(session.events.at(-1).data.error, undefined)
-    assert.equal(flushes.length, 1)
+  assert.equal(flushes.length, 2, 'the opening intent is flushed before summarization and the commit after it')
     const health = engine.sessionHealth.get(session.id)
     assert.equal(health.phase, 'idle')
     assert.ok(health.lastCheckpoint.after < health.lastCheckpoint.before)
@@ -351,7 +351,7 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     assert.deepEqual(switched, { kind: 'enter', messages: [] })
     assert.ok(session.surface.nodes.includes(20), 'the latest real user instruction remains verbatim after the switch')
     assert.equal(session.events.at(-1).data.error, undefined)
-    assert.equal(flushes.length, 1, 'a destination with enough working room needs no extra checkpoint')
+  assert.equal(flushes.length, 2, 'a destination with enough working room needs no extra checkpoint')
     const switchedHealth = engine.sessionHealth.get(session.id)
     assert.equal(switchedHealth.provider, 'medium')
     assert.ok(switchedHealth.totalTokens <= 2_014)

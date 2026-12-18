@@ -7,6 +7,7 @@ import { deleteSessionMemory, exportSessionMemory, listStoredSessions } from '..
 import { refreshJournal } from '../src/memory/journal.js'
 import { acquireSessionLease } from '../src/runtime/lease.js'
 import { saveStagingNotes } from '../src/compaction/staging.js'
+import { readOmission, saveOmission } from '../src/compaction/omissions.js'
 import { readFocusSnapshot, writeFocusSnapshot } from '../src/focus/focus-store.js'
 
 class Session {
@@ -34,10 +35,15 @@ test('operator listing, export and deletion never touch a session while its loca
   const root = mkdtempSync(path.join(os.tmpdir(), 'curator-admin-'))
   const config = { stateDir: root, memory: { enabled: true } }
   const session = new Session()
-  session.addUser('Keep the private API stable.')
+  session.addUser('Always keep the private API stable.')
   refreshJournal(ctx, config, { session })
   saveStagingNotes(config, session.id, 'a'.repeat(64), ['private partial note'], 1)
   writeFocusSnapshot(config, session, { version: 1, cursor: 1, tailDigest: 'x' })
+  const omitted = saveOmission(config, session.id, {
+    kind: 'source-messages-clipped', stageKey: 'a'.repeat(64), sourceSeq: 1,
+    sourceSeqs: [1], originalText: 'user: private omitted text',
+    originalTokens: 100, retainedTokens: 10,
+  })
 
   const listed = listStoredSessions(config)
   assert.equal(listed.length, 1)
@@ -51,12 +57,16 @@ test('operator listing, export and deletion never touch a session while its loca
   assert.match(readFileSync(destination, 'utf8'), /private API stable/)
 
   const lease = await acquireSessionLease(config, { id: session.id })
-  assert.throws(() => deleteSessionMemory(config, session.id), error => error.code === 'MEMORY_IN_USE')
+  await assert.rejects(
+    () => deleteSessionMemory(config, session.id, { waitMs: 0 }),
+    error => error.code === 'MEMORY_IN_USE',
+  )
   assert.equal(existsSync(destination), true)
   await lease.release()
 
-  const removed = deleteSessionMemory(config, session.id)
-  assert.deepEqual(removed, { journalDeleted: true, stagesDeleted: 1 })
+  const removed = await deleteSessionMemory(config, session.id)
+  assert.deepEqual(removed, { journalDeleted: true, stagesDeleted: 1, omissionsDeleted: 1 })
+  assert.equal(readOmission(config, session.id, omitted.id).status, 'forgotten')
   assert.deepEqual(listStoredSessions(config), [])
   const afterDeletion = refreshJournal(ctx, config, { session })
   assert.equal(afterDeletion.tombstoned, true)

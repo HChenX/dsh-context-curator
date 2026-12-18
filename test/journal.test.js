@@ -35,20 +35,20 @@ const ctx = {
 test('the memory journal is durable, independent and idempotent across repeated extraction', () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-'))
   const session = new FactsSession()
-  session.addUser('Keep the public API stable.')
-  session.addUser('Keep the public API stable.')
+  session.addUser('Always keep the public API stable.')
+  session.addUser('Always keep the public API stable.')
   const agent = { session }
   const first = refreshJournal(ctx, { stateDir }, agent)
   assert.equal(first.cursor, 2)
   const second = refreshJournal(ctx, { stateDir }, agent)
   assert.equal(first.entries.filter(item => item.kind === 'directive').length, 1)
   assert.equal(second.entries.length, first.entries.length)
-  session.addUser('A later instruction is appended incrementally.')
+  session.addUser('Always keep the later directive appended incrementally.')
   const third = refreshJournal(ctx, { stateDir }, agent)
   assert.equal(third.cursor, 3)
   assert.equal(third.entries.filter(item => item.kind === 'directive').length, 2)
   const stored = readJournal({ stateDir }, session)
-  assert.equal(stored.version, 1)
+  assert.equal(stored.version, 2)
   assert.match(stored.entries[0].text, /public API stable/)
   const files = readdirSync(path.join(stateDir, 'sessions')).filter(name => name.endsWith('.json'))
   assert.equal(files.length, 1)
@@ -60,7 +60,7 @@ test('resident memory is bounded without deleting active facts from the journal'
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-'))
   const session = new FactsSession()
   for (let index = 0; index < 20; index += 1) {
-    session.addUser(`Directive number ${index} with enough detail to consume tokens in a tiny working set.`)
+    session.addUser(`Always keep directive number ${index} with enough detail to consume tokens in a tiny working set.`)
   }
   const journal = refreshJournal(ctx, { stateDir }, { session })
   const fit = workingSet(ctx, journal, 100)
@@ -96,7 +96,7 @@ test('a later successful operation archives the unresolved error it repaired', (
 test('an oversized user fact has an explicit resident preview while its full text remains searchable', () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-'))
   const session = new FactsSession()
-  const long = `Keep every public symbol intact. ${'detail '.repeat(700)}`
+  const long = `Always keep every public symbol intact. ${'detail '.repeat(700)}`
   session.addUser(long)
   const journal = refreshJournal(ctx, { stateDir }, { session })
   const fit = workingSet(ctx, journal, 500)
@@ -146,7 +146,7 @@ test('recall pages results and renders the continuation offset', () => {
 test('a long conversation never archives or expires protected user directives', () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-retention-'))
   const session = new FactsSession()
-  for (let index = 0; index < 5; index += 1) session.addUser(`Instruction number ${index}`)
+  for (let index = 0; index < 5; index += 1) session.addUser(`Always keep instruction number ${index}`)
   const journal = refreshJournal(ctx, {
     stateDir,
     memory: { enabled: true, maxActiveDirectives: 2, maxArchived: 2 },
@@ -154,23 +154,26 @@ test('a long conversation never archives or expires protected user directives', 
   assert.equal(journal.entries.filter(item => item.status === 'active').length, 5)
   assert.equal(journal.entries.filter(item => item.status === 'archived').length, 0)
   assert.equal(journal.retention.forgotten, 0)
-  assert.match(recallEntries(journal, { query: 'Instruction number 0' }).items[0].text, /Instruction number 0/)
+  assert.match(recallEntries(journal, { query: 'instruction number 0' }).items[0].text, /instruction number 0/i)
   const stored = readJournal({ stateDir, memory: { enabled: true } }, session)
   assert.equal(stored.entries.length, 5)
 })
 
-test('a damaged journal is quarantined and rebuilt from committed log facts', () => {
+test('a damaged journal fails explicitly and its original bytes are preserved', () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-corrupt-'))
   const session = new FactsSession()
   session.addUser('Never delete the deployment audit log.')
   const first = refreshJournal(ctx, { stateDir }, { session })
   assert.equal(first.entries.length, 1)
   const files = readdirSync(path.join(stateDir, 'sessions')).filter(name => name.endsWith('.json'))
-  writeFileSync(path.join(stateDir, 'sessions', files[0]), '{"version":1,"entries":[', 'utf8')
-  const repaired = refreshJournal(ctx, { stateDir }, { session })
-  assert.match(repaired.recovered.reason, /invalid-json/)
-  assert.equal(repaired.recovered.from.endsWith('.bak'), true)
-  assert.equal(repaired.entries.some(item => item.text.includes('deployment audit log')), true)
+  const file = path.join(stateDir, 'sessions', files[0])
+  const damaged = '{"version":1,"entries":['
+  writeFileSync(file, damaged, 'utf8')
+  assert.throws(
+    () => refreshJournal(ctx, { stateDir }, { session }),
+    error => error.code === 'STATE_CORRUPT' && error.reason === 'invalid-json',
+  )
+  assert.equal(readFileSync(file, 'utf8'), damaged, 'damaged state must not be overwritten or quarantined into a blank journal')
 })
 
 test('a tool call and its result can be paired across two journal refreshes', () => {

@@ -29,7 +29,7 @@ function run(window, { growth }) {
   let recentRetained = 0
   for (let step = 0; step < STEPS; step += 1) {
     total += growth
-    if (total < policy.hard) continue
+    if (total < policy.trigger) continue
     // Uniform node prices are enough to measure range policy. Different
     // message/tool distributions are covered by the unit fixtures.
     const sizes = []
@@ -69,7 +69,8 @@ function run(window, { growth }) {
       minShadow: config.minShadowPercent,
     },
     target: policy.target,
-    hard: policy.hard,
+    trigger: policy.trigger,
+    admission: policy.admission,
     summaryCap: policy.summaryTokens,
     checkpoints,
     minAfter: Number.isFinite(minAfter) ? minAfter : 0,

@@ -19,7 +19,9 @@ import { READ_ONLY_TOOLS, POLL_TOOLS } from '../runtime/config.js'
 import { captureFocusSnapshot, registerFocus } from '../focus/focus.js'
 import { writeFocusSnapshot } from '../focus/focus-store.js'
 import { neutralizeSummary, summarizeCurator } from './summarize.js'
-import { refreshJournal, workingSet } from '../memory/journal.js'
+import { clearStagingNotes } from './staging.js'
+import { readJournalTombstone, refreshJournal, workingSet } from '../memory/journal.js'
+import { memoryDeletedError } from '../memory/store.js'
 import { registerRecallTool } from '../memory/recall-tool.js'
 import { registerStatusTool } from '../runtime/status-tool.js'
 import { acquireSessionLease } from '../runtime/lease.js'
@@ -29,8 +31,13 @@ import {
   SessionSerializer,
   committedForCommand,
   compactRangeDurable,
+  confirmFlush,
+  inspectEntryState,
+  inspectLogTransaction,
   lockIsLive,
+  recoverSavedTransaction,
 } from './coordinator.js'
+import { listTransactions, updateTransaction } from './transaction-store.js'
 
 const MAX_PRESSURE_ROUNDS = 6
 const MAX_OVERFLOW_RETRIES = 3
@@ -63,6 +70,10 @@ function isOwnershipFailure(error) {
   return errorCode(error, 'CURATION_BUSY')
     || errorCode(error, 'CURATION_PERSISTENCE_UNCERTAIN')
     || errorCode(error, 'CURATION_PERSISTENCE_UNAVAILABLE')
+}
+
+function isMemoryDeletedFailure(error) {
+  return errorCode(error, 'MEMORY_DELETED')
 }
 
 function systemHeadSeq(session) {
@@ -99,12 +110,21 @@ function protectedIndex(session) {
 
 export class CuratorEngine extends CompactionEngine {
   static Config = Config
+  // Declared explicitly so Cordis resolves the host services before this
+  // provider activates. Without this, direct `ctx.*` reads throw inside hooks.
+  static inject = ['llm', 'tokenMeter', 'sessions', 'tools']
 
   constructor(ctx, config = {}) {
     super(ctx)
     this.initialConfig = config
     this.defaults = resolveConfig({})
-    this.serializer = new SessionSerializer(session => acquireSessionLease(this.effective(), session))
+    this.serializer = new SessionSerializer(async session => {
+      const config = this.effective()
+      if (readJournalTombstone(config, session) !== null) {
+        throw memoryDeletedError('context-curator: that session was forgotten; compaction is permanently disabled for it')
+      }
+      return acquireSessionLease(config, session)
+    })
     this.modelInfo = new Map()
     this.failureBackoff = new WeakMap()
     this.overflowRetries = new WeakMap()
@@ -176,7 +196,26 @@ export class CuratorEngine extends CompactionEngine {
     try {
       this.statusDisposer = registerStatusTool(
         this.ctx,
-        session => this.sessionHealth.get(String(session.id ?? 'session')) ?? { phase: 'idle' },
+        session => {
+          const state = this.sessionHealth.get(String(session.id ?? 'session')) ?? { phase: 'idle' }
+          const takeover = this.ctx.get?.('curatorRuntime')?.snapshot?.().modes
+          return {
+            ...state,
+            memory: state.memory ?? { state: 'unknown' },
+            focus: state.focus ?? { state: 'unknown' },
+            persistenceUnknown: state.persistenceUnknown === true,
+            takeover: takeover === undefined ? null : {
+              phase: takeover.phase,
+              complete: takeover.complete,
+              reason: takeover.reason,
+              rootMode: takeover.rootMode,
+              boundModes: takeover.boundModes,
+              legacyNativeRevisions: takeover.legacyNativeRevisions,
+              retry: takeover.retry,
+              capabilities: takeover.capabilities,
+            },
+          }
+        },
       )
     } catch (error) {
       this.log('status-tool-unavailable', {
@@ -196,7 +235,11 @@ export class CuratorEngine extends CompactionEngine {
     }
     const { ctx } = this
     ctx.on('agent/pre-step', async ({ agent, messages, signal, modelSelection }, next) => {
+      if (!this.ownsAgent(agent)) return next()
       if (signal.aborted) return next()
+      if (readJournalTombstone(this.effective(), agent.session) !== null) {
+        throw memoryDeletedError('context-curator: that session was forgotten; compaction is permanently disabled for it')
+      }
       // Account for the messages already claimed by the agent loop before
       // calling downstream pre-step hooks. Those hooks may perform work that
       // must only happen after curation succeeds. Runtime context they append
@@ -236,7 +279,7 @@ export class CuratorEngine extends CompactionEngine {
           this.failureBackoff.delete(agent.session)
         } catch (error) {
           signal.throwIfAborted()
-          if (isOwnershipFailure(error)) throw error
+          if (isOwnershipFailure(error) || isMemoryDeletedFailure(error)) throw error
           const safety = await this.withinAdmission(agent.session, switched, signal, pendingTokens).catch(() => null)
           if (safety?.safe === true) {
             this.noteFailure(agent.session, error)
@@ -267,6 +310,7 @@ export class CuratorEngine extends CompactionEngine {
       return next()
     })
     ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+      if (!this.ownsAgent(agent)) return next()
       if (failure?.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next()
       this.overflowAgents.set(agent.session, agent)
       const retries = this.overflowRetries.get(agent) ?? 0
@@ -275,6 +319,7 @@ export class CuratorEngine extends CompactionEngine {
       try {
         await this.overflow(agent, signal)
       } catch (error) {
+        if (isMemoryDeletedFailure(error)) throw error
         if (isOwnershipFailure(error)) {
           this.log('overflow-recovery-blocked', {
             error: error instanceof Error ? error.message : String(error),
@@ -296,6 +341,7 @@ export class CuratorEngine extends CompactionEngine {
       return { kind: 'retry' }
     })
     ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+      if (!this.ownsAgent(agent)) return next()
       if (failure?.code !== IMAGE_OFFLOAD_REQUIRED_CODE || failure.offloadImages === undefined || signal.aborted) {
         return next()
       }
@@ -303,14 +349,42 @@ export class CuratorEngine extends CompactionEngine {
       return { kind: 'retry' }
     })
     ctx.on('agent/status', ({ agent, status }) => {
+      if (!this.ownsAgent(agent)) return
       if (status === 'idle') this.overflowRetries.delete(agent)
     })
     ctx.on('session/event', (session, event) => {
       if (event.type === 'assistant/message') {
         const agent = this.overflowAgents.get(session)
-        if (agent !== undefined) this.overflowRetries.delete(agent)
+        if (agent !== undefined && this.ownsAgent(agent)) this.overflowRetries.delete(agent)
       }
     })
+  }
+
+  /**
+   * A root engine must not act on an Agent whose composition already owns
+   * compaction in an isolated preset realm. The preset-scoped Curator engine
+   * (or a retained native revision) is the owner there. When the registry
+   * cannot prove ownership, fail closed instead of running a second backend.
+   */
+  ownsAgent(agent) {
+    if (agent === undefined || agent === null) return false
+    const registry = this.ctx.get?.('agentPresets')
+    if (registry === undefined || registry === null
+      || typeof registry.composedPreset !== 'function'
+      || typeof registry.serviceFor !== 'function') return true
+    let preset
+    try {
+      preset = registry.composedPreset(agent.ctx)
+    } catch {
+      return false
+    }
+    if (preset === undefined) return true
+    try {
+      const owner = registry.serviceFor(agent, 'compaction')
+      return owner !== undefined && owner !== null && owner.serializer === this.serializer
+    } catch {
+      return false
+    }
   }
 
   log(event, fields = {}) {
@@ -341,6 +415,12 @@ export class CuratorEngine extends CompactionEngine {
     } catch {
       // Diagnostics must never change a transaction.
     }
+  }
+
+  reportTransactionWarnings(session, warnings) {
+    if (!Array.isArray(warnings) || warnings.length === 0) return
+    this.log('transaction-store-warning', { warnings })
+    this.publishHealth(session, { transactionStoreWarnings: warnings })
   }
 
   infoFor(target, signal) {
@@ -385,25 +465,40 @@ export class CuratorEngine extends CompactionEngine {
   }
 
   async flushSession(session) {
-    if (typeof this.ctx.sessions?.flush !== 'function') return
-    const persisted = await this.ctx.sessions.flush(session)
-    if (persisted === false) {
-      const error = new Error('context-curator: the host did not confirm that the session was persisted')
+    if (typeof this.ctx.sessions?.flush !== 'function') {
+      const error = new Error('context-curator: the host did not provide a session flush confirmation')
       error.code = 'CURATION_PERSISTENCE_UNCERTAIN'
       throw error
     }
+    await confirmFlush(() => this.ctx.sessions.flush(session), this.flushTimeoutMs)
   }
 
   persistFocus(session, config) {
-    if (config?.focus?.enabled !== true) return
+    if (config?.focus?.enabled !== true) {
+      this.publishHealth(session, { focus: { state: 'disabled' } })
+      return
+    }
+    if (readJournalTombstone(config, session) !== null) {
+      this.publishHealth(session, { focus: { state: 'forgotten' } })
+      return
+    }
     try {
       const snapshot = captureFocusSnapshot(session)
-      if (snapshot !== null) writeFocusSnapshot(config, session, snapshot)
+      if (snapshot !== null) {
+        writeFocusSnapshot(config, session, snapshot)
+        this.publishHealth(session, { focus: { state: 'cached', cursor: snapshot.cursor } })
+      } else {
+        this.publishHealth(session, { focus: { state: 'empty' } })
+      }
     } catch (error) {
       // The focus card remains derivable from the log. A cache write must not
       // turn a committed checkpoint into a reported transaction failure.
       this.log('focus-snapshot-failed', {
         error: error instanceof Error ? error.message : String(error),
+      })
+      this.publishHealth(session, {
+        focus: { state: 'unavailable', errorCode: error?.code ?? 'FOCUS_CACHE_WRITE_FAILED' },
+        degradedReason: 'focus-cache-unavailable',
       })
     }
   }
@@ -413,11 +508,21 @@ export class CuratorEngine extends CompactionEngine {
       try {
         await this.flushSession(session)
         this.unsettledCommits.delete(session)
+        this.publishHealth(session, { persistenceUnknown: false, lastHostFlushAt: new Date().toISOString() })
       } catch (error) {
         this.unsettledCommits.add(session)
         if (error !== null && typeof error === 'object' && error.code === undefined) {
           error.code = 'CURATION_PERSISTENCE_UNCERTAIN'
         }
+        this.publishHealth(session, {
+          persistenceUnknown: true,
+          degradedReason: 'host-persistence-unconfirmed',
+          lastFailure: {
+            at: new Date().toISOString(),
+            code: error?.code ?? 'CURATION_PERSISTENCE_UNCERTAIN',
+            message: error instanceof Error ? error.message : String(error),
+          },
+        })
         throw error
       }
     }
@@ -428,10 +533,165 @@ export class CuratorEngine extends CompactionEngine {
    * barrier failed is settled first. An orphaned marker is closed only after
    * this writer has established ownership.
    */
-  async prepareSession(session) {
+  async prepareSession(session, config = this.effective()) {
+    const sessionId = String(session.id ?? 'session')
+    if (readJournalTombstone(config, { id: sessionId }) !== null) {
+      // A tombstone is durable deletion intent. Never auto-commit a pending
+      // summary for a forgotten session; close an open marker without a
+      // successful replacement so later work cannot resurrect old state.
+      const entry = inspectEntryState(session)
+      if (entry.unmatchedStart !== undefined
+        && (entry.latestSeed === undefined || entry.latestSeed < entry.unmatchedStart.seq)) {
+        const start = entry.unmatchedStart
+        session.append('compaction/end', {
+          compactionId: start.data?.compactionId,
+          ...(start.data?.sourceCommandId === undefined
+            ? {}
+            : { sourceCommandId: start.data.sourceCommandId }),
+          turn: start.data?.turn ?? null,
+          error: 'curator will not recover a checkpoint for a forgotten session',
+        })
+        await this.flushSession(session)
+      }
+      // A tombstone is terminal for compaction. Returning here used to let
+      // pressure continue and recreate focus/staging/omission state.
+      throw memoryDeletedError('context-curator: that session was forgotten; compaction is permanently disabled for it')
+    }
     if (this.unsettledCommits.has(session)) {
       await this.flushSession(session)
       this.unsettledCommits.delete(session)
+    }
+    const records = listTransactions(config, sessionId)
+    if (records.warnings.length > 0) {
+      this.reportTransactionWarnings(session, records.warnings)
+    }
+    const recoveryFailure = (message) => {
+      const error = new Error(`context-curator: ${message}`)
+      error.code = 'CURATION_RECOVERY_REQUIRED'
+      return error
+    }
+    const assertNoCommittedLogEvents = (txn, log) => {
+      if (log.duplicate) {
+        throw recoveryFailure(
+          `transaction ${txn.txnId} has duplicate compaction markers and needs operator review`,
+        )
+      }
+      if (log.summary !== undefined || log.replacement !== undefined) {
+        throw recoveryFailure(
+          `transaction ${txn.txnId} has log summary/replacement events contradicting its ${txn.state} sidecar`,
+        )
+      }
+      if (log.end !== undefined && log.end.data?.error === undefined) {
+        throw recoveryFailure(
+          `transaction ${txn.txnId} has a successful end marker without a recoverable summary`,
+        )
+      }
+    }
+    for (const txn of records) {
+      if (txn.state === 'committed') continue
+      if (txn.state === 'failed') {
+        const log = inspectLogTransaction(session, txn.txnId)
+        assertNoCommittedLogEvents(txn, log)
+        if (log.start === undefined) continue
+        if (log.end === undefined) {
+          // A terminal failed sidecar with an open start is the old ordering
+          // bug. Close and flush the log before treating the session as idle.
+          session.append('compaction/end', {
+            compactionId: txn.txnId,
+            ...(txn.sourceCommandId === undefined ? {} : { sourceCommandId: txn.sourceCommandId }),
+            turn: txn.turn ?? null,
+            error: 'curator recovered a terminal failed transaction with an unclosed start',
+          })
+          await this.flushSession(session)
+          updateTransaction(config, sessionId, txn.txnId, {
+            closeFlushedAt: new Date().toISOString(),
+            recoveryClosedAt: new Date().toISOString(),
+          })
+        } else if (typeof txn.closeFlushedAt !== 'string') {
+          await this.flushSession(session)
+          updateTransaction(config, sessionId, txn.txnId, {
+            closeFlushedAt: new Date().toISOString(),
+            recoveryClosedAt: new Date().toISOString(),
+          })
+        }
+        continue
+      }
+      const log = inspectLogTransaction(session, txn.txnId)
+      if (txn.state === 'intent') {
+        assertNoCommittedLogEvents(txn, log)
+        // The model is invoked only after the state leaves 'intent', so this
+        // transaction can be closed safely without re-summarizing.
+        if (log.start !== undefined && log.end === undefined) {
+          session.append('compaction/end', {
+            compactionId: txn.txnId,
+            ...(txn.sourceCommandId === undefined ? {} : { sourceCommandId: txn.sourceCommandId }),
+            turn: txn.turn ?? null,
+            error: 'curator recovered an intent closed before summarization',
+          })
+        }
+        if (log.start !== undefined) {
+          await this.flushSession(session)
+        }
+        updateTransaction(config, sessionId, txn.txnId, {
+          state: 'failed',
+          error: 'recovered before summarization',
+          recoveredAt: new Date().toISOString(),
+          failedAt: new Date().toISOString(),
+          ...(log.start === undefined ? {} : { closeFlushedAt: new Date().toISOString() }),
+        })
+        continue
+      }
+      if (txn.state === 'summary_ready' || txn.state === 'committing') {
+        // Commit the already-produced summary without another model call.
+        // A complete start/summary/replacement/end log reconciles from the log
+        // itself; recoverSavedTransaction requires the private summary result
+        // only when a summary or replacement still has to be appended.
+        const recovered = await recoverSavedTransaction({
+          ctx: this.ctx,
+          session,
+          txn,
+          flush: this.committedFlush(session),
+          config,
+          header: session.requestHeader(),
+          flushTimeoutMs: this.flushTimeoutMs,
+        })
+        this.reportTransactionWarnings(session, recovered.transactionStoreWarnings)
+        continue
+      }
+      if (txn.state === 'summary_started') {
+        // No validated result was persisted. This is a retryable failure, not
+        // an uncertain commit; close and flush the opening marker first.
+        assertNoCommittedLogEvents(txn, log)
+        if (log.start !== undefined && log.end === undefined) {
+          session.append('compaction/end', {
+            compactionId: txn.txnId,
+            ...(txn.sourceCommandId === undefined ? {} : { sourceCommandId: txn.sourceCommandId }),
+            turn: txn.turn ?? null,
+            error: 'curator recovered a summarization that did not persist a validated result',
+          })
+        }
+        if (log.start !== undefined) await this.flushSession(session)
+        updateTransaction(config, sessionId, txn.txnId, {
+          state: 'failed',
+          reason: txn.reason ?? 'summarization-started-without-persisted-result',
+          error: 'recovered without a persisted summary result; a retry is allowed',
+          failedAt: new Date().toISOString(),
+          recoveryClosedAt: new Date().toISOString(),
+          ...(log.start === undefined ? {} : { closeFlushedAt: new Date().toISOString() }),
+        })
+        continue
+      }
+      if (txn.state === 'uncertain') {
+        const error = new Error(
+          `context-curator: transaction ${txn.txnId} has a validated summary result that was not persisted. `
+          + 'Inspect the transaction sidecar and resolve it explicitly before retrying.',
+        )
+        error.code = 'CURATION_RECOVERY_REQUIRED'
+        throw error
+      }
+      throw recoveryFailure(
+        `transaction ${txn.txnId} has unknown state ${JSON.stringify(txn.state)}`,
+      )
     }
     if (lockIsLive(session)) {
       // A live bracket is evidence of another writer until the host grants
@@ -443,23 +703,31 @@ export class CuratorEngine extends CompactionEngine {
     }
   }
 
-  async summarizeRegion(input, agent, signal, snapshot = undefined, allowMemoryFailure = false) {
+  async summarizeRegion(input, agent, signal, snapshot = undefined, allowMemoryFailure = false,
+    headerOverride = undefined, policy = undefined) {
     // A transaction snapshots settings once. Re-reading live settings midway
     // could switch memory off or change its store while the same checkpoint is
     // being summarized.
     const config = snapshot ?? this.effective()
+    if (readJournalTombstone(config, agent.session) !== null) {
+      throw memoryDeletedError('context-curator: that session was forgotten; summarization cannot create private state')
+    }
     let enriched = input
-    if (config.memory.enabled) {
-      let maxTokens = 1024
-      try {
-        const header = agent.session.requestHeader()
-        const target = routeOf(header) ?? routeOf(agent.options)
-        if (target !== null) {
-          const info = await this.infoFor(target, signal)
-          maxTokens = resolvePolicy(applyModelPolicy(config, target.provider, target.model), info, header).memoryTokens
+    if (!config.memory.enabled) {
+      this.publishHealth(agent.session, { memory: { state: 'disabled' } })
+    } else {
+      let maxTokens = Number.isFinite(policy?.memoryTokens) ? policy.memoryTokens : 1024
+      if (!Number.isFinite(policy?.memoryTokens)) {
+        try {
+          const header = headerOverride ?? agent.session.requestHeader()
+          const target = routeOf(header) ?? routeOf(agent.options)
+          if (target !== null) {
+            const info = await this.infoFor(target, signal)
+            maxTokens = resolvePolicy(applyModelPolicy(config, target.provider, target.model), info, header).memoryTokens
+          }
+        } catch {
+          // A conservative resident allowance still keeps the journal durable.
         }
-      } catch {
-        // A conservative resident allowance still keeps the journal durable.
       }
       try {
         const journal = refreshJournal(this.ctx, config, agent)
@@ -490,6 +758,17 @@ export class CuratorEngine extends CompactionEngine {
           })
         }
         enriched = { ...input, memoryBlock: fit.block }
+        this.publishHealth(agent.session, {
+          memory: {
+            state: 'available',
+            updated: true,
+            active: fit.active,
+            included: fit.included,
+            omitted: fit.omitted,
+            tokens: fit.tokens,
+            budget: maxTokens,
+          },
+        })
       } catch (error) {
         // Beneath the hard admission envelope, a broken optional memory store
         // must not make emergency compaction impossible. Preserve the raw log,
@@ -501,6 +780,10 @@ export class CuratorEngine extends CompactionEngine {
           error: error instanceof Error ? error.message : String(error),
           errorCode: error?.code,
         })
+        this.publishHealth(agent.session, {
+          memory: { state: 'unavailable', errorCode: error?.code ?? 'MEMORY_STORE_UNAVAILABLE' },
+          degradedReason: 'memory-store-unavailable-during-recovery',
+        })
         enriched = {
           ...input,
           memoryBlock: '<context-memory-unavailable>\n'
@@ -511,7 +794,7 @@ export class CuratorEngine extends CompactionEngine {
       }
     }
     const result = neutralizeSummary(await summarizeCurator(
-      this.ctx, config, enriched, agent, signal, this.summaryBudgets.get(agent.session),
+      this.ctx, config, enriched, agent, signal, policy, headerOverride,
     ))
     return result
   }
@@ -531,7 +814,6 @@ export class CuratorEngine extends CompactionEngine {
     const config = applyModelPolicy(this.effective(), target.provider, target.model)
     const info = await this.infoFor(target, signal)
     const policy = resolvePolicy(config, info, header)
-    this.summaryBudgets.set(session, policy)
     const effective = () => {
       const raw = this.ctx.tokenMeter.measure(session, header)
       return pendingTokens > 0
@@ -657,10 +939,14 @@ export class CuratorEngine extends CompactionEngine {
           agent,
           start: session.surface.nodes[range.startIdx],
           end: session.surface.nodes[range.endIdx],
-          summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort, config, memoryFailureAllowed),
+          summarize: (input, owner, abort) => this.summarizeRegion(
+            input, owner, abort, config, memoryFailureAllowed, header, policy,
+          ),
           signal,
           header,
           flush: this.committedFlush(session),
+          flushStart: () => this.flushSession(session),
+          transactionConfig: config,
           extras: config.clear.enabled
             ? current => {
               const shadowed = new Set(session.surface.nodes.slice(range.startIdx, range.endIdx + 1))
@@ -673,7 +959,11 @@ export class CuratorEngine extends CompactionEngine {
             }
             : undefined,
         })
+        this.reportTransactionWarnings(session, last?.transactionStoreWarnings)
         this.persistFocus(session, config)
+        if (last?.summaryMeta?.stageKey !== undefined) {
+          clearStagingNotes(config, session.id, last.summaryMeta.stageKey)
+        }
         measurement = effective()
         this.log('checkpoint', {
           trigger: ignoreTrigger ? 'recovery' : 'pressure',
@@ -697,6 +987,8 @@ export class CuratorEngine extends CompactionEngine {
           lastCheckpoint: {
             compactionId: last.compactionId,
             at: new Date().toISOString(),
+            committedAt: new Date().toISOString(),
+            persistence: 'confirmed',
             before,
             after: measurement.totalTokens,
             durationMs: Date.now() - roundStartedAt,
@@ -741,8 +1033,11 @@ export class CuratorEngine extends CompactionEngine {
           message: error instanceof Error ? error.message : String(error),
         },
       })
-      if (recordBackoff && signal?.aborted !== true) {
+      if (recordBackoff && signal?.aborted !== true && !isMemoryDeletedFailure(error)) {
         const { failures, retryAfterMs } = this.noteFailure(session, error)
+        this.publishHealth(session, {
+          retryAt: new Date(Date.now() + retryAfterMs).toISOString(),
+        })
         this.log('pressure-failed', {
           failures,
           retryAfterMs,
@@ -762,6 +1057,9 @@ export class CuratorEngine extends CompactionEngine {
     if (trigger !== 'pressure' && trigger !== 'context-overflow') {
       throw new Error(`context-curator: unsupported compaction trigger ${String(trigger)}`)
     }
+    if (readJournalTombstone(this.effective(), session) !== null) {
+      throw memoryDeletedError('context-curator: that session was forgotten; compaction is permanently disabled for it')
+    }
     return this.serializer.run(session, async () => {
       if (trigger === 'context-overflow') {
         return this.pressure(agent, session.requestHeader(), signal, {
@@ -776,6 +1074,7 @@ export class CuratorEngine extends CompactionEngine {
         })
       } catch (error) {
         if (signal?.aborted) throw error
+        if (isMemoryDeletedFailure(error)) throw error
         if (isOwnershipFailure(error)) throw error
         // A failed proactive rewrite is a degraded state, not proof that the
         // current request is unsafe. Admit it only after a fresh measurement
@@ -814,18 +1113,35 @@ export class CuratorEngine extends CompactionEngine {
     return this.serializer.run(agent.session, async () => {
       await this.prepareSession(agent.session)
       const config = this.effective()
+      const header = agent.session.requestHeader()
+      const target = routeOf(header) ?? routeOf(agent.options)
+      let policy
+      if (target !== null) {
+        const info = await this.infoFor(target, signal)
+        policy = resolvePolicy(applyModelPolicy(config, target.provider, target.model), info, header)
+      }
       const result = await compactRangeDurable({
         ctx: this.ctx,
         session: agent.session,
         agent,
         start,
         end,
-        summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort, config),
+        summarize: (input, owner, abort) => this.summarizeRegion(
+          input, owner, abort, config, false, header, policy,
+        ),
         signal,
-        header: agent.session.requestHeader(),
+        header,
         flush: this.committedFlush(agent.session),
+        flushStart: () => this.flushSession(agent.session),
+        transactionConfig: config,
       })
-      if (result !== null) this.persistFocus(agent.session, config)
+      this.reportTransactionWarnings(agent.session, result?.transactionStoreWarnings)
+      if (result !== null) {
+        this.persistFocus(agent.session, config)
+        if (result.summaryMeta?.stageKey !== undefined) {
+          clearStagingNotes(config, agent.session.id, result.summaryMeta.stageKey)
+        }
+      }
       return result
     })
   }
@@ -873,14 +1189,24 @@ export class CuratorEngine extends CompactionEngine {
               agent,
               start: agent.session.surface.nodes[range.startIdx],
               end: agent.session.surface.nodes[range.endIdx],
-              summarize: (input, owner, abort) => this.summarizeRegion(input, owner, abort, config),
+              summarize: (input, owner, abort) => this.summarizeRegion(
+                input, owner, abort, config, false, header, policy,
+              ),
               signal: operationSignal,
               header,
               owner: null,
               sourceCommandId,
               flush: this.committedFlush(agent.session),
+              flushStart: () => this.flushSession(agent.session),
+              transactionConfig: config,
             })
-            if (result !== null) this.persistFocus(agent.session, config)
+            this.reportTransactionWarnings(agent.session, result?.transactionStoreWarnings)
+            if (result !== null) {
+              this.persistFocus(agent.session, config)
+              if (result.summaryMeta?.stageKey !== undefined) {
+                clearStagingNotes(config, agent.session.id, result.summaryMeta.stageKey)
+              }
+            }
             return result
           })
         } catch (error) {
@@ -888,11 +1214,12 @@ export class CuratorEngine extends CompactionEngine {
             throw new ManualCompactionError('cancelled', 'manual compaction was cancelled', { cause: error })
           }
           operationSignal.throwIfAborted()
+          if (error?.code === 'MEMORY_DELETED') throw error
           throw error
         }
       })
     } catch (error) {
-      if (signal.aborted || error instanceof ManualCompactionError) throw error
+      if (signal.aborted || error instanceof ManualCompactionError || error?.code === 'MEMORY_DELETED') throw error
       throw new ManualCompactionError('busy', 'manual compaction requires an idle agent with no queued waking work', { cause: error })
     }
   }

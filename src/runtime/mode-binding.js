@@ -1,95 +1,749 @@
 /**
- * Automatically bind loaded agent presets to Curator. The root bundle patch
- * replaces root-level providers; this handles the compaction groups nested in
- * each preset. Edits are in memory and reversible on plugin disposal.
+ * Automatic context ownership for loaded agent presets.
+ *
+ * DSH has no multi-preset transaction. Takeover therefore uses a two-phase
+ * protocol within the plugin's controllable boundary: validate the whole
+ * loaded composition first (phase one), then update one declaration at a time
+ * and verify each resulting revision (phase two). A failure restores only the
+ * exact objects this module wrote, in reverse order. A declaration that a
+ * third party replaced or mutated is never overwritten.
+ *
+ * The structural contract below is intentionally narrower than "any preset
+ * shaped object". It is the shipped DSH 0.3.0-rc.2 preset shape. A mismatch is
+ * an explicit compatibility error, not a reason to leave native compaction
+ * running beside Curator.
  */
 
-const CURATOR_ENGINE = '@hchenx/dsh-context-curator/engine'
-const BASIC_ENGINE = '@deepseek-ai/dsh-compaction-basic'
-const INDEPENDENT = new Set([
-  '@deepseek-ai/dsh-compaction-tool-result-pruner',
-  '@deepseek-ai/dsh-compaction-image-offload',
+import { createHash } from 'node:crypto'
+
+export const CURATOR_ENGINE = '@hchenx/dsh-context-curator/engine'
+export const BASIC_ENGINE = '@deepseek-ai/dsh-compaction-basic'
+export const PRUNER_ENGINE = '@deepseek-ai/dsh-compaction-tool-result-pruner'
+export const IMAGE_ENGINE = '@deepseek-ai/dsh-compaction-image-offload'
+export const COMMAND_ENGINE = '@deepseek-ai/dsh-command-compact'
+export const PRESET_ENGINE = '@deepseek-ai/dsh-agent-preset'
+export const NATIVE_BACKENDS = Object.freeze([BASIC_ENGINE, PRUNER_ENGINE, IMAGE_ENGINE])
+
+const NATIVE_IDS = new Map([
+  [BASIC_ENGINE, 'compaction-basic'],
+  [PRUNER_ENGINE, 'tool-result-pruner'],
+  [IMAGE_ENGINE, 'image-offload'],
+])
+const ROOT_ALLOWED_COMPACTION_NAMES = new Set([
+  ...NATIVE_BACKENDS,
+  CURATOR_ENGINE,
+  COMMAND_ENGINE,
 ])
 
-function bindRow(row) {
-  if (row === null || typeof row !== 'object' || Array.isArray(row)) return { row, changed: false }
-  let changed = false
-  let next = row
-  if (row.id === 'compaction-basic' && row.name === BASIC_ENGINE) {
-    const { config: _discarded, ...rest } = row
-    next = { ...rest, id: 'curator-compaction', name: CURATOR_ENGINE }
-    changed = true
-  } else if (INDEPENDENT.has(row.name) && row.disabled !== true) {
-    next = { ...row, disabled: true }
-    changed = true
-  } else if (row.group === true && Array.isArray(row.config)) {
-    const children = []
-    for (const child of row.config) {
-      const result = bindRow(child)
-      children.push(result.row)
-      changed = changed || result.changed
-    }
-    if (changed) next = { ...row, config: children }
+export class TakeoverError extends Error {
+  constructor(code, reason, message, details = {}) {
+    super(message)
+    this.name = code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED' ? 'TakeoverRollbackError' : 'TakeoverError'
+    this.code = code
+    this.reason = reason
+    this.details = details
   }
-  return { row: next, changed }
+}
+
+function incompatible(reason, message, details = {}) {
+  return new TakeoverError('CURATOR_TAKEOVER_INCOMPATIBLE', reason, message, details)
+}
+
+/** Stable, cycle-safe fingerprint used to detect in-place third-party edits. */
+export function fingerprint(value) {
+  const seen = new WeakSet()
+  const encode = input => {
+    if (input === null) return 'null'
+    const type = typeof input
+    if (type === 'string') return JSON.stringify(input)
+    if (type === 'number' || type === 'boolean') return String(input)
+    if (type === 'undefined') return 'undefined'
+    if (type === 'bigint') return `bigint:${String(input)}`
+    if (type === 'symbol') return `symbol:${String(input)}`
+    if (type === 'function') return `function:${String(input)}`
+    if (seen.has(input)) return 'circular'
+    seen.add(input)
+    try {
+      if (Array.isArray(input)) return `[${input.map(encode).join(',')}]`
+      const stringKeys = Object.keys(input).sort()
+      const symbolKeys = Object.getOwnPropertySymbols(input)
+        .filter(symbol => Object.prototype.propertyIsEnumerable.call(input, symbol))
+        .map(symbol => `symbol:${String(symbol)}`)
+        .sort()
+      const keys = [...stringKeys, ...symbolKeys]
+      return `{${keys.map(key => {
+        let child
+        if (typeof key === 'symbol') child = input[key]
+        else {
+          // Avoid invoking accessors that could have side effects.
+          const descriptor = Object.getOwnPropertyDescriptor(input, key)
+          child = descriptor !== undefined && 'value' in descriptor ? descriptor.value : '<accessor>'
+        }
+        return `${typeof key === 'symbol' ? String(key) : JSON.stringify(key)}:${encode(child)}`
+      }).join(',')}}`
+    } finally {
+      seen.delete(input)
+    }
+  }
+  return createHash('sha256').update(encode(value)).digest('hex')
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function assertRow(row, where) {
+  if (!isRecord(row)) throw incompatible('malformed-preset-row', `${where} is not an object`)
+  if (typeof row.name !== 'string' || row.name.length === 0) {
+    throw incompatible('malformed-preset-row', `${where} has no plugin name`)
+  }
+  if (row.group === true) {
+    if (row.name !== 'cordis:group' || !Array.isArray(row.config)) {
+      throw incompatible('malformed-group', `${where} is not a supported cordis group`)
+    }
+    for (let index = 0; index < row.config.length; index += 1) {
+      assertRow(row.config[index], `${where}.config[${index}]`)
+    }
+  } else if (row.group !== undefined && row.group !== false) {
+    throw incompatible('malformed-preset-row', `${where} has an unsupported group marker`)
+  }
+}
+
+function isCompactionGroup(row) {
+  return isRecord(row) && row.group === true
+    && (row.isolate?.compaction === true || (Array.isArray(row.config) && row.config.some(child => (
+      child?.name === BASIC_ENGINE || child?.name === CURATOR_ENGINE
+    ))))
+}
+
+function walkRows(rows, visit) {
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]
+    visit(row)
+    if (row?.group === true && Array.isArray(row.config)) {
+      walkRows(row.config, visit)
+    }
+  }
+}
+
+function rowSet(rows, found = new Set()) {
+  for (const row of rows) {
+    if (!isRecord(row)) continue
+    found.add(row)
+    if (row.group === true && Array.isArray(row.config)) rowSet(row.config, found)
+  }
+  return found
+}
+
+function planCompactionGroup(group, topLevelIndex) {
+  if (group.id !== 'compaction' || group.name !== 'cordis:group' || group.group !== true
+    || Array.isArray(group.config) === false || group.isolate?.compaction !== true) {
+    throw incompatible('unsupported-compaction-group', 'the compaction group does not match the verified DSH 0.3.0-rc.2 shape')
+  }
+  if (group.disabled === true) {
+    return { state: 'inactive', changed: false, reason: 'compaction-group-disabled' }
+  }
+  if (group.disabled !== undefined) {
+    throw incompatible('conditional-compaction-group', 'the compaction group enablement is conditional and cannot be verified')
+  }
+
+  let basicIndex = -1
+  let curatorIndex = -1
+  let basicDisabled = false
+  let changed = false
+  const nextChildren = group.config.slice()
+
+  for (let index = 0; index < group.config.length; index += 1) {
+    const row = group.config[index]
+    if (row.group === true) {
+      // A nested group inside the isolated compaction realm can provide a
+      // second backend. The shipped host has none; refuse rather than guess.
+      if (row.disabled !== true) {
+        throw incompatible('unexpected-compaction-row', 'a group inside the compaction realm may provide another backend')
+      }
+      continue
+    }
+    if (row.name === BASIC_ENGINE) {
+      if (row.id !== 'compaction-basic' || basicIndex !== -1) {
+        throw incompatible('unexpected-compaction-provider', 'the basic provider has an unexpected id or appears twice')
+      }
+      basicIndex = index
+      if (row.disabled === true) {
+        basicDisabled = true
+      } else if (row.disabled !== undefined) {
+        throw incompatible('conditional-compaction-provider', 'the basic provider has conditional enablement')
+      }
+      continue
+    }
+    if (row.name === CURATOR_ENGINE) {
+      if (row.id !== 'curator-compaction' || curatorIndex !== -1) {
+        throw incompatible('unexpected-curator-provider', 'the curator provider has an unexpected id or appears twice')
+      }
+      curatorIndex = index
+      if (row.disabled !== undefined) {
+        throw incompatible('conditional-curator-provider', 'the curator provider has conditional enablement')
+      }
+      continue
+    }
+    if (NATIVE_BACKENDS.includes(row.name)) {
+      const expectedId = NATIVE_IDS.get(row.name)
+      if (row.id !== expectedId) {
+        throw incompatible('unexpected-native-mutator', `native mutator ${row.name} has an unexpected id`)
+      }
+      if (row.disabled === undefined || row.disabled === false) {
+        nextChildren[index] = { ...row, disabled: true }
+        changed = true
+      } else if (row.disabled !== true) {
+        throw incompatible('conditional-native-mutator', `native mutator ${row.name} has conditional enablement`)
+      }
+      continue
+    }
+    if (row.name === COMMAND_ENGINE && row.id === 'command-compact') continue
+    if (row.disabled === true) continue
+    throw incompatible('unexpected-compaction-row', `unexpected active plugin ${row.name} inside the isolated compaction realm`)
+  }
+
+  if (curatorIndex !== -1) {
+    if (basicIndex !== -1 || basicDisabled) {
+      throw incompatible('mixed-compaction-providers', 'a preset declares both the native provider and Curator')
+    }
+    return { state: 'already-owned', changed: false, topLevelIndex, index: curatorIndex }
+  }
+  if (basicIndex === -1) {
+    throw incompatible('missing-compaction-provider', 'the compaction group has no recognised compaction provider')
+  }
+  if (basicDisabled) {
+    // A deliberately disabled compaction realm has nothing to take over. Do
+    // not silently resurrect or rewrite a disabled feature.
+    return { state: 'inactive', changed: false, reason: 'native-backend-disabled' }
+  }
+
+  // Replace at the same position so command ordering in the group stays
+  // stable. Native pruner config is preserved while disabled.
+  nextChildren[basicIndex] = { id: 'curator-compaction', name: CURATOR_ENGINE }
+  changed = true
+  return { state: 'unmodified', changed, topLevelIndex, index: basicIndex, nextChildren }
+}
+
+/**
+ * Pure plan for one preset declaration. `config` and its nested objects are
+ * never mutated. Incompatible declarations throw instead of returning a
+ * partial result.
+ */
+export function planPresetConfig(config) {
+  if (!isRecord(config) || typeof config.id !== 'string' || config.id.length === 0
+    || !Array.isArray(config.plugins)) {
+    throw incompatible('malformed-preset-config', 'the agent preset declaration has no id/plugins array')
+  }
+  for (let index = 0; index < config.plugins.length; index += 1) {
+    assertRow(config.plugins[index], `plugins[${index}]`)
+  }
+
+  let groupIndex = -1
+  let group
+  for (let index = 0; index < config.plugins.length; index += 1) {
+    const row = config.plugins[index]
+    if (!isCompactionGroup(row)) continue
+    if (groupIndex !== -1) {
+      throw incompatible('multiple-compaction-groups', 'a preset declares more than one compaction group')
+    }
+    groupIndex = index
+    group = row
+  }
+  if (groupIndex === -1) {
+    // A preset without a compaction group is a different composition. Claiming
+    // it as managed would hide that it has no Curator provider.
+    throw incompatible('missing-compaction-group', 'the preset has no recognised compaction group')
+  }
+
+  // Native or Curator providers outside the one recognised group would remain
+  // active after the edit. Refuse the whole preset before touching anything.
+  const insideGroup = rowSet(group.config)
+  const nestedCandidates = []
+  walkRows(config.plugins, row => {
+    if (!isRecord(row) || row.group === true) return
+    if (NATIVE_BACKENDS.includes(row.name) || row.name === CURATOR_ENGINE) {
+      if (insideGroup.has(row)) return
+      throw incompatible('provider-outside-compaction-group', `provider ${row.name} is outside the verified compaction group`)
+    }
+  })
+  walkRows(config.plugins, row => {
+    if (row === group || !isCompactionGroup(row)) return
+    if (insideGroup.has(row)) nestedCandidates.push(row)
+    else if (row.group === true) {
+      // A second, mostly shaped compaction group elsewhere in the preset.
+      throw incompatible('multiple-compaction-groups', 'a preset declares a second compaction-like group')
+    }
+  })
+  if (nestedCandidates.length > 0) {
+    throw incompatible('nested-compaction-group', 'a compaction group is nested inside another group')
+  }
+
+  const planned = planCompactionGroup(group, groupIndex)
+  if (!planned.changed) {
+    return {
+      state: planned.state,
+      changed: false,
+      config,
+      presetId: config.id,
+      reason: planned.reason,
+    }
+  }
+  const plugins = config.plugins.slice()
+  plugins[groupIndex] = { ...group, config: planned.nextChildren }
+  return {
+    state: planned.state,
+    changed: true,
+    config: { ...config, plugins },
+    presetId: config.id,
+  }
 }
 
 /** Structurally share unrelated config while replacing preset compressors. */
 export function bindPresetConfig(config) {
-  if (config === null || typeof config !== 'object' || !Array.isArray(config.plugins)) {
-    return { config, changed: false }
+  const plan = planPresetConfig(config)
+  return { config: plan.config, changed: plan.changed, state: plan.state }
+}
+
+function assertLoader(loader) {
+  const problems = []
+  if (loader === null || loader === undefined || (typeof loader !== 'object' && typeof loader !== 'function')) {
+    problems.push('loader is missing')
+  } else {
+    if (typeof loader.await !== 'function') problems.push('loader.await is missing')
+    if (typeof loader.update !== 'function') problems.push('loader.update is missing')
+    if (!isRecord(loader.store)) problems.push('loader.store is missing')
   }
-  const plugins = []
-  let changed = false
-  for (const plugin of config.plugins) {
-    const result = bindRow(plugin)
-    plugins.push(result.row)
-    changed = changed || result.changed
+  if (problems.length > 0) {
+    throw new TakeoverError(
+      'CURATOR_TAKEOVER_UNSUPPORTED',
+      'unsupported-loader',
+      `context-curator: unsupported DSH loader (${problems.join(', ')})`,
+      { problems },
+    )
   }
-  return changed ? { config: { ...config, plugins }, changed: true } : { config, changed: false }
+}
+
+function loaderEntries(loader) {
+  if (typeof loader?.entries === 'function') return [...loader.entries()]
+  return Object.values(loader?.store ?? {})
+}
+
+export function entryKey(entry) {
+  try {
+    if (typeof entry?.id === 'string' && entry.id.length > 0) return entry.id
+  } catch {
+    // A detached test double may not implement the Loader id getter.
+  }
+  return entry?.options?.id
+}
+
+export function findEntry(loader, id) {
+  if (typeof loader?.resolve === 'function') {
+    try {
+      const entry = loader.resolve(id)
+      if (entry !== undefined) return entry
+    } catch {
+      // The entry may live in a plain store-backed test double.
+    }
+  }
+  return loaderEntries(loader).find(entry => entryKey(entry) === id)
+}
+
+/** Wait for the owning Include tree (when present) to apply the edit. */
+async function settleEntry(loader, id) {
+  await loader.await?.()
+  const entry = findEntry(loader, id)
+  const tree = entry?.parent?.tree
+  if (tree !== undefined && typeof tree.flush === 'function') await tree.flush()
+  await loader.await?.()
+  return findEntry(loader, id)
+}
+
+function presetEntries(loader) {
+  const entries = []
+  for (const entry of loaderEntries(loader)) {
+    if (entry?.options?.name !== PRESET_ENGINE) continue
+    if (!isRecord(entry.options) || typeof entry.options.id !== 'string'
+      || !isRecord(entry.options.config)) {
+      throw incompatible('malformed-preset-entry', `loader entry ${String(entry?.id ?? entry?.options?.id)} carries a malformed agent preset`)
+    }
+    let disabled
+    try {
+      disabled = entry.disabled !== undefined ? Boolean(entry.disabled) : entry.options.disabled === true
+    } catch (error) {
+      throw incompatible('conditional-preset-entry', `cannot evaluate enablement of preset entry ${entryKey(entry)}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (disabled) continue
+    entries.push(entry)
+  }
+  return entries
+}
+
+/** All-or-nothing preflight of every loaded preset declaration. */
+export function planLoadedPresets(loader) {
+  assertLoader(loader)
+  const plans = []
+  const seenPresetIds = new Set()
+  for (const entry of presetEntries(loader)) {
+    const entryId = entryKey(entry)
+    const config = entry.options.config
+    let plan
+    try {
+      plan = planPresetConfig(config)
+    } catch (error) {
+      if (error instanceof TakeoverError) {
+        error.details = { ...error.details, entry: entryId, preset: typeof config?.id === 'string' ? config.id : null }
+      }
+      throw error
+    }
+    if (seenPresetIds.has(plan.presetId)) {
+      throw incompatible('duplicate-preset-id', `duplicate loaded preset id ${plan.presetId}`, { entry: entryId })
+    }
+    seenPresetIds.add(plan.presetId)
+    plans.push({
+      ...plan,
+      entryId,
+      original: config,
+      originalDigest: fingerprint(config),
+      applied: plan.config,
+      appliedDigest: fingerprint(plan.config),
+    })
+  }
+  return plans
+}
+
+async function rollbackApplied(loader, bindings, report = () => {}, options = {}) {
+  const reportResult = { restored: [], skipped: [], failed: [] }
+  const entries = [...bindings.entries()].reverse()
+  for (const [id, saved] of entries) {
+    const entry = findEntry(loader, id)
+    const current = entry?.options?.config
+    // DSH's Include tree may publish a deep-equal clone after applying an
+    // update. Ownership is therefore the canonical declaration digest, not
+    // raw reference identity; any third-party content change still mismatches.
+    if (fingerprint(current) !== saved.appliedDigest) {
+      reportResult.skipped.push(id)
+      report('mode-rollback-skipped', { entry: id, reason: 'declaration-not-own-exact-content' })
+      continue
+    }
+    if (fingerprint(saved.original) !== saved.originalDigest) {
+      reportResult.failed.push(id)
+      report('mode-rollback-failed', { entry: id, reason: 'original-declaration-changed' })
+      continue
+    }
+    options.onUpdateStart?.(id, [saved.appliedDigest, saved.originalDigest])
+    try {
+      await loader.update(id, { config: saved.original })
+      const restoredEntry = await settleEntry(loader, id)
+      if (fingerprint(restoredEntry?.options?.config) !== saved.originalDigest) {
+        throw new Error('loader did not install the restored declaration content')
+      }
+      reportResult.restored.push(id)
+      report('mode-rollback', { entry: id })
+    } catch (error) {
+      reportResult.failed.push(id)
+      report('mode-rollback-failed', {
+        entry: id,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      options.onUpdateEnd?.(id)
+    }
+  }
+  return reportResult
+}
+
+/**
+ * Bind every loaded preset, or none. `options.snapshot` and `options.verify`
+ * let the runtime audit the host's newly mounted preset revisions.
+ */
+export async function bindLoadedPresetsDetailed(loader, report = () => {}, options = {}) {
+  assertLoader(loader)
+  await loader.await()
+  const plans = planLoadedPresets(loader)
+  const bindings = new Map()
+  const coverage = []
+  let appliedCount = 0
+
+  for (const plan of plans) {
+    if (!plan.changed) {
+      coverage.push({
+        entry: plan.entryId,
+        preset: plan.presetId,
+        state: plan.state === 'already-owned' ? 'external-curator' : 'inactive',
+        reason: plan.reason,
+      })
+      continue
+    }
+    const before = options.snapshot === undefined ? undefined : options.snapshot(plan)
+    let updateAttempted = false
+    try {
+      const live = findEntry(loader, plan.entryId)?.options?.config
+      if (fingerprint(live) !== plan.originalDigest) {
+        const conflict = new Error(
+          `preset declaration ${plan.entryId} changed after preflight and will not be overwritten`,
+        )
+        conflict.code = 'CURATOR_TAKEOVER_CONFLICT'
+        throw conflict
+      }
+      updateAttempted = true
+      options.onUpdateStart?.(plan.entryId, [plan.originalDigest, plan.appliedDigest])
+      let ownUpdateActive = true
+      try {
+        await loader.update(plan.entryId, { config: plan.applied })
+        const appliedEntry = await settleEntry(loader, plan.entryId)
+        if (fingerprint(appliedEntry?.options?.config) !== plan.appliedDigest) {
+          throw new Error('loader did not retain the applied declaration content')
+        }
+        // The synchronous update events are ours; stop ignoring this id before
+        // verification awaits host work. Third-party loader events for the same
+        // entry during that window must remain visible as dirtiness/conflict.
+        options.onUpdateEnd?.(plan.entryId)
+        ownUpdateActive = false
+        if (options.verify !== undefined) await options.verify(plan, before)
+        const verifiedEntry = findEntry(loader, plan.entryId)
+        if (fingerprint(verifiedEntry?.options?.config) !== plan.appliedDigest) {
+          const conflict = new Error(
+            `preset declaration ${plan.entryId} was modified during verification; refusing to overwrite the external change`,
+          )
+          conflict.code = 'CURATOR_TAKEOVER_CONFLICT'
+          throw conflict
+        }
+      } finally {
+        if (ownUpdateActive) options.onUpdateEnd?.(plan.entryId)
+      }
+    } catch (error) {
+      // Only an entry this call actually updated can become owned. A
+      // third-party declaration that already equals appliedDigest is still a
+      // conflict and must never be rolled back to the preflight original.
+      const failedDigest = fingerprint(findEntry(loader, plan.entryId)?.options?.config)
+      if (updateAttempted && failedDigest === plan.appliedDigest) {
+        bindings.set(plan.entryId, {
+          original: plan.original,
+          originalDigest: plan.originalDigest,
+          applied: plan.applied,
+          appliedDigest: plan.appliedDigest,
+          entryId: plan.entryId,
+          presetId: plan.presetId,
+        })
+      }
+      const externallyModified = updateAttempted
+        && failedDigest !== plan.appliedDigest
+        && failedDigest !== plan.originalDigest
+        ? [plan.entryId]
+        : []
+      const rollback = await rollbackApplied(loader, bindings, report, options)
+      const leftovers = new Map()
+      for (const id of [...rollback.failed, ...rollback.skipped]) {
+        const saved = bindings.get(id)
+        if (saved !== undefined) leftovers.set(id, saved)
+      }
+      const cause = error instanceof Error ? error.message : String(error)
+      const conflict = error?.code === 'CURATOR_TAKEOVER_CONFLICT'
+      const incompleteRollback = rollback.failed.length > 0 || rollback.skipped.length > 0
+      const wrapped = new TakeoverError(
+        incompleteRollback ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED' : 'CURATOR_TAKEOVER_UPDATE_FAILED',
+        incompleteRollback
+          ? 'rollback-incomplete'
+          : conflict ? 'declaration-changed-during-takeover' : 'apply-failed-rolled-back',
+        `context-curator: preset takeover failed for ${plan.entryId}: ${cause}`
+          + (incompleteRollback
+            ? `; rollback incomplete (skipped: ${rollback.skipped.join(', ') || 'none'}; failed: ${rollback.failed.join(', ') || 'none'})`
+            : ''),
+        {
+          entry: plan.entryId,
+          preset: plan.presetId,
+          rollback: rollback,
+          cause,
+          originalDigest: plan.originalDigest,
+          appliedDigest: plan.appliedDigest,
+        },
+      )
+      wrapped.leftovers = leftovers
+      wrapped.cause = error
+      if (externallyModified.length > 0) wrapped.externallyModified = externallyModified
+      report('mode-bind-failed', {
+        entry: plan.entryId,
+        rolledBack: !incompleteRollback,
+        error: cause,
+      })
+      throw wrapped
+    }
+    bindings.set(plan.entryId, {
+      original: plan.original,
+      originalDigest: plan.originalDigest,
+      applied: plan.applied,
+      appliedDigest: plan.appliedDigest,
+      entryId: plan.entryId,
+      presetId: plan.presetId,
+    })
+    coverage.push({ entry: plan.entryId, preset: plan.presetId, state: 'curator' })
+    appliedCount += 1
+    report('mode-bound', { entry: plan.entryId, preset: plan.presetId })
+  }
+
+  return {
+    bindings,
+    coverage,
+    loaded: plans.length,
+    applied: appliedCount,
+    alreadyOwned: coverage.filter(item => item.state === 'external-curator').length,
+    inactive: coverage.filter(item => item.state === 'inactive').length,
+  }
 }
 
 /** Update every loaded preset that still names a shipped context mutator. */
-export async function bindLoadedPresets(loader, report = () => {}) {
-  if (loader === undefined || loader === null || typeof loader.update !== 'function'
-    || loader.store === null || typeof loader.store !== 'object') {
-    return new Map()
+export async function bindLoadedPresets(loader, report = () => {}, options = {}) {
+  return (await bindLoadedPresetsDetailed(loader, report, options)).bindings
+}
+
+/**
+ * Root-level ownership probe. The bundle patch is expected to have disabled
+ * every native root provider and inserted one active Curator engine. User
+ * overrides or unknown compaction plugins are reported instead of assumed
+ * harmless.
+ */
+export function probeRootOwnership(loader, options = {}) {
+  const expectRootEngine = options.expectRootEngine !== false
+  const mountedRootEngine = options.mountedRootEngine === true
+  const result = {
+    ok: false,
+    code: undefined,
+    reason: undefined,
+    curatorEngines: 0,
+    nativeActive: [],
+    unknownActive: [],
+    scanned: 0,
+    source: 'entries',
   }
-  await loader.await?.()
-  const originals = new Map()
-  for (const entry of Object.values(loader.store)) {
-    if (entry?.options?.name !== '@deepseek-ai/dsh-agent-preset') continue
-    const original = entry.options.config
-    const result = bindPresetConfig(original)
-    if (!result.changed) continue
-    try {
-      await loader.update(entry.options.id, { config: result.config })
-      originals.set(entry.options.id, { original, applied: result.config })
-      report('mode-bound', { entry: entry.options.id, preset: original.id })
-    } catch (error) {
-      report('mode-bind-failed', {
-        entry: entry.options.id,
-        error: error instanceof Error ? error.message : String(error),
-      })
+  if (loader === null || loader === undefined || (typeof loader !== 'object' && typeof loader !== 'function')
+    || loader.store === null || typeof loader.store !== 'object') {
+    return {
+      ...result,
+      code: 'CURATOR_TAKEOVER_UNSUPPORTED',
+      reason: 'unsupported-loader',
+      message: 'context-curator: cannot inspect root ownership without loader.store',
     }
   }
-  return originals
+  let entries
+  if (typeof loader.entries === 'function') {
+    entries = [...loader.entries()]
+  } else {
+    entries = Object.values(loader.store)
+    result.source = 'store'
+  }
+  for (const entry of entries) {
+    const options = entry?.options
+    if (!isRecord(options) || options.group === true) continue
+    const name = options.name
+    if (typeof name !== 'string' || name.length === 0) continue
+    result.scanned += 1
+    let disabled
+    try {
+      disabled = entry.disabled !== undefined ? Boolean(entry.disabled) : options.disabled === true
+    } catch (error) {
+      return {
+        ...result,
+        code: 'CURATOR_TAKEOVER_UNSUPPORTED',
+        reason: 'conditional-root-row',
+        message: `cannot evaluate enablement of root row ${options.id ?? name}: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    if (disabled) continue
+    if (NATIVE_BACKENDS.includes(name)) {
+      result.nativeActive.push(name)
+      continue
+    }
+    if (name === CURATOR_ENGINE) {
+      // A real loader also exposes the fiber. A row that failed activation is
+      // not a working Curator owner, even if its declaration is enabled.
+      if (entry.fiber === undefined || entry.fiber?.state === 2) result.curatorEngines += 1
+      continue
+    }
+    if (/compaction/i.test(name) && !ROOT_ALLOWED_COMPACTION_NAMES.has(name)) {
+      result.unknownActive.push(name)
+    }
+  }
+  if (result.nativeActive.length > 0) {
+    return {
+      ...result,
+      code: 'CURATOR_TAKEOVER_INCOMPATIBLE',
+      reason: 'native-root-active',
+      message: `root native context component(s) remain active: ${result.nativeActive.join(', ')}`,
+    }
+  }
+  if (result.unknownActive.length > 0) {
+    return {
+      ...result,
+      code: 'CURATOR_TAKEOVER_INCOMPATIBLE',
+      reason: 'unknown-root-compaction',
+      message: `unknown active compaction component(s) at the root: ${result.unknownActive.join(', ')}`,
+    }
+  }
+  if (mountedRootEngine) result.curatorEngines += 1
+  if (!expectRootEngine) {
+    if (result.curatorEngines !== 0) {
+      return {
+        ...result,
+        code: 'CURATOR_TAKEOVER_INCOMPATIBLE',
+        reason: 'unexpected-root-curator',
+        message: 'a root Curator engine is active beside agent presets and could register global hooks',
+      }
+    }
+    result.ok = true
+    return result
+  }
+  if (result.curatorEngines !== 1) {
+    return {
+      ...result,
+      code: 'CURATOR_TAKEOVER_INCOMPATIBLE',
+      reason: result.curatorEngines === 0 ? 'curator-root-missing' : 'multiple-root-curators',
+      message: result.curatorEngines === 0
+        ? 'the automatic Curator engine row is not active'
+        : 'more than one Curator engine row is active at the root',
+    }
+  }
+  result.ok = true
+  return result
 }
 
 /** Restore only declarations whose config is still the exact edit we applied. */
-export async function restoreLoadedPresets(loader, originals, report = () => {}) {
-  if (originals === undefined || originals === null || loader?.store === undefined) return
-  for (const [id, saved] of originals) {
-    const current = loader.store[id]?.options?.config
-    if (current !== saved.applied) continue
+export async function restoreLoadedPresets(loader, originals, report = () => {}, options = {}) {
+  const result = { restored: [], skipped: [], failed: [] }
+  if (originals === undefined || originals === null || !isRecord(loader?.store)) return result
+
+  // Restore in reverse if an earlier restore makes the loader unstable.
+  for (const [id, saved] of [...originals.entries()].reverse()) {
+    const current = findEntry(loader, id)?.options?.config
+    if (fingerprint(current) !== saved.appliedDigest) {
+      result.skipped.push(id)
+      report('mode-restore-skipped', { entry: id, reason: 'declaration-not-own-exact-content' })
+      continue
+    }
+    if (fingerprint(saved.original) !== saved.originalDigest) {
+      result.failed.push(id)
+      report('mode-restore-failed', { entry: id, reason: 'original-declaration-changed' })
+      continue
+    }
+    options.onUpdateStart?.(id, [saved.appliedDigest, saved.originalDigest])
     try {
       await loader.update(id, { config: saved.original })
+      const restoredEntry = await settleEntry(loader, id)
+      if (fingerprint(restoredEntry?.options?.config) !== saved.originalDigest) {
+        throw new Error('loader did not install the restored declaration content')
+      }
+      result.restored.push(id)
       report('mode-restored', { entry: id })
     } catch (error) {
+      result.failed.push(id)
       report('mode-restore-failed', {
         entry: id,
         error: error instanceof Error ? error.message : String(error),
       })
+    } finally {
+      options.onUpdateEnd?.(id)
     }
   }
+  return result
 }

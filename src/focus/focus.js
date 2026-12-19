@@ -70,6 +70,10 @@ function todoPlan(args) {
 }
 
 function addAction(projection, source, seq, callId, name, rawArgs) {
+  // The persisted snapshot only accepts actions with a non-empty call id, so an
+  // id-less dispatch is dropped here instead of poisoning the whole focus cache
+  // with a file its own validator will reject on restore.
+  if (typeof callId !== 'string' || callId.length === 0) return
   const args = objectArgs(rawArgs)
   const filePath = args !== null && typeof args.file_path === 'string'
     && (name === 'read' || name === 'edit' || name === 'write')
@@ -87,13 +91,11 @@ function addAction(projection, source, seq, callId, name, rawArgs) {
   }
   projection.recentActions.push(action)
   if (projection.recentActions.length > MAX_RECENT_ACTIONS) projection.recentActions.shift()
-  if (typeof callId === 'string' && callId.length > 0) {
-    projection.pending.set(pendingKey(source, callId), action)
-    // An abandoned call must not keep an unbounded argument snapshot alive.
-    while (projection.pending.size > MAX_PENDING) {
-      const oldest = projection.pending.keys().next().value
-      projection.pending.delete(oldest)
-    }
+  projection.pending.set(pendingKey(source, callId), action)
+  // An abandoned call must not keep an unbounded argument snapshot alive.
+  while (projection.pending.size > MAX_PENDING) {
+    const oldest = projection.pending.keys().next().value
+    projection.pending.delete(oldest)
   }
 }
 

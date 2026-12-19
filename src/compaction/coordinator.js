@@ -393,6 +393,11 @@ function buildInput(session, shadowedSeqs) {
   const header = session.requestHeader()
   const head = systemHead(session)
   const system = head === undefined ? null : session.deriveEventMessage(head)
+  // `messages` and `messageSeqs` must describe the same list: an empty content
+  // system message derives to null and is dropped from `messages`, so its seq
+  // has to be dropped here too or every downstream sourceSeq shifts by one.
+  const systemMessages = system === null ? [] : [system]
+  const systemSeqs = system === null ? [] : [Number(head.seq)]
   const regionEntries = shadowedSeqs
     .map(seq => ({ seq, message: session.deriveEventMessage(eventAt(session, seq)) }))
     .filter(entry => entry.message !== null && entry.message !== undefined)
@@ -411,8 +416,8 @@ function buildInput(session, shadowedSeqs) {
   }
   return {
     ...(header?.tools === undefined ? {} : { tools: header.tools }),
-    messages: system === null ? regionEntries.map(entry => entry.message) : [system, ...regionEntries.map(entry => entry.message)],
-    messageSeqs: [...(head === undefined ? [] : [Number(head.seq)]), ...regionEntries.map(entry => entry.seq)],
+    messages: [...systemMessages, ...regionEntries.map(entry => entry.message)],
+    messageSeqs: [...systemSeqs, ...regionEntries.map(entry => entry.seq)],
     playbackSeqs: [...(head === undefined ? [] : [Number(head.seq)]), ...shadowedSeqs],
     ...(ptcEvidence.length === 0 ? {} : { ptcEvidence }),
   }

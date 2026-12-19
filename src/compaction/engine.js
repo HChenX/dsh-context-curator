@@ -923,6 +923,10 @@ export class CuratorEngine extends CompactionEngine {
     if (target === null) return null
     const config = applyModelPolicy(this.effective(), target.provider, target.model)
     const info = await this.infoFor(target, signal)
+    // An unsatisfiable budget for this route throws here on purpose: a request
+    // still inside the hard admission envelope is admitted (see the deferral in
+    // compactIfNeeded), while one past it fails with this diagnostic instead of
+    // silently never compacting.
     const policy = resolvePolicy(config, info, header)
     const effective = () => {
       const raw = this.ctx.tokenMeter.measure(session, header)
@@ -1059,6 +1063,14 @@ export class CuratorEngine extends CompactionEngine {
           if (last === null) {
             // The request is still inside the hard safety envelope. Failing to
             // obtain the proactive target must not make a healthy request fail.
+            this.publishHealth(session, {
+              phase: 'idle',
+              totalTokens: measurement.totalTokens,
+              triggerAt: policy.trigger,
+              target: policy.target,
+              admission: policy.admission,
+              degradedReason: 'no-balanced-range',
+            })
             this.log('pressure-deferred', {
               reason: 'no-balanced-range',
               total: measurement.totalTokens,

@@ -798,10 +798,59 @@ test('snapshot prompt stays stable across wall-clock retries while the status li
     '- 快照元数据：生成于 2026-12-19T06:51:26.576Z UTC；所给历史截至事件 #7295（2026-12-19T06:30:10.032Z UTC）；未包含更晚的轮次。')
 })
 
+test('a copied older snapshot status never survives beside the curator-stamped one', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-snapshot-copy-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const cutoff = '2026-12-19T06:30:10.032Z'
+  const stale = '2026-12-19T05:00:00.000Z'
+  const staleStatus = `Snapshot metadata: generated at ${stale} UTC; supplied history ends at event #7295 (2026-12-19T04:30:00.000Z UTC); newer turns are not reflected.`
+  const events = []
+  events[8] = { ...userEvent, seq: 8, time: Date.parse(cutoff) }
+  const session = new SummarySession(events)
+  const narrative = [
+    '## Primary Request and Intent',
+    '- Keep the plan.',
+    '',
+    '## Current Work',
+    `- ${staleStatus}`,
+    '- The fix is complete.',
+    '',
+    '## Open Threads',
+    '- (none)',
+    '',
+    '---',
+    '',
+    '# Snapshot Metadata',
+    '',
+    staleStatus,
+  ].join('\n')
+  const result = await summarizeCurator(ctxWith([narrative], []), config, {
+    messages: [keepMessage],
+    messageSeqs: [8],
+  }, { session, options: {} })
+  const text = result.summary[0].text
+  assert.equal(text.includes(stale), false, 'the superseded snapshot time is dropped')
+  assert.equal(text.split('Snapshot metadata:').length - 1, 1, 'exactly one authoritative status remains')
+  assert.equal(text.includes('# Snapshot Metadata'), false, 'an empty copied section heading is removed')
+  assert.match(text, new RegExp(
+    `## Current Work\\n- Snapshot metadata: generated at \\S+ UTC; supplied history ends at event #8 \\(${cutoff.replace(/[.]/g, '\\.')} UTC\\); newer turns are not reflected\\.\\n- The fix is complete\\.`,
+  ))
+  assert.match(text, /## Primary Request and Intent\n- Keep the plan\./)
+  assert.match(text, /## Open Threads\n- \(none\)$/)
+})
+
 test('default English is enforced in every staged chunk and merge prompt', async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-staged-language-'))
   const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
-  const session = new SummarySession([userEvent])
+  // Every covered seq carries a timestamp so the curator-known coverage boundary
+  // exists: the staged-note status assertion below must fail if a note is ever
+  // stamped again, not pass because no time was available at all.
+  const events = Array.from({ length: 20 }, (_, seq) => ({
+    ...userEvent,
+    seq,
+    time: Date.parse('2026-12-19T06:00:00.000Z') + seq * 1_000,
+  }))
+  const session = new SummarySession(events)
   session.config.maxTokens = 128
   const messages = Array.from({ length: 16 }, (_, index) => ({
     role: 'user',
@@ -810,12 +859,12 @@ test('default English is enforced in every staged chunk and merge prompt', async
   const messageSeqs = messages.map((_, index) => index + 1)
   const budgets = { summaryTokens: 5_000, memoryTokens: 0, evidenceTokens: 0, target: 4_000 }
   const calls = []
-  const bigNote = `staged note ${'cumulative detail '.repeat(70)}NOTE_END`
+  const bigNote = `## Current Work\n- staged note ${'cumulative detail '.repeat(70)}NOTE_END`
   const ctx = ctxWith([options => {
     const instruction = lastInstruction(options)
     if (/Condense part \d+ of \d+/.test(instruction)) return bigNote
     if (/Merge these partial notes/.test(instruction)) return 'short merged note'
-    return 'final English checkpoint'
+    return '## Primary Request and Intent\n- keep the plan\n\n## Current Work\n- final English checkpoint'
   }], calls, 1_900)
   const result = await summarizeCurator(ctx, config, { messages, messageSeqs }, {
     session, options: {},
@@ -835,6 +884,15 @@ test('default English is enforced in every staged chunk and merge prompt', async
   assert.match(lastInstruction(finalCalls.at(-1)), /Write concise English engineering prose/)
   assert.match(result.summary[0].text, /final English checkpoint/)
   assert.equal(result.meta.usedHierarchy, true)
+  // The curator's status line belongs to the committed checkpoint only: staged
+  // chunk and merge notes are cached and re-read, so a line in each note would
+  // spend their output budget and offer an older time to copy forward.
+  for (const call of [...chunkCalls, ...mergeCalls]) {
+    assert.equal(lastInstruction(call).includes('Snapshot metadata:'), false,
+      'staged notes never carry the curator status line')
+  }
+  assert.equal(result.summary[0].text.split('Snapshot metadata:').length - 1, 1,
+    'the final checkpoint carries exactly one curator status line')
 })
 
 function lastText(message) {

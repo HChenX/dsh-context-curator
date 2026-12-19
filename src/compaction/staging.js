@@ -164,6 +164,10 @@ export function loadStagingNotes(config, sessionId, key, options = {}) {
   // different batches and therefore a cache miss instead of silently reusing
   // consumed coverage under new boundaries.
   const expected = options?.batchDigests
+  // Callers that depend on coverage continuity must demand the digests. Without
+  // them the consumed boundary cannot be re-verified here, so a caller that
+  // opts in gets a cache miss rather than unverified coverage.
+  if (options?.requireBatchDigests === true && expected === undefined) return emptyStaging()
   if (expected !== undefined) {
     if (!validDigests(expected)) return emptyStaging()
     if (batchDigests === undefined) {

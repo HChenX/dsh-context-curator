@@ -113,7 +113,9 @@ function snapshotMetadata(input, agent) {
     : Array.isArray(input.playbackSeqs) ? input.playbackSeqs : []
   const seqs = candidates.filter(seq => Number.isSafeInteger(seq) && seq >= 0)
   if (seqs.length === 0) return undefined
-  const throughSeq = Math.max(...seqs)
+  // Fold instead of Math.max(...seqs): a very long covered range would blow the
+  // argument limit and abort the checkpoint with a RangeError.
+  const throughSeq = seqs.reduce((newest, seq) => (seq > newest ? seq : newest), seqs[0])
   let throughAt
   try {
     throughAt = isoTime(agent?.session?.eventAt?.(SessionSeq(throughSeq))?.time)
@@ -156,18 +158,36 @@ export function renderSnapshotLine(snapshot, language = 'en') {
   return `- Snapshot metadata: generated at ${generatedAt} UTC; ${snapshotBoundary(snapshot, language)}`
 }
 
+// A merged checkpoint may quote the previous checkpoint's curator-owned snapshot
+// text. Those lines are machine data, so a copied older one must never survive
+// next to the authoritative one this function inserts.
+const COPIED_SNAPSHOT_BLOCK = /\n*^---[ \t]*$\n+^#{1,6}[ \t]*(?:Snapshot Metadata|快照元数据)[ \t]*$\n+^(?:-[ \t]*)?(?:Snapshot metadata|快照元数据)[^\n]*$[ \t]*\n*/gmu
+const COPIED_SNAPSHOT_HEADING = /^#{1,6}[ \t]*(?:Snapshot Metadata|快照元数据)[ \t]*\n+/gmu
+const COPIED_SNAPSHOT_LINE = /^[ \t]*(?:-[ \t]*)?(?:Snapshot metadata|快照元数据)[ \t]*[:：][^\n]*\n?/gmu
+
+/** Drop curator-owned snapshot text copied forward from an older checkpoint. */
+function stripCopiedSnapshot(text) {
+  const stripped = text
+    .replace(COPIED_SNAPSHOT_BLOCK, '\n\n')
+    .replace(COPIED_SNAPSHOT_HEADING, '')
+    .replace(COPIED_SNAPSHOT_LINE, '')
+  if (stripped === text) return text
+  return stripped.replace(/\n{3,}/g, '\n\n').trim()
+}
+
 /** Insert the status inside Current Work, or append a deterministic section if the model omitted it. */
 function attachSnapshotMetadata(text, snapshot, language) {
   if (snapshot === undefined) return text
   const line = renderSnapshotLine(snapshot, language)
   if (line.length === 0) return text
+  const cleaned = stripCopiedSnapshot(text)
   const heading = /^## Current Work[ \t]*$/m
-  if (heading.test(text)) return text.replace(heading, matched => `${matched}\n${line}`)
+  if (heading.test(cleaned)) return cleaned.replace(heading, matched => `${matched}\n${line}`)
   // An explicitly malformed model response still gets a reliable timestamp.
   // Without a host coverage time this is treated as legacy/synthetic output
   // (unit fixtures), so an unstructured response stays byte-for-byte intact.
-  if (snapshot.throughAt === undefined) return text
-  return `${text}${deterministicSection(
+  if (snapshot.throughAt === undefined) return cleaned
+  return `${cleaned}${deterministicSection(
     language === 'zh' ? '快照元数据' : 'Snapshot Metadata',
     line.replace(/^- /, ''),
   )}`
@@ -308,6 +328,7 @@ export function renderInstruction(options) {
   if (options.hasPrior) {
     rules.push(
       'Merge a PRIOR <compacted-summary> into one checkpoint in this structure: newer transcript evidence overrides conflicting prior claims; keep only still-true facts. Prior "# Durable Context Data"/"# Omission Manifest" sections are machine-maintained data: never copy their JSON, tool/error entries or ledger; fresh sections are appended after your output.',
+      'Never copy or restate a prior snapshot metadata line ("Snapshot metadata:" or "快照元数据："); the curator stamps exactly one authoritative timestamp line, so repeating an older one would leave two conflicting times.',
     )
   }
 
@@ -1255,7 +1276,11 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
   const capacity = await summaryCapacityInfo(ctx, cap, target, messages, input.tools, signal)
   const capacityCap = Math.max(0, capacity.available)
   const firstCap = Math.max(1, Math.min(cap, Math.max(1, capacityCap)))
-  const attempt = async (maxTokens, requestMessages = messages) => {
+  // `finalCheckpoint` marks the call whose text is committed as the checkpoint.
+  // Staged chunk/merge notes must stay free of curator status lines: they are
+  // small, cached, and re-read by later prompts, so a status line in each note
+  // would spend their output budget and offer the model an older time to copy.
+  const attempt = async (maxTokens, requestMessages = messages, finalCheckpoint = false) => {
     const sourceSeqs = requestMessages.map(message => sourceSeqByMessage.get(message))
     const options = {
       provider: target.provider,
@@ -1309,11 +1334,13 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     if (modelNarrative.length === 0) {
       throw new Error('summarization produced no text summary content')
     }
-    const mergedText = attachSnapshotMetadata(
-      modelNarrative,
-      snapshot === undefined ? undefined : { ...snapshot, generatedAt: new Date().toISOString() },
-      language,
-    )
+    const mergedText = finalCheckpoint === true
+      ? attachSnapshotMetadata(
+        modelNarrative,
+        snapshot === undefined ? undefined : { ...snapshot, generatedAt: new Date().toISOString() },
+        language,
+      )
+      : modelNarrative
     // Deterministic blocks appended below (ledger, memory and omission
     // manifest) must keep their exact framing tags so downstream extraction
     // can still parse them; they are never routed through this escaping.
@@ -1329,12 +1356,12 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     }
   }
 
-  const requestWithRetry = async (initial, ceiling, requestMessages) => {
+  const requestWithRetry = async (initial, ceiling, requestMessages, finalCheckpoint = false) => {
     try {
-      return await attempt(initial, requestMessages)
+      return await attempt(initial, requestMessages, finalCheckpoint)
     } catch (error) {
       if (error?.code === 'MAX_TOKENS' && initial < ceiling) {
-        return attempt(ceiling, requestMessages)
+        return attempt(ceiling, requestMessages, finalCheckpoint)
       }
       throw error
     }
@@ -1510,7 +1537,10 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     // though the key now covers the window/budget inputs, the digest prefix
     // makes a boundary mismatch a cache miss instead of silent message loss.
     const batchDigests = batches.map(batch => stagingBatchDigest(batch.messages))
-    const cached = loadStagingNotes(config, agent.session.id, stageKey, { batchDigests })
+    const cached = loadStagingNotes(config, agent.session.id, stageKey, {
+      batchDigests,
+      requireBatchDigests: true,
+    })
     const usableCache = cached.consumed > 0 && cached.consumed <= batches.length && cached.notes.length > 0
     const notes = usableCache ? [...cached.notes] : []
     // Legacy caches have no provenance. When one note per consumed batch is
@@ -1668,7 +1698,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     }
     const manifestReserve = manifest === null ? 0 : manifest.pages[0].tokens + 16
     const finalCap = Math.max(1, outputCeiling - manifestReserve)
-    const finalResult = await requestWithRetry(finalCap, finalCap, finalMessages)
+    const finalResult = await requestWithRetry(finalCap, finalCap, finalMessages, true)
     // Never let a throwing or non-finite meter turn a budget/manifest check
     // into a no-op: estimateMessageTokens falls back to a conservative count.
     const finalSummaryTokens = estimateMessageTokens(ctx, { role: 'assistant', content: finalResult.summary })
@@ -1779,14 +1809,14 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       throw error
     }
     try {
-      result = await attempt(activeCap)
+      result = await attempt(activeCap, messages, true)
     } catch (error) {
       // Reasoning tokens count toward the cap; one retry at double the budget
       // avoids failing the transaction for a checkpoint that was nearly done.
       if (error?.code === 'MAX_TOKENS' && firstCap < Math.min(capacityCap, MAX_SUMMARY_TOKENS)) {
         activeCap = Math.min(firstCap * 2, capacityCap, MAX_SUMMARY_TOKENS)
         try {
-          result = await attempt(activeCap)
+          result = await attempt(activeCap, messages, true)
         } catch (retryError) {
           if (retryError?.code === 'MAX_TOKENS' && capacity.window !== undefined) {
             usedHierarchy = true
@@ -1842,7 +1872,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
         correctionResult = await summarizeHierarchically()
       } else {
         try {
-          correctionResult = await attempt(correctionCap, correctionMessages)
+          correctionResult = await attempt(correctionCap, correctionMessages, true)
         } catch (correctionError) {
           if (correctionError?.code !== 'MAX_TOKENS') throw correctionError
           // Same graded recovery as the initial checkpoint request: one retry
@@ -1851,7 +1881,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
           if (correctionCap < correctionCeiling) {
             correctionCap = Math.min(correctionCap * 2, correctionCeiling)
             try {
-              correctionResult = await attempt(correctionCap, correctionMessages)
+            correctionResult = await attempt(correctionCap, correctionMessages, true)
             } catch (retryError) {
               if (retryError?.code === 'MAX_TOKENS' && capacity.window !== undefined) {
                 usedHierarchy = true

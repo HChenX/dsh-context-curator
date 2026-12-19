@@ -53,12 +53,23 @@ const DEFAULT_LOCK_MAX_WAIT_MS = 60_000
 const DEFAULT_INVALID_LOCK_GRACE_MS = 1_000
 const INVALID_LOCK_MIN_ROUNDS = 3
 /**
- * A contender record older than this cannot belong to a correct writer: the
+ * A contender record older than this cannot belong to a holding writer: the
  * gate is held for milliseconds and every waiter gives up after a minute. It
- * exists to break the one deadlock the PID check cannot see — a crashed writer
- * whose PID was reused by an unrelated process looks alive forever.
+ * exists to break the one deadlock the PID check cannot see at all — a record
+ * published by another machine, whose PID namespace is not this host's, so no
+ * local liveness probe can ever answer for it. A same-machine record is only
+ * reclaimed by explicit proof of death, never by age: a live PID may belong to
+ * a reused process, but stealing a genuinely live writer is worse than leaving
+ * one operator-visible blocked document.
  */
 const DEFAULT_LOCK_STALE_MS = 30 * 60_000
+/**
+ * Evidence files (`<document>.stale-*.bak`, `.invalid-*.bak`, `.corrupt-*.bak`)
+ * accumulate forever next to a long-lived state document. The newest few are
+ * enough to audit the latest incidents, so older ones are pruned (best effort,
+ * never fatal).
+ */
+const DEFAULT_BACKUP_KEEP = 5
 /**
  * Transient sharing/scanning errors from antivirus or the search indexer. A
  * short retry distinguishes them from a genuinely unreadable document.
@@ -89,6 +100,7 @@ const DEFAULT_IO = Object.freeze({
   mkdirSync: nodeFs.mkdirSync,
   readdirSync: nodeFs.readdirSync,
   lstatSync: nodeFs.lstatSync,
+  statSync: nodeFs.statSync,
 })
 
 function ioOf(overrides) {
@@ -342,9 +354,11 @@ function localHostname() {
 /**
  * Tri-state liveness for a contender PID: true when the process exists, false
  * when it provably does not, null when the probe could not answer. Only an
- * explicit `false` may reclaim a lock record — an uninspectable probe must not
- * turn a possibly live writer into a dead one, exactly as the lease layer
- * treats unknown ownership.
+ * explicit `false` immediately reclaims a same-machine record; `true` and
+ * `null` are never reclaimed by age (an uninspectable or live probe must not
+ * turn a possibly live writer into a dead one). The single exception is a
+ * record published by *another* host, where no local probe is evidence at all
+ * and age is the only channel (see `DEFAULT_LOCK_STALE_MS`).
  */
 function processIsAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false
@@ -448,13 +462,43 @@ function removeDeadContender(item, io, hooks, record) {
 }
 
 /**
- * Isolate a contender record that outlived every possible legitimate hold. A
- * crashed writer whose PID was reused by an unrelated process can never be
- * reclaimed by the liveness check, which would make this document permanently
- * unwritable; moving the record aside heals it. The displaced owner fails
- * closed at its next `assertLockHeld`.
+ * Retain only the newest `keep` evidence files for one document and one kind.
+ * Best effort: retention must never turn a successful quarantine into a
+ * failure, and an unknown filesystem shape is simply left alone.
  */
-function quarantineStaleLockRecord(item, io, hooks, record, ageMs) {
+function pruneBackups(file, kind, io, keep = DEFAULT_BACKUP_KEEP) {
+  try {
+    const directory = path.dirname(file)
+    const prefix = `${path.basename(file)}.`
+    const marker = `.${kind}-`
+    const names = io.readdirSync(directory).filter(name => (
+      name.startsWith(prefix) && name.includes(marker) && name.endsWith('.bak')
+    ))
+    if (names.length <= keep) return
+    const entries = names.map(name => {
+      let mtimeMs = 0
+      try { mtimeMs = io.statSync(path.join(directory, name))?.mtimeMs ?? 0 } catch { /* unknown age sorts first */ }
+      return { name, mtimeMs }
+    })
+    entries.sort((left, right) => (
+      left.mtimeMs === right.mtimeMs ? (left.name < right.name ? -1 : 1) : left.mtimeMs - right.mtimeMs
+    ))
+    for (const entry of entries.slice(0, entries.length - keep)) {
+      try { io.rmSync(path.join(directory, entry.name), { force: true }) } catch { /* retention is best effort */ }
+    }
+  } catch {
+    // Retention is never authority: a failed prune leaves evidence in place.
+  }
+}
+
+/**
+ * Isolate a contender record that outlived every possible legitimate hold. This
+ * is the recovery channel for a record this host cannot inspect (published by
+ * another machine), which no liveness probe can ever reclaim and which would
+ * otherwise make this document permanently unwritable; moving the record aside
+ * heals it. The displaced owner fails closed at its next `assertLockHeld`.
+ */
+function quarantineStaleLockRecord(item, io, hooks, record, ageMs, file) {
   const target = `${item.path}.stale-${Date.now()}-${randomUUID().slice(0, 8)}.bak`
   hooks?.beforeStaleContenderQuarantined?.({ path: item.path, token: item.token, target, record, ageMs })
   try {
@@ -463,6 +507,7 @@ function quarantineStaleLockRecord(item, io, hooks, record, ageMs) {
     if (error?.code === 'ENOENT') return true
     return false
   }
+  if (file !== undefined) pruneBackups(file, 'stale', io)
   hooks?.afterStaleContenderQuarantined?.({ path: item.path, token: item.token, target, ageMs })
   return true
 }
@@ -481,7 +526,7 @@ function invalidRecordSignature(entry) {
  * `assertLockHeld`, which is preferable to a state file that is permanently
  * unwritable. Returns true when this path no longer blocks the caller.
  */
-function quarantineInvalidLockRecord(item, io, hooks, expectedSignature, entry) {
+function quarantineInvalidLockRecord(item, io, hooks, expectedSignature, entry, file) {
   let current
   let rereadFailed = false
   let rereadError
@@ -508,6 +553,7 @@ function quarantineInvalidLockRecord(item, io, hooks, expectedSignature, entry) 
     if (error?.code === 'ENOENT') return true
     return false
   }
+  if (file !== undefined) pruneBackups(file, 'invalid', io)
   hooks?.afterInvalidContenderQuarantined?.({ path: item.path, token: item.token, target })
   return true
 }
@@ -617,7 +663,7 @@ function acquireFileLock(file, io, hooks = {}, limits = {}) {
           const graceElapsed = state.rounds >= invalidMinRounds && now - state.since >= invalidGraceMs
           if (graceElapsed && now - state.lastAttemptAt >= quarantineRetryMs) {
             state.lastAttemptAt = now
-            if (quarantineInvalidLockRecord(item, io, hooks, state.signature, entry)) {
+            if (quarantineInvalidLockRecord(item, io, hooks, state.signature, entry, file)) {
               invalidTracking.delete(item.token)
               observedInvalid.delete(item.token)
               continue
@@ -626,24 +672,26 @@ function acquireFileLock(file, io, hooks = {}, limits = {}) {
           blocked = true
           continue
         }
-        if (typeof entry.record.hostname === 'string' && entry.record.hostname.length > 0
-          && entry.record.hostname !== localHostname()) {
-          // Another machine shares this state directory: its PID means nothing
-          // here, so the record is never reclaimed automatically.
-          blocked = true
-          blockers.push(`${item.path} (another host: ${entry.record.hostname})`)
-          continue
-        }
-        const alive = processIsAlive(entry.record.pid)
+        const foreignHost = typeof entry.record.hostname === 'string' && entry.record.hostname.length > 0
+          && entry.record.hostname !== localHostname()
+        // A foreign host's PID namespace is not ours: probing it here would be
+        // meaningless evidence either way, so a foreign record's liveness is
+        // unknown by definition and only age can heal it (below).
+        const alive = foreignHost ? null : processIsAlive(entry.record.pid)
         if (alive === false) {
           removeDeadContender(item, io, hooks, entry.record)
           continue
         }
         const createdAt = Date.parse(entry.record.createdAt)
         const checkedAt = Date.now()
-        if (Number.isFinite(createdAt) && staleMs > 0 && checkedAt - createdAt >= staleMs) {
-          // The liveness probe cannot see a reused PID; age is the remaining
-          // evidence. A gate held for this long is not a live writer.
+        // Age-based isolation is the only channel for a record whose owner
+        // cannot be inspected: a foreign host (this process can never probe its
+        // PIDs) whose owner crashed or whose PID was reused. A same-machine
+        // record is never isolated by age while the liveness probe reports it
+        // alive or cannot answer (`null`): only explicit proof of death may
+        // reclaim a lock record, which is what the doc comments promise.
+        const reclaimableByAge = foreignHost
+        if (reclaimableByAge && Number.isFinite(createdAt) && staleMs > 0 && checkedAt - createdAt >= staleMs) {
           const prior = staleTracking.get(item.token)
           const state = prior !== undefined && prior.path === item.path
             ? prior
@@ -652,12 +700,19 @@ function acquireFileLock(file, io, hooks = {}, limits = {}) {
           staleTracking.set(item.token, state)
           if (state.rounds >= invalidMinRounds && checkedAt - state.lastAttemptAt >= quarantineRetryMs) {
             state.lastAttemptAt = checkedAt
-            if (quarantineStaleLockRecord(item, io, hooks, entry.record, checkedAt - createdAt)) {
+            if (quarantineStaleLockRecord(item, io, hooks, entry.record, checkedAt - createdAt, file)) {
               staleTracking.delete(item.token)
               observedTokens.delete(item.token)
               continue
             }
           }
+        }
+        if (foreignHost) {
+          // Kept visible as a blocker: an operator must be able to tell a
+          // foreign peer from a local wedged record.
+          blocked = true
+          blockers.push(`${item.path} (another host: ${entry.record.hostname})`)
+          continue
         }
         // `null` means the liveness probe could not answer; such a record is
         // treated exactly like a live blocker, never reclaimed.
@@ -813,6 +868,7 @@ function assertExistingUnchanged(file, expectedText, io) {
 function backupBytes(file, text, suffix, io) {
   const backup = `${file}.${suffix}-${Date.now()}-${randomUUID().slice(0, 8)}.bak`
   writeDurableText(backup, text, { io })
+  pruneBackups(file, suffix, io)
   return backup
 }
 

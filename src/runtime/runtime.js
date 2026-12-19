@@ -135,8 +135,24 @@ export class CuratorRuntime extends Service {
     this.retryTimer = undefined
     this.reconcileTimer = undefined
     this.disposed = false
+    // Set at the very start of teardown, before any await: an in-flight pass
+    // consults it before every host write, so teardown can never be raced by a
+    // declaration write that lands after the original was restored.
+    this._disposing = false
+    // Set when teardown has finished deciding its result. A pass that outlives
+    // the bounded teardown wait must roll back on its own and record that here
+    // instead of overwriting the teardown result.
+    this._teardownDone = false
+    // Ids with a host declaration update dispatched but not yet settled. An
+    // update still in flight when teardown ends is a real, reportable risk.
+    this._activeUpdates = new Set()
+    // A late pass that rolled back after teardown finished; surfaced in health.
+    this._latePass = null
     // Bounded host awaits; tests lower this instead of waiting 5s per timeout.
     this.hostTimeoutMs = HOST_TIMEOUT_MS
+    // How long teardown waits for an in-flight pass before reporting it as
+    // unfinished. Defaults to the same host deadline.
+    this.teardownTimeoutMs = undefined
     this._binding = false
     this._restoring = false
     this._ownUpdateIds = new Map()
@@ -220,7 +236,8 @@ export class CuratorRuntime extends Service {
    * a pass was enumerating); rows that stayed optionless are dropped, because
    * they are plugin rows of other kinds.
    */
-  resolveConstructingRows() {
+  resolveConstructingRows(options = {}) {
+    const reschedule = options.reschedule !== false
     const pending = this._constructingRows
     this._constructingRows = new Set()
     if (pending.size === 0) return false
@@ -257,14 +274,14 @@ export class CuratorRuntime extends Service {
       stale = true
       break
     }
-    if (unresolved.length > 0 && !this.disposed) {
-      // One deferred re-check covers rows whose options land after the pass
-      // ends; it is not rescheduled again, so a row that never gains options
-      // cannot keep reconciling forever.
+    if (reschedule && unresolved.length > 0 && !this.disposed) {
+      // Exactly one deferred re-check covers rows whose options land after the
+      // pass ends. The re-check itself never reschedules, so a row that never
+      // gains options cannot keep reconciling forever.
       const timer = setTimeout(() => {
         if (this.disposed) return
         this._constructingRows = new Set(unresolved)
-        if (this.resolveConstructingRows()) this.scheduleReconcile()
+        if (this.resolveConstructingRows({ reschedule: false })) this.scheduleReconcile()
       }, 0)
       timer.unref?.()
     }
@@ -334,12 +351,16 @@ export class CuratorRuntime extends Service {
       this._ownUpdateIds.set(id, new Set(
         Array.isArray(digests) ? digests.filter(digest => typeof digest === 'string') : [],
       ))
+      this._activeUpdates.add(id)
     }
     this._ownUpdateDepth += 1
   }
 
   endOwnUpdate(id) {
-    if (typeof id === 'string') this._ownUpdateIds.delete(id)
+    if (typeof id === 'string') {
+      this._ownUpdateIds.delete(id)
+      this._activeUpdates.delete(id)
+    }
     this._ownUpdateDepth = Math.max(0, this._ownUpdateDepth - 1)
   }
 
@@ -560,6 +581,10 @@ export class CuratorRuntime extends Service {
         ? value.get()
         : value
     }
+    // `resolveConfig` treats an explicit null stateDir as "unset"
+    // (`raw.stateDir ?? default`) while mergeSettings rejects null; normalize
+    // here so every config entry point agrees on the same input.
+    if (live.stateDir === null) delete live.stateDir
     return mergeSettings(this.defaults, live)
   }
 
@@ -868,7 +893,10 @@ export class CuratorRuntime extends Service {
       // engine; never forget it merely because activation never succeeded.
       const residual = this.rootEngineFiber
       try {
-        await residual.dispose?.()
+        // Bounded exactly like every other host dispose: a disposer that never
+        // settles must fail this retry (and keep the handle) instead of pinning
+        // the takeover pass forever.
+        await this.disposeHostFiber(residual, 'residual root fiber dispose')
       } catch (error) {
         this.reportWarning('root-engine-dispose-failed', {
           error: errorMessage(error),
@@ -981,7 +1009,35 @@ export class CuratorRuntime extends Service {
         view.error = root.message
       }
     }
-    Object.assign(view, this.failClosedState(this.modeLoader, view.root))
+    const closedState = this.failClosedState(this.modeLoader, view.root)
+    Object.assign(view, closedState)
+    // Completeness is a live fact, never a remembered one: any active native
+    // compaction (or an uninspectable loader, which cannot prove fail-closed)
+    // means this runtime is not complete, whatever the last pass recorded. The
+    // stored state is downgraded in place so `snapshot().modes` and
+    // `health.get('modes')` can never contradict each other.
+    if (closedState.failClosed !== true) {
+      view.complete = false
+      if (view.phase === 'complete') {
+        view.phase = 'degraded'
+        view.reason = closedState.nativeResidual.inspected
+          ? 'native-residual-active'
+          : 'native-residual-uninspectable'
+        view.errorCode = null
+        view.error = null
+      }
+      if (this.modeState.complete === true) {
+        this.modeState.complete = false
+        if (this.modeState.phase === 'complete') {
+          this.modeState.phase = 'degraded'
+          this.modeState.reason = view.reason
+          this.modeState.errorCode = null
+          this.modeState.error = null
+          this.modeState.failClosed = closedState.failClosed
+          this.modeState.nativeResidual = closedState.nativeResidual
+        }
+      }
+    }
     const hasPresets = this.modeLoader === undefined ? true : this.hasActivePresetDeclarations()
     const legacy = this.legacyNativeRevisions()
     view.legacyNativeRevisions = legacy.items
@@ -1021,8 +1077,97 @@ export class CuratorRuntime extends Service {
     return structuredClone(view)
   }
 
+  /** Abort marker for a pass that must not write while this runtime is unloaded. */
+  abortTakeover() {
+    return new TakeoverError(
+      'CURATOR_TAKEOVER_ABORTED',
+      'runtime-disposed',
+      'context-curator: takeover aborted because the runtime is being torn down',
+      { aborted: true },
+    )
+  }
+
+  /**
+   * Await the in-flight pass with an explicit settled/pending outcome instead of
+   * inspecting the error of a generic host deadline. "Still running" and
+   * "failed on its own" must never be conflated: only the first one leaves
+   * teardown with unfinished work, while a pass that failed on its own bounded
+   * await has already rolled back and reported its failure.
+   */
+  async waitForBindPass(timeoutMs) {
+    const pass = this.bindPromise
+    if (pass === undefined) return { settled: true, pending: false }
+    let timer
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => resolve({ settled: false, pending: true }), timeoutMs)
+    })
+    timer.unref?.()
+    try {
+      return await Promise.race([
+        Promise.resolve(pass).then(
+          () => ({ settled: true, pending: false }),
+          error => ({ settled: true, pending: false, error }),
+        ),
+        timeout,
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Roll back and publish a pass that finished after teardown returned. The
+   * teardown verdict is already fixed, so the pass restores every declaration it
+   * still owns (teardown may have restored some already; those are skipped, not
+   * rewritten) and records the outcome instead of overwriting health.
+   */
+  async recordLatePass(takeover, rollback) {
+    let lateRollback = rollback ?? null
+    if (this.modeBindings.size > 0 && this.modeLoader !== undefined && this.modeLoader !== null) {
+      try {
+        const restored = await restoreLoadedPresets(
+          this.modeLoader,
+          this.modeBindings,
+          (event, fields) => this.report(event, fields),
+          {
+            hostTimeoutMs: this.hostTimeoutMs,
+            onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
+            onUpdateEnd: id => this.endOwnUpdate(id),
+          },
+        )
+        lateRollback = restored
+        const settled = new Set([...(restored?.restored ?? []), ...(restored?.skipped ?? [])])
+        if (settled.size > 0) {
+          this.modeBindings = new Map([...this.modeBindings].filter(([id]) => !settled.has(id)))
+        }
+      } catch (error) {
+        this.reportWarning('teardown-late-pass-rollback-failed', { error: errorMessage(error) })
+      }
+    }
+    const unreleased = [...this.modeBindings.keys()]
+    this._latePass = {
+      at: now(),
+      code: takeover.code,
+      reason: takeover.reason,
+      error: errorMessage(takeover),
+      rollback: lateRollback,
+      unreleased,
+      activeUpdates: [...this._activeUpdates],
+    }
+    // Teardown already cleared health; this entry is the only remaining witness
+    // of the late pass, and it never claims the teardown itself succeeded.
+    this.health.set('latePass', this._latePass)
+    this.reportWarning('teardown-late-pass', {
+      code: takeover.code,
+      reason: takeover.reason,
+      error: errorMessage(takeover),
+      unreleased,
+    })
+    return this._latePass
+  }
+
   async bindModes() {
-    if (this.disposed) return null
+    if (this.disposed || this._disposing) return null
     // One bind pass at a time: a concurrent caller (retry, teardown, reconcile)
     // awaits the same in-flight promise, and only the pass that published it
     // clears the field in its own finally. The field therefore means exactly
@@ -1121,6 +1266,10 @@ export class CuratorRuntime extends Service {
         )
       }
       await this.waitForLoaderStartup(loader)
+      // A teardown may have started while the loader was starting up: nothing
+      // may be written after that point, so fail the pass before the first
+      // declaration edit instead of racing the restore.
+      if (this._disposing) throw this.abortTakeover()
       // Read-only extension point for host diagnostics/tests that need to
       // observe or pin the pre-takeover revisions before any declaration edit.
       // Handlers run inside the takeover attempt; a thrown handler fails the
@@ -1141,6 +1290,7 @@ export class CuratorRuntime extends Service {
       let result = null
       let stable = false
       for (let round = 1; round <= MAX_RECONCILE_ROUNDS; round += 1) {
+        if (this._disposing) throw this.abortTakeover()
         hasPresets = this.hasActivePresetDeclarations()
         await this.ensureRootEngine(hasPresets)
         this.refreshCapabilities()
@@ -1172,6 +1322,13 @@ export class CuratorRuntime extends Service {
           hostTimeoutMs: this.hostTimeoutMs,
           onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
           onUpdateEnd: id => this.endOwnUpdate(id),
+          // Teardown may begin at any await inside this pass. The predicate is
+          // consulted immediately before every host write, so a late pass can
+          // only roll back, never extend the takeover.
+          abort: () => this._disposing,
+          // Publish ownership as soon as each write lands, so a teardown that
+          // outlives this pass still knows exactly what to restore.
+          onBinding: (id, saved) => this.modeBindings.set(id, saved),
         })
         result = roundResult
         // Remember what this round actually wrote before any later await, so
@@ -1199,6 +1356,7 @@ export class CuratorRuntime extends Service {
           { rounds: MAX_RECONCILE_ROUNDS },
         )
       }
+      if (this._disposing) throw this.abortTakeover()
       const nextBindings = new Map(this.modeBindings)
       const conflicts = []
       for (const [id, saved] of nextBindings) {
@@ -1252,13 +1410,19 @@ export class CuratorRuntime extends Service {
       const legacyComplete = hasPresets
         ? legacy.supported && legacy.items.length === 0
         : true
-      const complete = rootComplete && legacyComplete
+      // R4: fail-closed state is part of completeness. A pass that leaves an
+      // active native backend (or cannot inspect the declarations) must not be
+      // reported as complete ownership, however well the coverage looks.
+      const closed = this.failClosedState(loader, rootAfter)
+      const complete = closed.failClosed === true && rootComplete && legacyComplete
         && activeWithoutCurator.length === 0 && presetCoverageComplete
       let phase = 'complete'
       let reason = null
       if (!complete) {
         phase = 'degraded'
-        reason = !rootComplete
+        reason = closed.failClosed !== true
+          ? (closed.nativeResidual.inspected ? 'native-residual-active' : 'native-residual-uninspectable')
+          : !rootComplete
           ? 'root-engine-not-active'
           : hasPresets && legacy.items.length > 0
           ? 'retained-legacy-revisions'
@@ -1270,7 +1434,6 @@ export class CuratorRuntime extends Service {
         .filter(item => item.state === 'curator' || item.state === 'external-curator')
         .map(item => ({ entry: item.entry, preset: item.preset, state: item.state }))
       const priorRetry = this.modeState.retry
-      const closed = this.failClosedState(loader, rootAfter)
       this.modeState = {
         phase,
         complete,
@@ -1310,6 +1473,9 @@ export class CuratorRuntime extends Service {
           `context-curator: preset takeover failed: ${errorMessage(error)}`,
           { cause: errorMessage(error) },
         )
+      // A pass that outlives teardown never rewrites the teardown verdict: it
+      // rolls back what it still owns and records that fact separately.
+      const latePass = this._teardownDone === true
       const ownedNow = error?.bindings instanceof Map ? error.bindings : null
       const leftovers = error?.leftovers instanceof Map ? error.leftovers : null
       // A partial takeover can report BOTH successfully disarmed bindings and
@@ -1356,11 +1522,16 @@ export class CuratorRuntime extends Service {
       // declaration stays remembered for teardown/uninstall only.
       let failClosedReport = null
       try {
-        const attempted = new Set([
-          ...(error?.details?.rollback?.failed ?? []),
-          ...(error?.details?.rollback?.skipped ?? []),
-        ])
-        failClosedReport = await this.ensureFailClosed(this.modeLoader, { skip: attempted })
+        if (this._disposing) {
+          // Teardown owns the restore. A fail-closed sweep here would write
+          // declarations while (or after) teardown restores the originals.
+        } else {
+          const attempted = new Set([
+            ...(error?.details?.rollback?.failed ?? []),
+            ...(error?.details?.rollback?.skipped ?? []),
+          ])
+          failClosedReport = await this.ensureFailClosed(this.modeLoader, { skip: attempted })
+        }
       } catch (failure) {
         this.reportWarning('fail-closed-disarm-failed', { error: errorMessage(failure) })
       }
@@ -1385,6 +1556,10 @@ export class CuratorRuntime extends Service {
       const rollbackIncomplete = rollback === null || rollback === undefined
         ? []
         : [...new Set([...(rollback.skipped ?? []), ...(rollback.failed ?? [])])]
+      if (latePass) {
+        await this.recordLatePass(takeover, rollback)
+        throw takeover
+      }
       this.modeState = {
         phase: 'error',
         complete: false,
@@ -1497,27 +1672,32 @@ export class CuratorRuntime extends Service {
 
   async teardown() {
     this.disposed = true
+    // Set before the first await: an in-flight pass must not start another host
+    // write from now on, and it must be able to tell that teardown owns the
+    // restore of everything already written.
+    this._disposing = true
     this.clearTimer(this.bindTimer)
     this.bindTimer = undefined
     this.clearTimer(this.retryTimer)
     this.retryTimer = undefined
     this.clearTimer(this.reconcileTimer)
     this.reconcileTimer = undefined
-    let bindTimeout = false
-    try {
-      await withHostDeadline(() => this.bindPromise, {
-        operation: 'in-flight takeover pass',
+    // Distinguish a pass that is still running from one that failed on its own
+    // bounded await: only the first leaves teardown with unfinished work.
+    const waitOutcome = await this.waitForBindPass(this.teardownTimeoutMs ?? this.hostTimeoutMs)
+    // From here on, a pass that settles later is late: it rolls back on its own
+    // and records that, but never rewrites this teardown's verdict.
+    this._teardownDone = true
+    const pendingPass = waitOutcome.pending === true
+    if (pendingPass) {
+      this.reportWarning('teardown-bind-pending', {
         timeoutMs: this.hostTimeoutMs,
+        activeUpdates: [...this._activeUpdates],
       })
-    } catch (error) {
-      // A failed bind has already rolled back, or reports its leftovers below.
-      // A pass pinned by a host that never settles must not make teardown — and
-      // with it the fiber unload — unreleasable; the deadline is reported
-      // instead of hidden, and the pass still owns its own bounded awaits.
-      if (error?.reason === 'host-timeout') {
-        bindTimeout = true
-        this.reportWarning('teardown-bind-timeout', { error: errorMessage(error) })
-      }
+    } else if (waitOutcome.error !== undefined) {
+      // The pass failed and already rolled back or reported its leftovers; it is
+      // not a teardown failure by itself.
+      this.reportWarning('teardown-bind-failed', { error: errorMessage(waitOutcome.error) })
     }
     this._restoring = true
     this._presetBaselineDigests = this.capturePresetDigests(this.modeLoader)
@@ -1618,12 +1798,26 @@ export class CuratorRuntime extends Service {
         this.refreshCapabilities()
       }
     }
+    const activeUpdates = [...this._activeUpdates]
+    // A pass that is still running, or a declaration update that was still in
+    // flight when this teardown finished, can land after the restore. Reporting
+    // ok:true there would claim a state this teardown never observed.
+    const passUnfinished = pendingPass || activeUpdates.length > 0
+    if (passUnfinished) {
+      const prior = unreleased ?? { skipped: [], failed: [], uncovered: [], entries: [] }
+      unreleased = {
+        ...prior,
+        entries: [...new Set([...(prior.entries ?? []), ...activeUpdates])],
+        pendingPass,
+        activeUpdates,
+      }
+    }
     const uncovered = unreleased?.uncovered ?? []
     const restoreFailed = restoreError !== null
       || (unreleased !== null && (unreleased.failed.length > 0 || uncovered.length > 0))
     const restoreIncomplete = unreleased !== null && unreleased.skipped.length > 0
     const rootFailed = rootDisposeError !== null
-    if (restoreFailed || restoreIncomplete || rootFailed) {
+    if (restoreFailed || restoreIncomplete || rootFailed || passUnfinished) {
       const parts = []
       if (restoreError !== null) parts.push(`restore raised: ${errorMessage(restoreError)}`)
       if (unreleased !== null && (unreleased.failed.length > 0 || uncovered.length > 0)) {
@@ -1631,21 +1825,30 @@ export class CuratorRuntime extends Service {
       }
       if (unreleased !== null && unreleased.skipped.length > 0) parts.push(`skipped=[${unreleased.skipped.join(', ')}]`)
       if (rootFailed) parts.push(`root-engine-dispose-failed: ${errorMessage(rootDisposeError)}`)
+      if (passUnfinished) parts.push(`pass-pending=${pendingPass} active-updates=[${activeUpdates.join(', ')}]`)
       const ownedCount = unreleased?.entries?.length ?? 0
-      const message = restoreFailed || restoreIncomplete
+      const message = passUnfinished && !restoreFailed && !restoreIncomplete && !rootFailed
+        ? `context-curator: teardown could not confirm the restored state: a takeover pass is `
+          + (pendingPass ? 'still running' : 'still writing')
+          + ` (active updates: ${activeUpdates.join(', ') || 'none'})`
+        : restoreFailed || restoreIncomplete
         ? `context-curator: preset teardown left ${ownedCount} unreleased ownership record(s): ${parts.join('; ')}`
         : `context-curator: the root fallback engine could not be released: ${errorMessage(rootDisposeError)}`
-      const code = restoreFailed
+      const code = passUnfinished && !restoreFailed && !restoreIncomplete && !rootFailed
+        ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+        : restoreFailed
         ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
         : restoreIncomplete
           ? 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE'
           : 'CURATOR_TAKEOVER_UPDATE_FAILED'
-      const reason = restoreFailed
+      const reason = passUnfinished && !restoreFailed && !restoreIncomplete && !rootFailed
+        ? 'teardown-pass-pending'
+        : restoreFailed
         ? 'teardown-restore-failed'
         : restoreIncomplete
           ? 'teardown-restore-incomplete'
           : 'root-engine-dispose-failed'
-      const phase = restoreFailed ? 'error' : 'degraded'
+      const phase = (restoreFailed || (passUnfinished && !restoreIncomplete && !rootFailed)) ? 'error' : 'degraded'
       this.modeState = {
         ...this.modeState,
         phase,
@@ -1655,6 +1858,7 @@ export class CuratorRuntime extends Service {
         errorCode: code,
         rollback,
         rollbackIncomplete: unreleased === null ? [] : [...unreleased.entries],
+        ...(passUnfinished ? { pendingPass, activeUpdates } : {}),
         ...(rootFailed ? {
           rootEngineResidual: true,
           rootEngineDisposeError: errorMessage(rootDisposeError),
@@ -1668,12 +1872,16 @@ export class CuratorRuntime extends Service {
           : []),
         ...(restoreIncomplete ? [`restore: skipped ${unreleased.skipped.join(', ')}`] : []),
         ...(rootFailed ? [`root: ${errorMessage(rootDisposeError)}`] : []),
+        ...(passUnfinished
+          ? [`pass: pending=${pendingPass} active-updates=[${activeUpdates.join(', ')}]`]
+          : []),
       ]
       this.teardownResult = {
         ok: false,
         rollback,
         unreleased,
-        ...(bindTimeout ? { bindTimeout: true } : {}),
+        ...(pendingPass ? { pendingPass: true } : {}),
+        ...(activeUpdates.length > 0 ? { activeUpdates } : {}),
         ...(restoreError !== null ? { restoreError: errorMessage(restoreError) } : {}),
         ...(rootFailed ? {
           rootEngineError: errorMessage(rootDisposeError),
@@ -1697,7 +1905,6 @@ export class CuratorRuntime extends Service {
       ok: true,
       rollback,
       unreleased,
-      ...(bindTimeout ? { bindTimeout: true } : {}),
     }
     this.health.clear()
     return this.teardownResult

@@ -45,6 +45,12 @@ function plainParsed(parsed) {
  * candidate is therefore checked before parsing so a wrong value is never
  * silently replaced by a default. An unset (`undefined`) field is not
  * configured and still falls back to its default.
+ *
+ * `stateDir` is the one exception: `resolveConfig` reads it as
+ * `raw.stateDir ?? default`, so an explicit null already means "unset, use the
+ * default directory" on the runtime side. Rejecting null here would make the
+ * settings entry point stricter than the runtime it configures, so null is
+ * accepted and parsed into the same default.
  */
 const RAW_NULL_PROBLEMS = Object.freeze({
   triggerPercent: 'must be an integer in 1..100, got null',
@@ -55,7 +61,6 @@ const RAW_NULL_PROBLEMS = Object.freeze({
   memoryEnabled: 'must be a boolean',
   focusEnabled: 'must be a boolean',
   summaryLanguage: 'must be auto, zh or en',
-  stateDir: 'must be a string',
 })
 
 /** Raw-candidate guard shared by Config() and Config['~standard'].validate(). */

@@ -125,3 +125,55 @@ test('all offline memory CLI commands run in plain Node without the DSH test res
   assert.equal(afterDelete.includes(sessionId), false)
   assert.equal(runCli(stateDir, ['show', sessionId]).status, 1)
 })
+
+test('the offline CLI fails closed for an unknown listing session id instead of writing a literal "null" tombstone', (t) => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-offline-cli-unknown-'))
+  t.after(() => {
+    try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }) } catch { /* temp */ }
+  })
+  const sessionId = 'ownerless-cli-session'
+  const digest = createHash('sha256').update(sessionId).digest('hex').slice(0, 20)
+  const sessions = path.join(stateDir, 'sessions')
+  mkdirSync(sessions, { recursive: true })
+  const journalFile = path.join(sessions, `${digest}.json`)
+  // An ownerless legacy journal: `list` reports sessionId null, exactly like a
+  // corrupt or pre-session-id payload. Piping that row back into a command must
+  // not address the literal session "null".
+  const raw = `${JSON.stringify({
+    version: 1,
+    cursor: 2,
+    generation: 1,
+    pendingCalls: {},
+    updatedAt: new Date().toISOString(),
+    entries: [{
+      id: 'D-ownerless',
+      kind: 'directive',
+      text: 'Always keep the ownerless policy.',
+      status: 'active',
+      protected: true,
+      sourceSeq: 0,
+    }],
+  })}\n`
+  writeFileSync(journalFile, raw, 'utf8')
+
+  const row = JSON.parse(ok(runCli(stateDir, ['list'])).trim())
+  assert.equal(row.sessionId, null)
+  assert.equal(row.ownerUnknown, true)
+  const before = readdirSync(sessions).sort()
+  const destination = path.join(stateDir, 'null-export.json')
+  const commands = [
+    ['show', 'null'],
+    ['delete', 'null', '--yes'],
+    ['export', 'null', destination],
+    ['pin', 'null', 'D-ownerless'],
+  ]
+  for (const command of commands) {
+    const result = runCli(stateDir, command)
+    assert.equal(result.status, 1, `${command[0]} must fail closed for an unknown session`)
+    assert.match(result.stderr, /session id is unknown/, result.stderr)
+  }
+  assert.equal(existsSync(destination), false, 'an unknown session must not export anything')
+  assert.deepEqual(readdirSync(sessions).sort(), before, 'an unknown id must not create or delete private state')
+  assert.equal(readdirSync(sessions).some(name => name.endsWith('.tombstone')), false)
+  assert.equal(readFileSync(journalFile, 'utf8'), raw, 'the real journal must stay untouched')
+})

@@ -53,6 +53,37 @@ function notFoundError() {
   return error
 }
 
+/**
+ * Resolve an operator-supplied session id for a private-state operation.
+ *
+ * `listStoredSessions` reports an ownerless or corrupt journal with
+ * `sessionId: null`. Feeding that row straight back into `show`, `export`,
+ * `delete` or a fact mutation used to `String(null)` it into the literal
+ * session `"null"`: the command then wrote a tombstone and deleted private
+ * state for a session that never existed, while the real journal stayed on
+ * disk and the real session kept working. An unknown id therefore fails closed
+ * before any lease, read or write. The bare strings `"null"`, `"undefined"`
+ * and `"NaN"` are refused as well, because they are what a shell pipeline over
+ * `list` output produces.
+ */
+export function requireSessionId(sessionId, action) {
+  if (typeof sessionId === 'string' && sessionId.trim().length > 0) {
+    const placeholder = sessionId.trim()
+    // The original string is kept verbatim (never trimmed) so addressing stays
+    // byte-for-byte identical to the journal's own session id.
+    if (placeholder !== 'null' && placeholder !== 'undefined' && placeholder !== 'NaN') return sessionId
+  } else if (typeof sessionId === 'number' && Number.isSafeInteger(sessionId) && sessionId >= 0) {
+    return String(sessionId)
+  }
+  const error = new Error(
+    `context-curator: refusing to ${action}: the session id is unknown `
+    + '(null, undefined or an empty/placeholder value). Use the exact sessionId reported by "list"; '
+    + 'a row with sessionId null has no addressable owner.',
+  )
+  error.code = 'MEMORY_SESSION_UNKNOWN'
+  throw error
+}
+
 /** Typed tombstone read for one explicitly requested session. */
 function readTombstone(config, sessionId) {
   const file = journalTombstone(config, { id: sessionId })
@@ -248,7 +279,7 @@ function assertExportablePayload(parsed) {
 }
 
 export async function exportSessionMemory(config, sessionId, destination, options = {}) {
-  const id = String(sessionId)
+  const id = requireSessionId(sessionId, 'export memory')
   // Fail fast on an unsafe target before taking the session lease.
   assertSafeExportDestination(config, id, destination)
   return withMemoryLease(config, id, async () => {
@@ -290,7 +321,7 @@ function readMutableJournal(config, sessionId) {
 
 /** Read one session through the shared migration path under its writer lease. */
 export async function showSessionMemory(config, sessionId, options = {}) {
-  const id = String(sessionId)
+  const id = requireSessionId(sessionId, 'show memory')
   return withMemoryLease(config, id, async () => {
     const { document, payload } = readMutableJournal(config, id)
     assertNotDeleted(config, id, 'context-curator: that session was forgotten; its memory is not readable')
@@ -305,12 +336,13 @@ export async function showSessionMemory(config, sessionId, options = {}) {
 
 /** Apply an explicit fact operation under the shared per-session writer lease. */
 export async function mutateSessionMemory(config, sessionId, operation, options = {}) {
-  const result = await mutateJournal(config, { id: String(sessionId) }, operation, options)
+  const id = requireSessionId(sessionId, 'mutate memory')
+  const result = await mutateJournal(config, { id }, operation, options)
   return { record: result.record, audit: result.journal.audit.length }
 }
 
 export async function auditSessionMemory(config, sessionId, options = {}) {
-  const id = String(sessionId)
+  const id = requireSessionId(sessionId, 'audit memory')
   return withMemoryLease(config, id, async () => {
     const { payload } = readMutableJournal(config, id)
     assertNotDeleted(config, id, 'context-curator: that session was forgotten; its memory is not readable')
@@ -330,7 +362,10 @@ export async function auditSessionMemory(config, sessionId, options = {}) {
  * it as options.lease or call this inside withMemoryLease.
  */
 export async function deleteSessionMemory(config, sessionId, options = {}) {
-  const id = String(sessionId)
+  // Fail closed before any write: an unknown id must not be turned into the
+  // literal "null" session, whose tombstone would hide a file that does not
+  // exist while the real journal stays on disk.
+  const id = requireSessionId(sessionId, 'delete memory')
   const result = await withMemoryLease(config, id, async (lease) => {
     const file = journalFile(config, { id })
     const tombstone = journalTombstone(config, { id })

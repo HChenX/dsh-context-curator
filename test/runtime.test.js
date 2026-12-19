@@ -155,6 +155,12 @@ test('the runtime reflects live settings and exposes a detached health view', as
   const original = runtime.initialConfig
   runtime.initialConfig = { ...original, memoryEnabled: false }
   assert.equal(runtime.currentConfig().memory.enabled, false)
+  // An explicit null stateDir means "unset" for resolveConfig; currentConfig
+  // normalizes it before mergeSettings (which rejects null) so every entry point
+  // agrees instead of one of them throwing.
+  runtime.initialConfig = { ...original, stateDir: null }
+  assert.equal(runtime.currentConfig().stateDir, runtime.defaults.stateDir)
+  runtime.initialConfig = original
   await runtime.teardown()
   assert.equal(runtime.health.size, 0)
 })
@@ -481,6 +487,40 @@ test('a preset row added after startup is reconciled from its construct-time ent
   await runtime.teardown()
 })
 
+test('a construct-time row that never gains options is re-checked once and then dropped', async () => {
+  const fixture = hostFixture({ presets: [], compositions: [], registry: false })
+  const { runtime, ctx } = await initializedRuntime(fixture, { registry: false })
+  const fiber = Promise.resolve()
+  fiber.dispose = async () => {}
+  runtime.ctx.plugin = () => fiber
+  const original = globalThis.setTimeout
+  const deferred = []
+  globalThis.setTimeout = (fn, delay, ...rest) => {
+    const handle = original(fn, delay, ...rest)
+    if (!delay) deferred.push(fn)
+    return handle
+  }
+  try {
+    const stuck = { options: {} }
+    fixture.store['preset-stuck'] = stuck
+    ctx.emit('loader/entry-init', stuck)
+    runtime.clearTimer(runtime.reconcileTimer)
+    runtime.reconcileTimer = undefined
+    await runtime.bindModes()
+    assert.ok(deferred.length >= 1, 'the pass schedules the single deferred re-check')
+    const afterPass = deferred.length
+    await new Promise(resolve => original(resolve, 60))
+    assert.equal(deferred.length, afterPass,
+      'the re-check must not schedule another one, or a row without options would reconcile forever')
+    assert.equal(runtime._constructingRows.size, 0, 'the unresolvable row is dropped')
+    assert.equal(runtime.modeDirty, false, 'a row that cannot be identified never marks the mode stale')
+    assert.equal(runtime.snapshot().modes.complete, true, 'the profile stays complete')
+  } finally {
+    globalThis.setTimeout = original
+  }
+  await runtime.teardown()
+})
+
 test('a host await that never settles fails the bind under the bounded deadline and can be retried', async () => {
   let hang = true
   const fixture = hostFixture({ compositions: [] })
@@ -513,23 +553,158 @@ test('a host await that never settles fails the bind under the bounded deadline 
   assert.equal(fixture.store['preset-standard'].options.config.plugins[0].config[0].name, BASIC_ENGINE)
 })
 
-test('teardown returns under the bounded deadline while a bind is pinned by a hung host await', async () => {
+test('teardown never reports success while a bind pass is still in flight', async () => {
+  // This replaces the earlier "teardown returns ... while a bind is pinned"
+  // case, which asserted `ok: true` + `bindTimeout: true`. That encoding was
+  // wrong: the pinned pass resumed after teardown returned and could still write
+  // declarations (its writes were not gated), while the teardown claimed a
+  // successful unload. The pass is now gated before every host write and the
+  // in-flight state is a structural teardown failure instead of a hidden flag.
   const fixture = hostFixture({ compositions: [] })
-  fixture.loader.await = () => new Promise(() => {})
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  fixture.loader.await = () => gate
   const { runtime, logs } = await initializedRuntime(fixture)
-  runtime.hostTimeoutMs = 30
+  runtime.hostTimeoutMs = 5_000
+  runtime.teardownTimeoutMs = 30
   const settled = runtime.bindModes().then(() => 'fulfilled', error => error)
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.notEqual(runtime.bindPromise, undefined, 'a bind pass is in flight')
   const started = Date.now()
-  const result = await withTestDeadline(runtime.teardown(), 'teardown with a pinned bind')
+  const failure = await withTestDeadline(
+    runtime.teardown().then(() => null, error => error),
+    'teardown with a pinned bind',
+  )
   assert.ok(Date.now() - started < 2_000, 'teardown must not wait for a host that never settles')
-  assert.equal(result.ok, true)
-  assert.equal(result.bindTimeout, true, 'the bounded wait is reported, not hidden')
-  assert.ok(logs.some(line => /teardown-bind-timeout/.test(line)), 'the host logger sees the timed-out pass')
+  assert.ok(failure instanceof Error, 'a still-running pass is not a successful teardown')
+  assert.equal(failure.code, 'CURATOR_TAKEOVER_ROLLBACK_FAILED')
+  assert.equal(failure.reason, 'teardown-pass-pending')
+  assert.equal(failure.teardownResult.ok, false)
+  assert.equal(failure.teardownResult.pendingPass, true)
+  assert.deepEqual(failure.teardownResult.unreleased.entries, [])
+  assert.ok(logs.some(line => /teardown-bind-pending/.test(line)), 'the host logger sees the pending pass')
+  // The pass resumes after teardown returned: it aborts before its first write
+  // and records itself instead of overwriting the teardown verdict.
+  release()
   const outcome = await withTestDeadline(settled, 'the pinned pass settles on its own')
   assert.equal(outcome instanceof Error, true)
-  assert.equal(outcome.reason, 'host-timeout', 'the pinned pass still settles with its own bounded error')
+  assert.equal(outcome.code, 'CURATOR_TAKEOVER_ABORTED')
+  assert.equal(fixture.getUpdates(), 0, 'no declaration may be written after teardown began')
+  const late = runtime.health.get('latePass')
+  assert.ok(late, 'the late pass stays visible in health')
+  assert.equal(late.reason, 'runtime-disposed')
+  assert.deepEqual(late.unreleased, [])
+  assert.equal(runtime.health.get('modes').reason, 'teardown-pass-pending')
+})
+
+test('a late pass aborts before its next write and rolls back what it already wrote', async () => {
+  const gated = { entered: false, released: false }
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const fixture = hostFixture({
+    presets: ['standard', 'custom'],
+    compositions: [],
+    updateHook: async ({ entry }) => {
+      if (entry?.options?.id === 'preset-standard' && !gated.released) {
+        gated.entered = true
+        await gate
+      }
+    },
+  })
+  const originalStandard = fixture.store['preset-standard'].options.config
+  const originalCustom = fixture.store['preset-custom'].options.config
+  const { runtime } = await initializedRuntime(fixture)
+  runtime.hostTimeoutMs = 5_000
+  runtime.teardownTimeoutMs = 30
+  const settled = runtime.bindModes().then(() => 'fulfilled', error => error)
+  while (!gated.entered) await new Promise(resolve => setTimeout(resolve, 5))
+  // The first declaration write is already dispatched (it cannot be recalled),
+  // the loop has not reached its next write yet.
+  assert.deepEqual([...runtime._activeUpdates], ['preset-standard'])
+  const failure = await withTestDeadline(
+    runtime.teardown().then(() => null, error => error),
+    'teardown with a write in flight',
+  )
+  assert.ok(failure instanceof Error, 'an in-flight declaration write is not a successful teardown')
+  assert.equal(failure.reason, 'teardown-pass-pending')
+  assert.deepEqual(failure.teardownResult.activeUpdates, ['preset-standard'])
+  gated.released = true
+  release()
+  const outcome = await withTestDeadline(settled, 'the gated pass settles')
+  assert.equal(outcome instanceof Error, true)
+  assert.equal(outcome.code, 'CURATOR_TAKEOVER_ABORTED',
+    'the next declaration write is gated, not attempted')
+  // The already-dispatched write is restored by the late pass, and the gated
+  // declaration was never touched.
+  const late = runtime.health.get('latePass')
+  assert.ok(late, 'the late pass is visible in health')
+  assert.deepEqual(late.rollback.restored, ['preset-standard'])
+  assert.deepEqual(late.unreleased, [])
+  assert.equal(fixture.store['preset-standard'].options.config, originalStandard)
+  assert.equal(fixture.store['preset-custom'].options.config, originalCustom)
+})
+
+test('teardown distinguishes a pass that failed on its own from one that is still running', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  fixture.loader.await = () => new Promise(() => {})
+  const { runtime, logs } = await initializedRuntime(fixture)
+  // The pass fails fast on its own bounded await; teardown would happily wait
+  // much longer, so only a real in-flight pass can make it fail.
+  runtime.hostTimeoutMs = 30
+  runtime.teardownTimeoutMs = 5_000
+  const settled = runtime.bindModes().then(() => 'fulfilled', error => error)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const result = await withTestDeadline(runtime.teardown(), 'teardown after a self-failing pass')
+  assert.equal(result.ok, true, 'a pass that failed and rolled back on its own is not unfinished work')
+  assert.equal(result.pendingPass, undefined)
+  assert.ok(logs.some(line => /teardown-bind-failed/.test(line)), 'the self-failure is still reported')
+  const outcome = await settled
+  assert.equal(outcome instanceof Error, true)
+  assert.equal(outcome.reason, 'host-timeout', 'the pass kept its own bounded error')
+})
+
+test('a residual root engine handle whose disposer never settles fails under the bounded deadline', async () => {
+  const fixture = hostFixture({ presets: [], compositions: [], registry: false })
+  const { runtime } = runtimeWith(fixture, { registry: false })
+  runtime.hostTimeoutMs = 30
+  const fiber = Promise.resolve()
+  fiber.dispose = () => new Promise(() => {})
+  // A failed activation leaves the handle behind while the engine is not active;
+  // releasing it must be bounded like every other host dispose.
+  runtime.rootEngineFiber = fiber
+  runtime.rootEngineActive = false
+  const started = Date.now()
+  await assert.rejects(
+    () => withTestDeadline(runtime.ensureRootEngine(false), 'residual root dispose'),
+    error => error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+      && error.reason === 'root-engine-dispose-failed'
+      && error.details.rootEngineResidual === true,
+  )
+  assert.ok(Date.now() - started < 2_000, 'the release is bounded instead of hanging forever')
+  assert.equal(runtime.rootEngineFiber, fiber, 'the residual handle is retained for a later retry')
+})
+
+test('live health is never complete while a declaration still runs native compaction', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const { runtime } = runtimeWith(fixture)
+  await runtime.bindModes()
+  assert.equal(runtime.snapshot().modes.complete, true)
+  // A preset declaration this runtime never took over appears with its native
+  // backends active. No ownership map changes, so only a live residual probe can
+  // notice that the profile is not complete any more.
+  fixture.store['preset-third'] = {
+    options: { id: 'preset-third', name: '@deepseek-ai/dsh-agent-preset', config: presetConfig('third') },
+  }
+  const view = runtime.snapshot().modes
+  assert.deepEqual(view.nativeResidual.presets.map(item => item.entry), ['preset-third'])
+  assert.equal(view.failClosed, false)
+  assert.equal(view.complete, false, 'a live native residual can never be reported complete')
+  assert.equal(view.phase, 'degraded')
+  assert.equal(view.reason, 'native-residual-active')
+  const stored = runtime.health.get('modes')
+  assert.equal(stored.complete, false, 'the stored view agrees with the snapshot')
+  assert.equal(stored.reason, 'native-residual-active')
+  await runtime.teardown()
 })
 
 test('root fallback disposal failure keeps the handle and root degraded, never reports success', async () => {

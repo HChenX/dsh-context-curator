@@ -49,32 +49,42 @@ function emptyStaging() {
 /**
  * Hash one JSON-representable part of the key. Values the encoder cannot
  * represent (a BigInt, a circular reference) throw instead of serializing;
- * they are reported to the caller as "no stable identity" rather than letting a
- * bare TypeError abort the whole checkpoint.
+ * they are reported to the caller as "no stable identity" (with the failing
+ * field, so a silent staging downgrade stays diagnosable) rather than letting
+ * a bare TypeError abort the whole checkpoint.
  */
-function hashJson(hash, value) {
+function hashJson(hash, value, onFailure = undefined) {
   try {
     hash.update(JSON.stringify(value) + '\u0000')
     return true
   } catch {
+    if (typeof onFailure === 'function') onFailure()
     return false
   }
 }
 
 /**
- * The staging cache key, or null when the input cannot be represented in the
- * key at all. Callers must then treat the attempt as a cache miss (compute
- * notes, skip the staging cache) instead of failing the checkpoint.
+ * The staging cache key plus the reason it is unavailable.
+ *
+ * Returns `{ key, reason }`. `key` is null when the input cannot be
+ * represented in the key at all, and `reason` names the first field that
+ * failed. Callers must then treat the attempt as a cache miss (compute notes,
+ * skip the staging cache) instead of failing the checkpoint, and should record
+ * the reason so a silent performance downgrade can be diagnosed.
  */
-export function stagingKey(input = {}) {
+export function stagingKeyDetail(input = {}) {
   const hash = createHash('sha256')
+  let failedField = null
+  const fail = field => {
+    if (failedField === null) failedField = field
+  }
   hash.update(`curator-stage-v${VERSION}\u0000${ALGORITHM}\u0000`)
   hash.update(String(input.sessionId ?? '') + '\u0000')
-  if (!hashJson(hash, input.target ?? null)) return null
-  if (!hashJson(hash, input.messages ?? null)) return null
-  if (!hashJson(hash, input.tools ?? null)) return null
+  if (!hashJson(hash, input.target ?? null, () => fail('target'))) return { key: null, reason: 'target' }
+  if (!hashJson(hash, input.messages ?? null, () => fail('messages'))) return { key: null, reason: 'messages' }
+  if (!hashJson(hash, input.tools ?? null, () => fail('tools'))) return { key: null, reason: 'tools' }
   hash.update(String(input.instruction ?? '') + '\u0000')
-  if (!hashJson(hash, input.budgets ?? null)) return null
+  if (!hashJson(hash, input.budgets ?? null, () => fail('budgets'))) return { key: null, reason: 'budgets' }
   // Every additional input participates as well. In particular the caller
   // passes the summary model's context window and the derived input/output
   // allowances that decide how messages are split into batches: a retry on a
@@ -85,8 +95,17 @@ export function stagingKey(input = {}) {
     if (BASE_KEY_FIELDS.has(key) || input[key] === undefined) continue
     extra[key] = input[key]
   }
-  if (!hashJson(hash, extra)) return null
-  return hash.digest('hex')
+  if (!hashJson(hash, extra, () => fail('extra'))) return { key: null, reason: 'extra' }
+  return { key: hash.digest('hex'), reason: null }
+}
+
+/**
+ * The staging cache key, or null when the input cannot be represented in the
+ * key at all. Callers must then treat the attempt as a cache miss (compute
+ * notes, skip the staging cache) instead of failing the checkpoint.
+ */
+export function stagingKey(input = {}) {
+  return stagingKeyDetail(input).key
 }
 
 /** Fingerprint one computed batch so cached coverage is pinned to its boundaries. */

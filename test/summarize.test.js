@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { resolveConfig } from '../src/runtime/config.js'
-import { summarizeCurator } from '../src/compaction/summarize.js'
+import { stripDanglingRecallMarkers, summarizeCurator } from '../src/compaction/summarize.js'
 import { extractLedgerFromMessages } from '../src/memory/memory.js'
 import { readOmission, saveOmission } from '../src/compaction/omissions.js'
 import { registerRecallTool } from '../src/memory/recall-tool.js'
@@ -1797,4 +1797,173 @@ test('a transcript the JSON encoder cannot represent skips the staging cache ins
   assert.ok(calls.length >= 2)
   assert.equal(existsSync(path.join(root, 'staging')), false, 'the staging cache is skipped, not written')
   assert.deepEqual(result.meta.omissions, [])
+
+  // F5: the downgrade is visible. An unrepresentable key used to disable the
+  // staging cache silently, which looked like an ordinary cache miss.
+  assert.equal(result.meta.staging, 'disabled')
+  assert.match(result.meta.stagingReason, /^key-unrepresentable:/)
+  assert.ok(result.meta.warnings.some(warning => /staged notes caching is disabled/.test(warning)),
+    'the silent staging downgrade must be reported once')
+})
+
+// ---------------------------------------------------------------------------
+// F1: a legal small-window route must always produce a checkpoint
+// ---------------------------------------------------------------------------
+
+test('every legal small-window route commits a checkpoint instead of failing on its omission manifest', async () => {
+  const instructionOf = call => call.messages.at(-1)?.content?.[0]?.text ?? ''
+  const rows = []
+  for (const window of [8_192, 16_384, 32_768]) {
+    for (const clippedUnits of [1, 2, 4]) {
+      const root = mkdtempSync(path.join(os.tmpdir(), 'curator-small-window-'))
+      // Exactly the shipped default configuration; no budget is lowered by hand.
+      const config = resolveConfig({ stateDir: root })
+      const calls = []
+      const ctx = ctxWithScript(options => {
+        const text = instructionOf(options)
+        if (/Condense part \d+ of \d+/.test(text)) return 'short staged note'
+        if (/Merge these partial notes/.test(text)) return 'short merged note'
+        // A real provider stops at its output cap. The pre-fix curator asked for
+        // the ten-section checkpoint with a 21-token cap on this window, so the
+        // truncation was deterministic and every turn retried it.
+        const structured = /## Primary Request and Intent/.test(text)
+        if (options.maxTokens < (structured ? 150 : 40)) {
+          const truncated = new Error(`output truncated at maxTokens ${options.maxTokens}`)
+          truncated.code = 'MAX_TOKENS'
+          return truncated
+        }
+        return 'short consolidated checkpoint'
+      }, calls, window)
+      const session = new SummarySession([userEvent])
+      session.config.maxTokens = 128
+      const messages = []
+      const messageSeqs = []
+      for (let index = 0; index < clippedUnits; index += 1) {
+        // Each unit alone exceeds the staged input budget, which is the only way
+        // this matrix exercises the clipping/manifest path at every window.
+        messages.push({
+          role: 'user',
+          content: [{ type: 'text', text: `Unit ${index}: ${'important detail '.repeat(window)}` }],
+        })
+        messageSeqs.push(index + 1)
+      }
+      let result
+      try {
+        result = await summarizeCurator(ctx, config, { messages, messageSeqs }, { session, options: {} })
+      } catch (error) {
+        assert.fail(`window ${window} with ${clippedUnits} clipped unit(s) must commit a checkpoint, `
+          + `failed with ${error.code ?? error.message}`)
+      }
+      const label = `window ${window}, ${clippedUnits} clipped unit(s)`
+      assert.equal(result.meta.usedHierarchy, true, label)
+      const clipped = result.meta.omissions.filter(item => item.kind === 'source-messages-clipped')
+      assert.equal(clipped.length, clippedUnits, `${label}: every oversized unit must be a recallable omission`)
+      assert.equal(result.meta.dangling, 0, `${label}: no recall marker may point at a missing record`)
+      const visible = result.summary.map(block => block.text).join('\n')
+      assert.match(visible, /OMISSION MANIFEST/, `${label}: the omissions must stay recallable`)
+      assert.match(visible, /short consolidated checkpoint/, label)
+      const committed = ctx.tokenMeter.estimateMessage({ role: 'assistant', content: result.summary })
+      assert.ok(committed <= result.meta.budgets.summaryTokens,
+        `${label}: summary plus manifest is ${committed} tokens, above its ${result.meta.budgets.summaryTokens}-token allocation`)
+      const finalCalls = calls.filter(call => /## Open Threads/.test(instructionOf(call)))
+      assert.equal(finalCalls.length, 1, `${label}: exactly one final checkpoint request`)
+      const finalCall = finalCalls[0]
+      assert.ok(finalCall.maxTokens >= 64,
+        `${label}: the final request cap must leave room for a checkpoint (got ${finalCall.maxTokens})`)
+      // The real allocation decides the shape, not a hand-set value: a 128-token
+      // output ceiling cannot pay for the ten mandatory sections.
+      const structured = /## Primary Request and Intent/.test(instructionOf(finalCall))
+      assert.equal(structured, finalCall.maxTokens >= 160, `${label}: the requested structure must match the cap`)
+      if (!structured) {
+        assert.equal(result.meta.manifest.format, 'compact', `${label}: a compact checkpoint gets a compact manifest`)
+      }
+      const listed = new Set([...visible.matchAll(/o-[a-f0-9]{20}/g)].map(match => match[0]))
+      const unlisted = clipped.filter(item => !listed.has(item.id))
+      if (result.meta.manifest.format === 'compact') {
+        if (unlisted.length > 0) {
+          assert.match(visible, new RegExp(`first \\d+ of ${clippedUnits} omitted source item`),
+            `${label}: a compact manifest that cannot list every id must say how many it left out`)
+        }
+      } else if (unlisted.length > 0) {
+        assert.ok(result.meta.manifest.pages > 1,
+          `${label}: a full manifest that cannot list every id must page instead of dropping them`)
+        assert.match(visible, /\[next manifest page: context_recall omissionId=o-[a-f0-9]{20}\]/,
+          `${label}: the next page must stay reachable`)
+      }
+      rows.push({ label, format: result.meta.manifest.format, cap: finalCall.maxTokens, structured })
+    }
+  }
+  assert.equal(rows.length, 9)
+})
+
+// ---------------------------------------------------------------------------
+// F2: recall markers must never dangle in the committed checkpoint
+// ---------------------------------------------------------------------------
+
+test('recall markers without a committed omission are removed from the notes and counted', async () => {
+  const known = 'o-aaaaaaaaaaaaaaaaaaaa'
+  const stale = 'o-bbbbbbbbbbbbbbbbbbbb'
+  const swept = stripDanglingRecallMarkers(
+    'head\n'
+      + `[source clipped for summarization; recallId=${known}]\n`
+      + `[derived note clipped; recallId=${stale}]\n`
+      + `[retained omission pointers (first 8 of 12): recallId=${stale}]`,
+    new Set([known]),
+  )
+  assert.equal(swept.text.includes(stale), false, 'a marker with no record must not survive')
+  assert.equal(swept.text.includes(known), true, 'a marker with a committed record stays')
+  assert.equal(swept.removed, 1)
+  assert.deepEqual(swept.ids, [stale])
+  assert.equal(swept.text.includes('retained omission pointers'), false,
+    'a pointer list emptied by the removal is dropped instead of leaving a dangling shell')
+  assert.match(swept.text, /\[derived note clipped\]/)
+  // Text with nothing to remove is returned untouched, so the common case
+  // cannot be perturbed by the cleanup passes.
+  const clean = `note recallId=${known}`
+  const unchanged = stripDanglingRecallMarkers(clean, new Set([known]))
+  assert.equal(unchanged.text, clean)
+  assert.equal(unchanged.removed, 0)
+})
+
+test('a stale recall marker the model copies forward never reaches the committed checkpoint', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-dangling-marker-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const calls = []
+  const stale = 'o-0123456789abcdef0123'
+  const instructionOf = call => call.messages.at(-1)?.content?.[0]?.text ?? ''
+  const ctx = ctxWithScript(options => {
+    const text = instructionOf(options)
+    if (/Condense part \d+ of \d+/.test(text)) {
+      // The model copies a marker whose record no longer exists, which used to
+      // reach the final prompt and then the committed checkpoint verbatim.
+      return `short staged note\n[source clipped for summarization; recallId=${stale}]`
+    }
+    if (/Merge these partial notes/.test(text)) return 'short merged note'
+    return 'short consolidated checkpoint'
+  }, calls, 3_000)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const messages = Array.from({ length: 4 }, (_, index) => ({
+    role: 'user',
+    content: [{ type: 'text', text: `Section ${index}: ${'detail '.repeat(900)}` }],
+  }))
+  const result = await summarizeCurator(ctx, config, {
+    messages,
+    messageSeqs: messages.map((_, index) => index + 1),
+  }, { session, options: {} })
+  assert.equal(result.meta.usedHierarchy, true)
+  assert.equal(result.meta.omissions.some(item => item.id === stale), false)
+  assert.equal(result.meta.dangling, 1, 'the removed marker must be reported')
+  assert.ok(result.meta.warnings.some(warning => /recallId marker/.test(warning)),
+    'one warning must explain the removed marker')
+  const finalCall = calls.filter(call => /## Open Threads/.test(instructionOf(call))).at(-1)
+  assert.ok(finalCall, 'the final checkpoint request must be sent')
+  const finalPrompt = finalCall.messages
+    .map(message => (message.content ?? []).map(block => block.text ?? '').join(''))
+    .join('\n')
+  assert.equal(finalPrompt.includes(stale), false,
+    'the model must never be asked to copy a marker whose record is gone')
+  const visible = result.summary.map(block => block.text).join('\n')
+  assert.equal(visible.includes(stale), false, 'the committed checkpoint must not carry the dangling marker')
+  assert.match(visible, /short consolidated checkpoint/)
 })

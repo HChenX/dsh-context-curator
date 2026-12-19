@@ -118,39 +118,36 @@ export async function confirmFlush(flush, timeoutMs = DEFAULT_FLUSH_TIMEOUT_MS) 
  * the rollback. The flush failure stays the top-level error (it owns the
  * durability meaning and its code), the original failure is attached through
  * the cause chain and both texts remain in the message.
+ *
+ * The flush error is host-owned evidence: it is never rewritten in place.
+ * A new wrapper carries the durability code, the original failure as its
+ * cause, and the untouched flush error (including its own cause chain) as
+ * `flushFailure`.
  */
 function secondaryFlushFailure(original, flushError) {
   const originalText = errorText(original)
-  if (flushError === null || (typeof flushError !== 'object' && typeof flushError !== 'function')) {
-    return new Error(
-      `context-curator: the session durability barrier failed after: ${originalText}; `
-      + `the flush itself failed with: ${String(flushError)}`,
-      { cause: original },
-    )
-  }
-  if (flushError.cause === undefined) {
-    try {
-      flushError.cause = original
-    } catch {
-      // A frozen flush error keeps its own shape; the message below still
-      // names the original failure.
-    }
-  } else {
-    try {
-      if (flushError.originalFailure === undefined) flushError.originalFailure = original
-    } catch {
-      // Same as above: diagnostics never replace the durability failure.
-    }
-  }
-  try {
-    const flushText = flushError instanceof Error ? flushError.message : String(flushError)
-    if (!flushText.includes(originalText)) {
-      flushError.message = `${flushText}; original failure: ${originalText}`
-    }
-  } catch {
-    // A read-only error keeps its message; the cause chain still carries both.
-  }
-  return flushError
+  const flushText = errorText(flushError)
+  const failure = new Error(
+    `context-curator: the session durability barrier failed after: ${originalText}; `
+    + `the flush itself failed with: ${flushText}`,
+    { cause: original },
+  )
+  // A curator-coded flush failure keeps its own durability code. A raw host
+  // code (EIO, ENOSPC, ...) is recorded as host evidence while the wrapper
+  // states what it means for the curator, exactly like hostPersistenceFailure.
+  const flushCode = typeof flushError?.code === 'string' && flushError.code.length > 0
+    ? flushError.code
+    : undefined
+  failure.code = flushCode !== undefined && flushCode.startsWith('CURATION_')
+    ? flushCode
+    : 'CURATION_PERSISTENCE_UNCERTAIN'
+  failure.originalFailure = original
+  failure.flushFailure = flushError
+  const hostCode = typeof flushError?.hostCode === 'string' && flushError.hostCode.length > 0
+    ? flushError.hostCode
+    : flushCode !== undefined && flushCode !== failure.code ? flushCode : undefined
+  if (hostCode !== undefined) failure.hostCode = hostCode
+  return failure
 }
 
 function sleep(milliseconds) {
@@ -164,10 +161,26 @@ function sleep(milliseconds) {
  */
 async function releaseTaskLease(lease, session, options) {
   if (lease === null || lease === undefined) return null
+  if (typeof lease.release !== 'function') {
+    // A handle that cannot release the lock is a broken contract, not a
+    // successful cleanup. Report it and still return the task outcome: the
+    // missing method is host evidence, not the compaction's result.
+    const unsupported = new Error(
+      'context-curator: the session lease handle cannot release the lock because it has no release() method',
+    )
+    unsupported.code = 'CURATION_LEASE_RELEASE_UNSUPPORTED'
+    unsupported.reason = 'lease-release-unsupported'
+    try {
+      options?.onReleaseError?.(session, unsupported, lease)
+    } catch {
+      // Reporting a cleanup contract gap must never change the task outcome.
+    }
+    return null
+  }
   let failure = null
   for (let attempt = 0; attempt < LEASE_RELEASE_ATTEMPTS; attempt += 1) {
     try {
-      await lease.release?.(attempt === 0 ? {} : { gateWaitMs: LEASE_RELEASE_RETRY_GATE_WAIT_MS })
+      await lease.release(attempt === 0 ? {} : { gateWaitMs: LEASE_RELEASE_RETRY_GATE_WAIT_MS })
       return null
     } catch (error) {
       failure = error
@@ -982,6 +995,99 @@ function validateLogOnlyCheckpoint(session, log, txnLike) {
   return validateStandingCheckpointLog(session, log, txnLike, preconditions)
 }
 
+/** The checkpoint lifecycle described by the durable start marker. */
+function lifecycleOf(log, txn) {
+  return {
+    compactionId: txn.txnId,
+    ...(log.start.data?.sourceCommandId === undefined
+      ? {}
+      : { sourceCommandId: log.start.data.sourceCommandId }),
+    turn: log.start.data?.turn ?? null,
+  }
+}
+
+/**
+ * Validate a never-replaced summary that the append batch already landed.
+ *
+ * The surface was never replaced, so this marker is log-only evidence that may
+ * be closed as a retryable failure. It must nonetheless be provably this
+ * transaction's summary for the frozen range: every field that can be
+ * recomputed from the log is checked against the sidecar preconditions. When
+ * the sidecar still holds the exact private summary result (summary_ready or
+ * committing) the payload must additionally match it byte for byte. That
+ * result is absent when a crash lost the `summary_ready` write while leaving
+ * `intent`/`summary_started` behind; those states then rely on the recomputable
+ * fields alone, which is why no text is trusted either way.
+ */
+function validateResidualSummary(session, log, txn) {
+  if (log.summary === undefined) return null
+  const summaryData = log.summary.data
+  if (summaryData === null || typeof summaryData !== 'object' || Array.isArray(summaryData)) {
+    throw recoveryRequired('the residual summary event has no structured payload')
+  }
+  validateSummaryResult(
+    { summary: summaryData.summary },
+    message => recoveryRequired(`the residual summary event is invalid: ${message}`),
+  )
+  if (summaryData.compactionId !== txn.txnId) {
+    throw recoveryRequired('the residual summary event belongs to another transaction')
+  }
+  if ((summaryData.sourceCommandId ?? undefined) !== (log.start.data?.sourceCommandId ?? undefined)) {
+    throw recoveryRequired('the residual summary event source command does not match the start marker')
+  }
+  const preconditions = validateSidecarPreconditions(session, txn)
+  if (!isDeepStrictEqual(summaryData.shadowedRange, {
+    start: preconditions.start,
+    end: preconditions.end,
+  }) || !isDeepStrictEqual(summaryData.shadowedSeqs, preconditions.shadowedSeqs)
+    || (preconditions.shadowedTokenCount !== undefined
+      && summaryData.shadowedTokenCount !== preconditions.shadowedTokenCount)) {
+    throw recoveryRequired('the residual summary event does not match the saved checkpoint range')
+  }
+  if (!isDeepStrictEqual(
+    summaryData.provenance,
+    summaryProvenance(session, preconditions.shadowedSeqs),
+  )) {
+    throw recoveryRequired('the residual summary provenance does not match the selected history range')
+  }
+  const eventCount = Number(session.seq)
+  for (const seq of preconditions.shadowedSeqs) {
+    if (!Number.isSafeInteger(seq) || seq < 0 || seq >= eventCount
+      || !isSurfaceEligibleType(eventAt(session, seq)?.type)) {
+      throw recoveryRequired('the residual summary range does not match model-visible surface events in the log')
+    }
+  }
+  if (txn.summaryResult !== undefined) {
+    validateSummaryResult(txn.summaryResult)
+    const expectedSummary = summaryPayload(
+      session, txn.txnId, lifecycleOf(log, txn), txn.summaryResult, preconditions, preconditions,
+    )
+    if (!isDeepStrictEqual(summaryData, expectedSummary)) {
+      throw recoveryRequired('the residual summary event contradicts the persisted summary sidecar')
+    }
+  }
+  return preconditions
+}
+
+/**
+ * Whether a pending checkpoint can only be downgraded, never completed.
+ *
+ * A crash between the summary and its replacement leaves a log prefix whose
+ * surface was never replaced. DSH closes an interrupted turn when it reopens a
+ * crashed log; a manual checkpoint has no turn, so a later session lifecycle
+ * (seed) is its staleness evidence. Both kinds are downgraded for the same
+ * reason: the checkpoint can no longer be completed inside the lifecycle that
+ * produced it, and retrying it is safe because nothing was replaced.
+ */
+function stalePendingCheckpoint(entry, log, txn) {
+  if (log.start === undefined) return false
+  const seedRolled = entry.latestSeed !== undefined && entry.latestSeed > log.start.seq
+  if (txn.kind !== 'automatic' && txn.kind !== 'manual') return false
+  if (txn.kind === 'manual') return seedRolled
+  const turn = log.start.data?.turn
+  return seedRolled || (typeof turn === 'number' && entry.openTurn !== turn)
+}
+
 /**
  * Finish a transaction whose exact summary was persisted before a crash.
  * Never calls the summarizer. Existing start/summary/replacement/end events
@@ -1016,56 +1122,57 @@ export async function recoverSavedTransaction(options) {
     validateStandingCheckpointLog(session, log, txn, preconditions)
     return { status: 'already-committed', compactionId: txn.txnId }
   }
-  if (txn.state !== 'summary_ready' && txn.state !== 'committing') {
+  // `intent`, `summary_started` and `failed` only reach this function when this
+  // transaction's log already carries markers (see prepareForCompaction): a
+  // crash that lost sidecar writes can leave those states beside a residual
+  // summary prefix (downgraded below) or beside the complete published
+  // checkpoint (reconciled forward below). Everything in between stays fatal.
+  const pendingStates = txn.state === 'intent' || txn.state === 'summary_started'
+    || txn.state === 'summary_ready' || txn.state === 'committing'
+    || txn.state === 'failed'
+  if (!pendingStates) {
     throw recoveryRequired(`transaction state ${JSON.stringify(txn.state)} is not recoverable automatically`)
   }
   // DSH closes an interrupted turn with a synthetic turn/end when it reopens a
-  // crashed log. A pending automatic checkpoint that can no longer be completed
-  // inside its original turn is downgraded to a retryable failure instead of
-  // wedging every later compaction. `compactRangeDurable` writes summary,
+  // crashed log. A pending checkpoint that can no longer be completed inside
+  // the lifecycle that produced it is downgraded to a retryable failure instead
+  // of wedging every later compaction. `compactRangeDurable` writes summary,
   // replacement and closing marker as one append batch, so a crash can leave
   // the legal prefix "summary landed, replacement missing"; that prefix is
   // validated against the sidecar (or left for an operator) and closed with an
-  // error marker, because the surface was never replaced.
-  if (txn.kind === 'automatic' && !log.duplicate && log.start !== undefined
-    && log.replacement === undefined) {
+  // error marker, because the surface was never replaced. Automatic and manual
+  // checkpoints share this decision: a manual checkpoint has no turn, so a new
+  // session lifecycle is its staleness evidence.
+  // A `failed` record is never downgraded again: it already carries the
+  // terminal decision, and only the complete-log reconciliation below may
+  // overturn it.
+  if (txn.state !== 'failed'
+    && !log.duplicate && log.start !== undefined && log.replacement === undefined) {
     const entry = inspectEntryState(session)
-    const turn = log.start.data?.turn
-    const stale = typeof turn === 'number'
-      && (entry.openTurn !== turn
-        || (entry.latestSeed !== undefined && entry.latestSeed > log.start.seq))
-    if (stale) {
+    if (stalePendingCheckpoint(entry, log, txn)) {
       validateStartAgainstSidecar(log, txn)
-      const lifecycle = {
-        compactionId: txn.txnId,
-        ...(log.start.data?.sourceCommandId === undefined
-          ? {}
-          : { sourceCommandId: log.start.data.sourceCommandId }),
-        turn: turn ?? null,
-      }
+      // The lifecycle is derived from the durable start marker, which
+      // validateStartAgainstSidecar just checked against the sidecar.
+      const lifecycle = lifecycleOf(log, txn)
       // A summary that landed without its replacement may only be closed when
-      // it is byte-for-byte the validated summary this transaction froze. Any
-      // other summary is contradictory evidence that needs an operator.
-      if (log.summary !== undefined) {
-        if (txn.summaryResult === undefined) {
-          throw recoveryRequired('the residual summary event has no persisted summary result to validate it')
-        }
-        validateSummaryResult(txn.summaryResult)
-        const summaryPreconditions = validateSidecarPreconditions(session, txn)
-        const expectedSummary = summaryPayload(
-          session, txn.txnId, lifecycle, txn.summaryResult, summaryPreconditions, summaryPreconditions,
-        )
-        if (!isDeepStrictEqual(log.summary.data, expectedSummary)) {
-          throw recoveryRequired('the residual summary event contradicts the persisted summary sidecar')
-        }
-      }
+      // it is provably the summary this transaction produced for its frozen
+      // range. Any other summary is contradictory evidence for an operator.
+      validateResidualSummary(session, log, txn)
       if (log.end !== undefined && log.end.data?.error === undefined) {
         throw recoveryRequired('a successful compaction end exists without its replacement event')
       }
+      // Manual checkpoints record an explicit downgrade reason so operators can
+      // tell a lifecycle rollover apart from the automatic turn-ended path.
+      const manual = txn.kind === 'manual'
+      const downgradeReason = manual
+        ? 'manual-checkpoint-rollover-before-commit'
+        : 'automatic-turn-ended-before-commit'
       if (log.end === undefined) {
         session.append('compaction/end', {
           ...lifecycle,
-          error: 'curator downgraded a stale automatic checkpoint before surface replacement',
+          error: manual
+            ? 'curator downgraded a manual checkpoint from a previous session lifecycle before surface replacement'
+            : 'curator downgraded a stale automatic checkpoint before surface replacement',
         })
       }
       // The close marker is part of the log authority. Only a host-confirmed
@@ -1079,14 +1186,16 @@ export async function recoverSavedTransaction(options) {
         : closedLog.summary !== undefined && isDeepStrictEqual(closedLog.summary.data, log.summary.data)
       if (closedLog.duplicate || !summaryMatches || closedLog.replacement !== undefined
         || closedLog.end === undefined || closedLog.end.data?.error === undefined) {
-        throw recoveryRequired('the stale automatic transaction could not be closed cleanly for retry')
+        throw recoveryRequired(`the stale ${manual ? 'manual' : 'automatic'} transaction could not be closed cleanly for retry`)
       }
       let pruneWarnings = []
       if (config !== undefined) {
         store.update(config, txn.sessionId, txn.txnId, {
           state: 'failed',
-          reason: 'automatic-turn-ended-before-commit',
-          error: 'curator recovered an automatic transaction whose turn ended before its checkpoint could be committed; a retry is allowed',
+          reason: downgradeReason,
+          error: manual
+            ? 'curator recovered a manual transaction whose session lifecycle ended before its checkpoint could be committed; a retry is allowed'
+            : 'curator recovered an automatic transaction whose turn ended before its checkpoint could be committed; a retry is allowed',
           failedAt: new Date().toISOString(),
           closeFlushedAt: new Date().toISOString(),
           recoveredAt: new Date().toISOString(),
@@ -1108,10 +1217,22 @@ export async function recoverSavedTransaction(options) {
       return {
         status: 'recovered-failed',
         compactionId: txn.txnId,
-        reason: 'automatic-turn-ended-before-commit',
+        reason: downgradeReason,
         ...(pruneWarnings.length === 0 ? {} : { transactionStoreWarnings: pruneWarnings }),
       }
     }
+  }
+  // Forward-only reconciliation: a stored view that never recorded the
+  // published summary (or recorded it as failed) may only be promoted when the
+  // append-only log proves the complete start/summary/replacement/end
+  // lifecycle. Any missing marker, a replacement attributed to another
+  // compaction id or an out-of-order log stays with the operator
+  // (validateStandingCheckpointLog below revalidates the whole lifecycle before
+  // the promotion).
+  const forwardFromLog = txn.state === 'intent' || txn.state === 'summary_started'
+    || txn.state === 'failed'
+  if (forwardFromLog && !log.committed) {
+    throw recoveryRequired(`transaction state ${JSON.stringify(txn.state)} is not recoverable automatically`)
   }
   validateLogOrder(log)
   if (log.start === undefined) {
@@ -1143,7 +1264,13 @@ export async function recoverSavedTransaction(options) {
         committedAt: new Date().toISOString(),
         reconciledAt: new Date().toISOString(),
         reconciledFromLog: true,
-      })
+        // A record promoted out of a stored pending/failed view keeps the fact
+        // explicit and drops its degradation evidence, so no later reader
+        // treats the now-published checkpoint as an uncommitted residual.
+        ...(forwardFromLog
+          ? { reconciledFromState: txn.state, residualSummary: undefined }
+          : {}),
+      }, forwardFromLog ? { reconcileFromLog: true } : {})
       const summaryData = log.summary.data
       const stageKey = summaryData.summaryMeta?.stageKey
         ?? txn.summaryResult?.meta?.stageKey

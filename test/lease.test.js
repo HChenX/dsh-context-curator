@@ -19,6 +19,10 @@ function deadOwner(token = 'dead') {
   })
 }
 
+function delay(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds))
+}
+
 test('one session has one filesystem writer lease across serializer instances', async () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-lease-'))
   const config = { stateDir }
@@ -231,6 +235,27 @@ test('a millisecond record is never compared across different start-evidence sou
   ), 'alive', 'our own generation still compares against itself')
 })
 
+test('a fabricated generation never inherits this process OS start evidence', () => {
+  const env = leaseEnvironment()
+  // A test double (or any caller) that declares its own process start does not
+  // describe this process, so publishing this process's real OS start would make
+  // a fabricated generation comparable with the machine's live PID.
+  const fabricated = buildLeaseOwner('fabricated', env, {
+    pid: process.pid,
+    procStart: env.identity.procStart - 60_000,
+  })
+  assert.equal('procStartOs' in fabricated, false)
+  assert.equal('startSourceOs' in fabricated, false)
+  assert.equal(fabricated.procStart, env.identity.procStart - 60_000)
+  // A real record of this process does publish the peer-observable OS value,
+  // which is what makes a same-generation record comparable from another process
+  // on Windows/macOS (where the uptime estimate is not a peer-observable value).
+  const own = buildLeaseOwner('own', env)
+  const expectedComparable = Number.isFinite(own.procStartOs)
+  assert.equal(expectedComparable, 'startSourceOs' in own,
+    'the OS evidence and its source marker are published together or not at all')
+})
+
 test('a failed release relinquishes the handle instead of leaving a usable stale writer', async () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-lease-fence-'))
   const config = { stateDir }
@@ -253,4 +278,108 @@ test('a failed release relinquishes the handle instead of leaving a usable stale
   const next = await acquireSessionLease(config, session)
   assert.notEqual(next.token, lease.token)
   await next.release()
+})
+
+test('a live holder heartbeats its record so an unprovable identity is never freed by age', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-lease-heartbeat-'))
+  const config = { stateDir }
+  const session = { id: 'heartbeat-session' }
+  const lease = await acquireSessionLease(config, session, { heartbeatIntervalMs: 20 })
+  const ownerPath = path.join(lease.directory, 'owner.json')
+  try {
+    const first = JSON.parse(readFileSync(ownerPath, 'utf8'))
+    assert.ok(Number.isFinite(Date.parse(first.heartbeatAt)), 'the published record carries its heartbeat time')
+    await delay(150)
+    const refreshed = JSON.parse(readFileSync(ownerPath, 'utf8'))
+    assert.equal(refreshed.token, first.token, 'the heartbeat never rewrites the owner identity')
+    assert.equal(refreshed.startedAt, first.startedAt, 'only freshness is refreshed, never the generation itself')
+    assert.ok(Date.parse(refreshed.heartbeatAt) > Date.parse(first.heartbeatAt),
+      'the heartbeat advances the freshness field a peer reads')
+    // A peer whose start probe failed (a loaded host where the shell probe times
+    // out) cannot compare this generation, so its state is 'unknown'. The young
+    // heartbeat is the only thing standing between it and an age-based steal.
+    const reclaims = []
+    await assert.rejects(
+      acquireSessionLease(config, session, {
+        processAlive: () => true,
+        processStart: () => null,
+        leaseStaleMs: 1_000,
+        hooks: { onStaleReclaim: event => reclaims.push(event) },
+      }),
+      error => error.code === 'COMPACTION_BUSY' && error.reason === 'lease-identity-unknown',
+    )
+    assert.deepEqual(reclaims, [], 'a heartbeating owner is never reported as stale')
+    assert.equal(JSON.parse(readFileSync(ownerPath, 'utf8')).token, lease.token)
+    assert.equal(lease.isHeld(), true)
+  } finally {
+    await lease.release()
+  }
+})
+
+test('an unprovable owner that stopped heartbeating is reclaimed after the stale window and its handle is fenced', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-lease-suspended-'))
+  const config = { stateDir }
+  const session = { id: 'suspended-session' }
+  // The heartbeat interval outlives this test on purpose: a suspended holder
+  // (debugger break, host stall) stops refreshing its record, which is exactly
+  // the state written below.
+  const suspended = await acquireSessionLease(config, session, { heartbeatIntervalMs: 60_000 })
+  const directory = suspended.directory
+  const ownerPath = path.join(directory, 'owner.json')
+  const record = JSON.parse(readFileSync(ownerPath, 'utf8'))
+  const longAgo = new Date(Date.now() - 10 * 60_000).toISOString()
+  writeFileSync(ownerPath, JSON.stringify({
+    ...record,
+    heartbeatAt: longAgo,
+    publishedAt: longAgo,
+    startedAt: longAgo,
+  }))
+  const reclaims = []
+  const next = await acquireSessionLease(config, session, {
+    processAlive: () => true,
+    processStart: () => null,
+    leaseStaleMs: 60_000,
+    hooks: { onStaleReclaim: event => reclaims.push(event) },
+  })
+  assert.equal(reclaims.length, 1, 'reclaiming a holder that could not be proven dead is reported, not silent')
+  assert.equal(reclaims[0].event, 'lease-stale-reclaim')
+  assert.equal(reclaims[0].path, directory)
+  assert.ok(reclaims[0].ageMs >= 60_000)
+  assert.notEqual(next.token, suspended.token)
+  // The suspended generation is fenced closed: it can never claim the session
+  // again and its cleanup never deletes the new owner's record.
+  assert.equal(suspended.isHeld(), false)
+  assert.equal(isSessionLeaseHeld(config, session, suspended), false)
+  await suspended.release()
+  assert.equal(JSON.parse(readFileSync(ownerPath, 'utf8')).token, next.token)
+  assert.equal(next.isHeld(), true)
+  await next.release()
+})
+
+test('a release whose abandon marker cannot be written reports manual recovery instead of a clean relinquish', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-lease-marker-'))
+  const config = { stateDir }
+  const session = { id: 'marker-failure' }
+  const lease = await acquireSessionLease(config, session, {
+    hooks: { afterReleaseObserved: () => { throw new Error('simulated release failure') } },
+  })
+  const directory = lease.directory
+  // A directory where the marker file belongs makes the marker write impossible.
+  mkdirSync(`${directory}.abandon`)
+  const failure = await lease.release().then(() => null, error => error)
+  assert.ok(failure instanceof Error)
+  assert.match(failure.message, /simulated release failure/)
+  assert.equal(lease.relinquished, true, 'the handle is still frozen so it cannot write through the lease')
+  assert.equal(lease.abandonMarker, false, 'but the relinquish is not recorded on disk')
+  assert.equal(failure.abandonMarker, false)
+  assert.equal(failure.manualRecoveryRequired, true, 'the caller must learn that recovery needs a human')
+  // Without a marker the next acquisition must refuse a record it cannot prove
+  // dead instead of guessing, which is the concrete cost of the failed write.
+  await assert.rejects(
+    acquireSessionLease(config, session, { processAlive: () => true, processStart: () => null }),
+    error => error.code === 'COMPACTION_BUSY' && error.reason === 'lease-identity-unknown',
+  )
+  // This process still owns that generation; only the harness may clear it.
+  rmSync(directory, { recursive: true, force: true })
+  rmSync(`${directory}.abandon`, { recursive: true, force: true })
 })

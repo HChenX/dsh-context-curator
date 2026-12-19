@@ -44,6 +44,18 @@ const KNOWN_STATES = new Set([
 // `failed` -> `summary_ready` is the explicit reopen path used after a failure
 // whose log proved nothing was published. Every other backward or unknown
 // transition is rejected before any terminal witness is touched.
+//
+// `summary_started` -> `committed` and `failed` -> `committed` are deliberately
+// absent: a stored view that never recorded the published summary, or that
+// recorded it as failed, may only be promoted by the explicit reconcile-forward
+// option below, with the landing coordinates of the complete
+// start/summary/replacement/end log that proves the publication.
+//
+// `intent` -> `committed` stays in the table for direct callers (tests and
+// migration tooling that construct a terminal record without a log). A
+// production recovery path must not use it: it must pass `reconcileFromLog`
+// with validated landing coordinates so the promotion is tied to the appended
+// evidence.
 const ALLOWED_STATE_TRANSITIONS = Object.freeze({
   intent: new Set(['intent', 'summary_started', 'summary_ready', 'committing', 'committed', 'failed', 'uncertain']),
   summary_started: new Set(['summary_started', 'summary_ready', 'failed', 'uncertain']),
@@ -54,6 +66,13 @@ const ALLOWED_STATE_TRANSITIONS = Object.freeze({
   uncertain: new Set(['uncertain']),
 })
 const UNPUBLISHED_ROLLBACK_STATES = new Set(['summary_ready', 'committing'])
+// Stored views whose sidecar never recorded the published summary: either the
+// write that would have recorded it was lost (`intent`/`summary_started`), or
+// the record already claimed a failure (`failed`). A complete log can still
+// prove that the checkpoint landed; promoting them to `committed` requires the
+// explicit reconcile-forward option plus the landing coordinates, so an error
+// path can never silently publish one of them.
+const RECONCILE_FORWARD_STATES = new Set(['intent', 'summary_started', 'failed'])
 // Identity, schema and bookkeeping fields are owned by the store. A patch may
 // never rewrite them, even to the value they already hold.
 const IMMUTABLE_PATCH_FIELDS = Object.freeze([
@@ -204,6 +223,30 @@ function recoveryConflict(message) {
   return error
 }
 
+/**
+ * Reconcile-forward evidence: the published lifecycle coordinates of the
+ * complete start/summary/replacement/end log plus the explicit
+ * `reconciledFromLog` marker. Without them the promotion is refused, so a
+ * summary_started sidecar cannot be turned into a commit by a stray call.
+ */
+function assertReconcileLanding(patch, txnId) {
+  const landing = patch.landing
+  const invalid = landing === null || typeof landing !== 'object' || Array.isArray(landing)
+    || patch.reconciledFromLog !== true
+    || !Number.isSafeInteger(landing.startSeq)
+    || !Number.isSafeInteger(landing.summarySeq)
+    || !Number.isSafeInteger(landing.endSeq)
+    || !(landing.startSeq < landing.summarySeq && landing.summarySeq < landing.endSeq)
+    || !Array.isArray(landing.shadowedSeqs)
+    || landing.shadowedSeqs.length === 0
+    || landing.shadowedSeqs.some(seq => !Number.isSafeInteger(seq))
+  if (invalid) {
+    throw recoveryConflict(
+      `refusing to reconcile transaction ${txnId} from the log without validated landing coordinates`,
+    )
+  }
+}
+
 export function beginTransaction(config, record) {
   if (record === null || typeof record !== 'object' || Array.isArray(record)) {
     throw new StateStoreError(
@@ -291,11 +334,20 @@ export function updateTransaction(config, sessionId, txnId, patch, options = {})
   const unpublishedRollback = options.allowUnpublishedRollback === true
     && UNPUBLISHED_ROLLBACK_STATES.has(current.state)
     && requestedState === 'failed'
+  // Reconcile-forward: a complete append-only log proves that this transaction
+  // published its checkpoint even though the sidecar write that recorded the
+  // summary was lost. Only the explicit option with validated landing
+  // coordinates may promote such a stored view; it is forward-only and never
+  // touches a terminal record.
+  const reconcileForward = options.reconcileFromLog === true
+    && requestedState === 'committed'
+    && RECONCILE_FORWARD_STATES.has(current.state)
+  if (reconcileForward) assertReconcileLanding(patch, txnId)
   const allowed = ALLOWED_STATE_TRANSITIONS[current.state]
   if (allowed === undefined) {
     throw recoveryConflict(`transaction ${txnId} has unknown stored state ${JSON.stringify(current.state)}`)
   }
-  if (!allowed.has(requestedState) && !unpublishedRollback) {
+  if (!allowed.has(requestedState) && !unpublishedRollback && !reconcileForward) {
     throw recoveryConflict(
       `refusing to downgrade transaction ${txnId} from ${current.state} to ${requestedState}`,
     )

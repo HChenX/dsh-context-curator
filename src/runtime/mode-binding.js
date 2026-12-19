@@ -440,6 +440,25 @@ function loaderEntries(loader) {
   return Object.values(loader?.store ?? {})
 }
 
+/**
+ * Teardown abort gate. A runtime that is already being disposed must not start
+ * another declaration write: the last such write could land after teardown
+ * restored the original and leave a Curator-owned declaration in an unloaded
+ * host. Every write site consults this immediately before dispatching, so at
+ * most an already-dispatched host update can still settle; the caller's own
+ * rollback path restores exactly that write.
+ */
+function assertNotAborted(options) {
+  if (typeof options?.abort === 'function' && options.abort() === true) {
+    throw new TakeoverError(
+      'CURATOR_TAKEOVER_ABORTED',
+      'runtime-disposed',
+      'context-curator: takeover aborted because the runtime is being torn down',
+      { aborted: true },
+    )
+  }
+}
+
 export function entryKey(entry) {
   try {
     if (typeof entry?.id === 'string' && entry.id.length > 0) return entry.id
@@ -631,6 +650,7 @@ export async function disarmLoadedPresets(loader, report = () => {}, options = {
       entryId: id,
       presetId: typeof live?.id === 'string' ? live.id : null,
     }
+    assertNotAborted(options)
     options.onUpdateStart?.(id, [liveDigest, targetDigest])
     try {
       await withHostDeadline(() => loader.update(id, { config: target.config }), {
@@ -645,6 +665,9 @@ export async function disarmLoadedPresets(loader, report = () => {}, options = {
       binding.applied = target.config
       binding.appliedDigest = targetDigest
       result.bindings.set(id, binding)
+      // Publish ownership immediately: a teardown that begins while this pass
+      // is still running must be able to restore this exact edit.
+      options.onBinding?.(id, binding)
       result.disarmed.push(id)
       report('mode-disarmed', { entry: id })
     } catch (error) {
@@ -656,6 +679,7 @@ export async function disarmLoadedPresets(loader, report = () => {}, options = {
         binding.applied = target.config
         binding.appliedDigest = targetDigest
         result.bindings.set(id, binding)
+        options.onBinding?.(id, binding)
         result.disarmed.push(id)
         report('mode-disarmed', { entry: id })
       } else {
@@ -709,6 +733,7 @@ async function rollbackApplied(loader, bindings, report = () => {}, options = {}
       }
       saved.applied = target.config
       saved.appliedDigest = targetDigest
+      options.onBinding?.(id, saved)
       reportResult.disarmed.push(id)
       report('mode-disarmed', { entry: id })
     } catch (error) {
@@ -718,6 +743,7 @@ async function rollbackApplied(loader, bindings, report = () => {}, options = {}
         // error. The postcondition is what matters; own that exact content.
         saved.applied = target.config
         saved.appliedDigest = targetDigest
+        options.onBinding?.(id, saved)
         reportResult.disarmed.push(id)
         report('mode-disarmed', { entry: id })
       } else {
@@ -839,6 +865,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         conflict.code = 'CURATOR_TAKEOVER_CONFLICT'
         throw conflict
       }
+      assertNotAborted(options)
       updateAttempted = true
       options.onUpdateStart?.(plan.entryId, [plan.liveDigest, plan.appliedDigest])
       let ownUpdateActive = true
@@ -892,6 +919,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
           presetId: plan.presetId,
           ...(appliedState === 'inactive' ? { disarmOnly: true } : {}),
         })
+        options.onBinding?.(plan.entryId, bindings.get(plan.entryId))
       }
       const disarmCandidates = new Map(bindings)
       if (updateAttempted && failedDigest === plan.originalDigest && !bindings.has(plan.entryId)) {
@@ -976,6 +1004,14 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
       wrapped.bindings = ownedNow
       wrapped.cause = error
       wrapped.residualNative = residualNative
+      if (error?.details?.aborted === true) {
+        // Keep the abort identity: this is an unload, not a provider failure.
+        // The runtime must not schedule a retry or a fail-closed sweep for it,
+        // and it decides on its own whether teardown still owns the restore.
+        wrapped.code = 'CURATOR_TAKEOVER_ABORTED'
+        wrapped.reason = 'runtime-disposed'
+        wrapped.details = { ...wrapped.details, aborted: true }
+      }
       if (externallyModified.length > 0) wrapped.externallyModified = externallyModified
       report('mode-bind-failed', {
         entry: plan.entryId,
@@ -999,6 +1035,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         presetId: plan.presetId,
         disarmOnly: true,
       })
+      options.onBinding?.(plan.entryId, bindings.get(plan.entryId))
       appliedCount += 1
     } else {
       bindings.set(plan.entryId, {
@@ -1009,6 +1046,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         entryId: plan.entryId,
         presetId: plan.presetId,
       })
+      options.onBinding?.(plan.entryId, bindings.get(plan.entryId))
       appliedCount += 1
     }
     coverage.push({

@@ -68,6 +68,28 @@ window.__ModuleLoader__.load({
       summaryLanguage: 'en',
     })
 
+    /**
+     * Host parity for the memory switch.
+     *
+     * `src/runtime/config.js` enables durable memory only for an explicit
+     * boolean `true` (`config.memory?.enabled === true`). The form must judge
+     * the same rule everywhere it decides the memory reserve: the budget
+     * pre-check, model-policy import validation and the import default. Mixing
+     * `!== false` here with `=== true` there let one view believe memory was on
+     * while the Host treated it as off, which changes the checkpoint reserve and
+     * therefore whether a write is accepted.
+     */
+    function memoryEnabledOf(value) {
+      return value?.memoryEnabled === true
+    }
+
+    /**
+     * Bound on the accepted-value history kept per field. Publications may
+     * arrive out of order, so a few accepted values must be remembered; a whole
+     * edit session must not be.
+     */
+    const MAX_OWN_VALUES = 8
+
     const EN = {
       'summary': 'Budget factors and switches. Defaults apply unless a per-model policy overrides them.',
       'loading': 'Reading settings…',
@@ -286,7 +308,7 @@ window.__ModuleLoader__.load({
       if (!(trigger > 0 && target > 0 && retain > 0 && shadow > 0)) return warnings
       const problem = factorBudgetProblem(
         { triggerPercent: trigger, targetPercent: target, retainPercent: retain, minShadowPercent: shadow },
-        value.memoryEnabled !== false,
+        memoryEnabledOf(value),
       )
       if (problem === undefined) return warnings
       if (problem.code === 'checkpoint-above-target') {
@@ -307,7 +329,7 @@ window.__ModuleLoader__.load({
       return warnings
     }
 
-    function validModelPolicies(value, memoryEnabled = true) {
+    function validModelPolicies(value, memoryEnabled = false) {
       if (!Array.isArray(value)) return false
       const factors = ['triggerPercent', 'targetPercent', 'retainPercent', 'minShadowPercent']
       const allowed = new Set(['provider', 'model', ...factors])
@@ -379,12 +401,20 @@ window.__ModuleLoader__.load({
      * Overlay writes the Host already accepted but whose snapshot publication
      * has not arrived yet.
      *
-     * Each entry keeps the accepted value and the snapshot value observed when
-     * it was created. An entry is dropped as soon as the snapshot reflects the
-     * accepted value, and also when the snapshot moves to a third value: another
-     * tab, profile or writer won, so overlaying the old value would show, export
-     * and relation-check a value the Host no longer has. The snapshot stays
-     * authoritative.
+     * Each entry keeps the accepted value, the snapshot value observed when it
+     * was created, and `own`: the values this page has had accepted for that
+     * field since. An entry is dropped as soon as the snapshot reflects the
+     * accepted value, and also when the snapshot moves to a value nobody here
+     * wrote: another tab, profile or writer won, so overlaying the old value
+     * would show, export and relation-check a value the Host no longer has.
+     * The snapshot stays authoritative.
+     *
+     * `own` closes a gap in that rule. Two quick edits both get accepted before
+     * either publication lands, so the second entry observed the pre-write
+     * snapshot, not the first accepted value. When the first write's publication
+     * then arrives, the snapshot moves to a value this page accepted, not to a
+     * third-party value; dropping the newer overlay there would discard the
+     * latest accepted value and export/预检 a state older than the Host's.
      */
     function pendingValueMatches(current, entry) {
       if (Object.is(current, entry)) return true
@@ -406,6 +436,29 @@ window.__ModuleLoader__.load({
       return { value: entry, observed: undefined }
     }
 
+    /**
+     * Values this page has had accepted for one pending entry's field, newest
+     * last and including the entry's own value. Bounded so a long edit session
+     * cannot grow the overlay record without limit; the oldest accepted values
+     * fall off first.
+     */
+    function ownValuesOf(entry) {
+      const normalized = pendingEntryOf(entry)
+      const own = Array.isArray(normalized.own) ? normalized.own : []
+      const values = [...own, normalized.value].filter(value => value !== undefined)
+      return values.length <= MAX_OWN_VALUES ? values : values.slice(-MAX_OWN_VALUES)
+    }
+
+    /**
+     * Build the pending entry for one accepted write. Earlier accepted values
+     * for the same field are carried forward so a publication of any of them is
+     * recognized as this page's own write.
+     */
+    function acceptedEntryOf(value, observed, previous) {
+      const previousEntry = previous === undefined ? { value: undefined, observed: undefined } : pendingEntryOf(previous)
+      return { value, observed, own: ownValuesOf({ ...previousEntry, value }) }
+    }
+
     function reconcilePending(snapshotValue, pending) {
       const remaining = {}
       let value = snapshotValue
@@ -414,9 +467,12 @@ window.__ModuleLoader__.load({
         const current = snapshotValue?.[key]
         // Published: the snapshot now carries the value we accepted.
         if (pendingValueMatches(current, entry.value)) continue
+        // Our own earlier write published first: that is not another writer
+        // winning, so the newest accepted overlay must survive.
+        const ownPublished = ownValuesOf(entry).some(candidate => pendingValueMatches(current, candidate))
         // Superseded: the snapshot moved away from both the value we accepted
         // and the value we observed before writing, so someone else won.
-        if (entry.observed !== undefined && !pendingValueMatches(current, entry.observed)) continue
+        if (!ownPublished && entry.observed !== undefined && !pendingValueMatches(current, entry.observed)) continue
         remaining[key] = entry
         if (value === snapshotValue) value = { ...snapshotValue }
         value[key] = entry.value
@@ -443,7 +499,7 @@ window.__ModuleLoader__.load({
      * @param {string} text
      * @returns {{ ok: true, values: Record<string, unknown>, unknown: string[] } | { ok: false, error: object }}
      */
-    function parseSettingsDocument(text, defaultMemoryEnabled = true) {
+    function parseSettingsDocument(text, defaultMemoryEnabled = false) {
       let parsed
       try {
         parsed = JSON.parse(text)
@@ -460,9 +516,12 @@ window.__ModuleLoader__.load({
 
       const values = {}
       const unknown = []
-      const memoryEnabled = source.memoryEnabled === false
-        ? false
-        : source.memoryEnabled === true ? true : defaultMemoryEnabled
+      // Same rule as the Host: only an explicit boolean `true` enables memory.
+      // A document without the field is judged against the caller's default
+      // (the live form value when the form imports its own export).
+      const memoryEnabled = typeof source.memoryEnabled === 'boolean'
+        ? memoryEnabledOf(source)
+        : defaultMemoryEnabled === true
       for (const [key, value] of Object.entries(source)) {
         if (key === 'modelPolicies') {
           if (!validModelPolicies(value, memoryEnabled)) return importFailure('policies')
@@ -686,6 +745,11 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(undefined)
       const [importText, setImportText] = React.useState('')
       const [importMessage, setImportMessage] = React.useState(undefined)
+      // Bumped after an accepted write so the controls re-render from the
+      // accepted overlay instead of waiting for the Host publication. Without
+      // it a checkbox or select snapped back to the published value and the
+      // user clicked again, producing a duplicate write.
+      const [, bumpOverlay] = React.useState(0)
       const queueRef = React.useRef(null)
       if (queueRef.current === null) queueRef.current = createSerialQueue()
       // Writes the Host accepted whose snapshot publication is still in flight.
@@ -704,6 +768,12 @@ window.__ModuleLoader__.load({
       const readOnly = snapshot.writable === false
       // Read-only snapshots still allow local export; only writing is disabled.
       const disabled = readOnly || busy !== undefined
+      // What the controls show: the published snapshot plus every accepted,
+      // not-yet-published write. Rendering the raw snapshot hid an accepted
+      // value until its publication arrived, so the control visibly bounced
+      // back and the user repeated the edit. Projection never mutates the
+      // pending map; the write/export paths prune it in `liveForm`.
+      const shown = reconcilePending(value, pendingRef.current).value
       const rejectedRelation = (candidate) => warningsFor(candidate, t)
       const reasonOf = error => error instanceof Error ? error.message : String(error)
       const liveForm = () => {
@@ -722,12 +792,14 @@ window.__ModuleLoader__.load({
       }
       const rememberPending = (actions, base, observed) => {
         for (const action of actions) {
-          pendingRef.current[action.field] = {
-            value: action.op === 'unset'
+          const previous = pendingRef.current[action.field]
+          pendingRef.current[action.field] = acceptedEntryOf(
+            action.op === 'unset'
               ? (base?.[action.field] ?? SCHEMA_DEFAULTS[action.field])
               : action.value,
-            observed: observed[action.field],
-          }
+            observed[action.field],
+            previous,
+          )
         }
       }
       const write = (field, next, label) => {
@@ -749,7 +821,8 @@ window.__ModuleLoader__.load({
               setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
               return false
             }
-            pendingRef.current[field] = { value: next, observed }
+            pendingRef.current[field] = acceptedEntryOf(next, observed, previous)
+            bumpOverlay(revision => revision + 1)
             return true
           } catch (error) {
             if (hadPrevious) pendingRef.current[field] = previous
@@ -779,7 +852,8 @@ window.__ModuleLoader__.load({
               setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
               return false
             }
-            pendingRef.current[field] = { value: restored, observed }
+            pendingRef.current[field] = acceptedEntryOf(restored, observed, previous)
+            bumpOverlay(revision => revision + 1)
             return true
           } catch (error) {
             if (hadPrevious) pendingRef.current[field] = previous
@@ -862,6 +936,7 @@ window.__ModuleLoader__.load({
                 return false
               }
               rememberPending(actions, live.base, observed)
+              bumpOverlay(revision => revision + 1)
               setImportMessage({ kind: 'success', text: successText })
               return true
             } catch (error) {
@@ -885,7 +960,7 @@ window.__ModuleLoader__.load({
         // Read the effective state only after every queued write settled: an
         // in-flight blur commit can still change `memoryEnabled`, and the
         // import's policy validation depends on it.
-        const memoryEnabled = await queueRef.current(async () => liveForm().value.memoryEnabled !== false)
+        const memoryEnabled = await queueRef.current(async () => memoryEnabledOf(liveForm().value))
         const parsed = parseSettingsDocument(text, memoryEnabled)
         if (!parsed.ok) {
           setImportMessage({ kind: 'error', text: importErrorMessage(parsed.error) })
@@ -948,7 +1023,7 @@ window.__ModuleLoader__.load({
           ? h('input', {
             id,
             type: 'checkbox',
-            checked: value[item.key] === true,
+            checked: shown[item.key] === true,
             disabled,
             'aria-label': label,
             'aria-describedby': hintId,
@@ -959,7 +1034,7 @@ window.__ModuleLoader__.load({
           : item.kind === 'select'
             ? h(SelectField, {
               id,
-              value: value[item.key],
+              value: shown[item.key],
               disabled,
               options: item.options,
               label,
@@ -970,7 +1045,7 @@ window.__ModuleLoader__.load({
             })
             : h(NumberField, {
               id,
-              value: value[item.key],
+              value: shown[item.key],
               disabled,
               step: item.step,
               min: item.min,
@@ -1000,7 +1075,7 @@ window.__ModuleLoader__.load({
             }, '↺'))))
       }
 
-      const warnings = warningsFor(value, t)
+      const warnings = warningsFor(shown, t)
       const importMessageStyle = importMessage?.kind === 'error' ? styles.importError : styles.importMessage
       return h('div', { style: styles.wrap },
         h('div', { style: styles.toolbar },
@@ -1071,6 +1146,8 @@ window.__ModuleLoader__.load({
         serialize: serializeSettingsDocument,
         warnings: warningsFor,
         validModelPolicies,
+        memoryEnabledOf,
+        acceptedEntry: acceptedEntryOf,
         batchFailureMessage,
         reconcilePending,
         createSerialQueue,

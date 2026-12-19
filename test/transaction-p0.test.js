@@ -166,16 +166,22 @@ function pendingTransaction(session, ctx, config, txnId, result = summaryResult)
   return { start, end, preconditions, result }
 }
 
-function commitInputs(session, txnId, preconditions, result = summaryResult) {
+function commitInputs(session, txnId, preconditions, result = summaryResult, options = {}) {
+  const { sourceCommandId, turn = 1 } = options
   const startEvent = inspectLogTransaction(session, txnId).start
-  const lifecycle = { compactionId: txnId, turn: 1 }
+  const lifecycle = {
+    compactionId: txnId,
+    ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+    turn,
+  }
   const summarySeq = session.seq
   const replacement = createUserMessage({
     content: frameCheckpoint(result.summary),
-    source: compactCheckpointSource(txnId, undefined),
+    source: compactCheckpointSource(txnId, sourceCommandId),
   })
   const summaryData = {
     compactionId: txnId,
+    ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
     summary: result.summary,
     ...(result.llmStreamCall === true
       ? { rawOutput: result.rawOutput, llmStreamCall: true }
@@ -198,6 +204,71 @@ function commitInputs(session, txnId, preconditions, result = summaryResult) {
     }],
     ['compaction/end', lifecycle],
   ]
+}
+
+/**
+ * A crash that lost the `summary_ready` sidecar write while the append batch
+ * landed its first event: the sidecar stops at `state`, the log holds
+ * start+summary and the replacement never landed.
+ */
+function residualSummaryPrefix(config, {
+  txnId, state = 'summary_started', kind = 'automatic', turn = 1, sourceCommandId = undefined,
+}) {
+  const { session, ctx } = setup()
+  const start = session.surface.nodes[1]
+  const end = session.surface.nodes[2]
+  const selectedNodes = ctx.tokenMeter.measure(session).nodes
+    .filter(node => node.seq === start || node.seq === end)
+  const preconditions = {
+    sessionSeq: session.seq,
+    start,
+    end,
+    shadowedSeqs: [start, end],
+    shadowedDigest: digestSpan(session, [start, end]),
+    shadowedRouteTokenCount: selectedNodes.reduce((sum, node) => sum + node.tokens, 0),
+    shadowedTokenCount: selectedNodes.reduce((sum, node) => sum + node.heuristicTokens, 0),
+  }
+  const logTurn = kind === 'manual' ? null : turn
+  beginTransaction(config, {
+    txnId,
+    sessionId: session.id,
+    kind,
+    turn: logTurn,
+    preconditions,
+    ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+  })
+  session.append('compaction/start', {
+    compactionId: txnId,
+    turn: logTurn,
+    ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+  })
+  if (state !== 'intent') {
+    updateTransaction(config, session.id, txnId, { state: 'summary_started', preconditions })
+    if (state === 'summary_ready' || state === 'committing') {
+      updateTransaction(config, session.id, txnId, {
+        state: 'summary_ready',
+        summaryResult,
+      })
+      if (state === 'committing') {
+        updateTransaction(config, session.id, txnId, { state: 'committing', preconditions })
+      }
+    }
+  }
+  const inputs = commitInputs(session, txnId, preconditions, summaryResult, { sourceCommandId, turn: logTurn })
+  appendCommitPrefix(session, inputs, 1)
+  return { session, ctx, preconditions, start, end, inputs }
+}
+
+/**
+ * The whole commit batch landed (summary, replacement and closing marker) while
+ * the sidecar write that should have recorded it was lost: the log holds a
+ * complete, ordered start/summary/replacement/end lifecycle.
+ */
+function completePublishedCheckpoint(config, options) {
+  const { session, ctx, preconditions, start, end, inputs } = residualSummaryPrefix(config, options)
+  session.append(inputs[1][0], inputs[1][1], inputs[1][2])
+  session.append(inputs[2][0], inputs[2][1], inputs[2][2])
+  return { session, ctx, preconditions, start, end, inputs }
 }
 
 function appendCommitPrefix(session, inputs, count) {
@@ -1198,4 +1269,459 @@ test('a secondary flush failure after a landed batch keeps the sidecar write err
   assert.match(thrown.message, /did not confirm/)
   const [pending] = listPendingTransactions(config, session.id)
   assert.equal(pending.state, 'committing', 'the landed batch still awaits a confirmed flush')
+})
+
+for (const state of ['intent', 'summary_started']) {
+  test(`a residual summary beside a ${state} sidecar is downgraded instead of failing every turn`, async () => {
+    const config = resolveConfig({
+      stateDir: mkdtempSync(path.join(os.tmpdir(), `curator-residual-${state}-`)),
+      memory: { enabled: false },
+    })
+    const txnId = `txn-residual-${state}`
+    const { session, ctx, start, end } = residualSummaryPrefix(config, { txnId, state })
+    // DSH closes the crashed lifecycle when it reopens the log.
+    session.append('session/end-seed', {})
+    const surfaceBefore = [...session.surface.nodes]
+    const engine = engineFor(config)
+    await engine.prepareSession(session, config)
+    const txn = readTransaction(config, session.id, txnId)
+    assert.equal(txn.state, 'failed', 'the wedged prefix becomes a terminal, retryable failure')
+    assert.equal(txn.reason, 'automatic-turn-ended-before-commit')
+    assert.equal(txn.residualSummary.kind, 'uncommitted')
+    assert.equal(typeof txn.closeFlushedAt, 'string')
+    const log = inspectLogTransaction(session, txnId)
+    assert.equal(log.replacement, undefined, 'nothing was published as a checkpoint')
+    assert.match(log.end.data.error, /downgraded a stale automatic checkpoint before surface replacement/)
+    assert.deepEqual(session.surface.nodes, surfaceBefore, 'the surface was never touched')
+    assert.equal(listPendingTransactions(config, session.id).length, 0,
+      'no pending transaction is left behind')
+    // The next turn must not fail again: recovery is idempotent.
+    await engine.prepareSession(session, config)
+    assert.equal(readTransaction(config, session.id, txnId).state, 'failed')
+    // The same range may be compacted for real now that the prefix is closed.
+    const result = await compactRangeDurable({
+      ctx,
+      session,
+      agent: { session },
+      start,
+      end,
+      summarize: async () => summaryResult,
+      signal: new AbortController().signal,
+      flush: async () => true,
+      flushStart: async () => {},
+      transactionConfig: config,
+    })
+    assert.equal(typeof result.summarySeq, 'number', 'a new checkpoint commits normally')
+    // A terminal record past its retention window is prunable evidence.
+    const pruned = pruneTerminalTransactions(config, session.id, {
+      now: Date.now() + 31 * 24 * 60 * 60 * 1000,
+      keep: 0,
+    })
+    assert.equal(pruned.includes(txnId), true, 'the downgraded transaction can be pruned')
+  })
+}
+
+test('a residual manual checkpoint from a previous lifecycle is downgraded with its own reason', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-residual-manual-')),
+    memory: { enabled: false },
+  })
+  const txnId = 'txn-manual-rollover'
+  const sourceCommandId = 'manual-command-rollover'
+  const { session, ctx } = residualSummaryPrefix(config, {
+    txnId,
+    state: 'committing',
+    kind: 'manual',
+    sourceCommandId,
+  })
+  const surfaceBefore = [...session.surface.nodes]
+  session.append('session/end-seed', {})
+  const engine = engineFor(config)
+  await engine.prepareSession(session, config)
+  const txn = readTransaction(config, session.id, txnId)
+  assert.equal(txn.state, 'failed')
+  assert.equal(txn.reason, 'manual-checkpoint-rollover-before-commit',
+    'the manual downgrade records its own explicit reason')
+  assert.equal(txn.residualSummary.kind, 'uncommitted')
+  const log = inspectLogTransaction(session, txnId)
+  assert.equal(log.replacement, undefined)
+  assert.match(log.end.data.error,
+    /downgraded a manual checkpoint from a previous session lifecycle before surface replacement/)
+  assert.deepEqual(session.surface.nodes, surfaceBefore)
+  assert.equal(listPendingTransactions(config, session.id).length, 0)
+  // Repeating the pre-step must stay a no-op rather than failing forever.
+  await engine.prepareSession(session, config)
+  assert.equal(readTransaction(config, session.id, txnId).state, 'failed')
+  const pruned = pruneTerminalTransactions(config, session.id, {
+    now: Date.now() + 31 * 24 * 60 * 60 * 1000,
+    keep: 0,
+  })
+  assert.equal(pruned.includes(txnId), true)
+})
+
+test('a residual summary that contradicts the frozen range is never downgraded', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-residual-forged-')),
+    memory: { enabled: false },
+  })
+  const txnId = 'txn-residual-forged'
+  const { session, ctx } = residualSummaryPrefix(config, { txnId, state: 'summary_started' })
+  // Only the recomputable fields can be validated without the private summary
+  // result, so a tampered provenance must still fail closed.
+  const summaryEvent = session.events.at(-1)
+  summaryEvent.data.provenance = {
+    ...summaryEvent.data.provenance,
+    sourceDigest: '0'.repeat(64),
+  }
+  session.append('session/end-seed', {})
+  const before = session.seq
+  let flushCalls = 0
+  await assert.rejects(recoverSavedTransaction({
+    ctx,
+    session,
+    txn: readTransaction(config, session.id, txnId),
+    flush: async () => { flushCalls += 1; return true },
+    config,
+  }), error => error.code === 'CURATION_RECOVERY_REQUIRED'
+    && /residual summary provenance does not match/.test(error.message))
+  assert.equal(session.seq, before, 'no marker is appended for contradictory evidence')
+  assert.equal(flushCalls, 0)
+  assert.equal(readTransaction(config, session.id, txnId).state, 'summary_started')
+})
+
+test('a residual summary still inside its own lifecycle stays fail-closed', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-residual-live-')),
+    memory: { enabled: false },
+  })
+  const txnId = 'txn-residual-live'
+  const { session, ctx } = residualSummaryPrefix(config, { txnId, state: 'summary_started' })
+  const before = session.seq
+  await assert.rejects(recoverSavedTransaction({
+    ctx,
+    session,
+    txn: readTransaction(config, session.id, txnId),
+    flush: async () => true,
+    config,
+  }), error => error.code === 'CURATION_RECOVERY_REQUIRED'
+    && /summary_started" is not recoverable automatically/.test(error.message))
+  assert.equal(session.seq, before, 'a live lifecycle is never downgraded')
+  assert.equal(readTransaction(config, session.id, txnId).state, 'summary_started')
+})
+
+test('a secondary flush failure wraps the host error instead of rewriting it', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-secondary-flush-')),
+    memory: { enabled: false },
+  })
+  const { session, ctx } = setup()
+  const sidecarError = new Error('sidecar directory vanished after the batch landed')
+  // A frozen host error proves the curator never mutates host-owned objects.
+  const hostError = Object.freeze(Object.assign(
+    new Error('host storage rejected the flush'),
+    { code: 'EIO' },
+  ))
+  const store = {
+    begin: (...args) => beginTransaction(...args),
+    update: (...args) => {
+      const patch = args[3]
+      if (patch.state === 'committing' && patch.landing !== undefined) throw sidecarError
+      return updateTransaction(...args)
+    },
+  }
+  let thrown
+  try {
+    await compactRangeDurable({
+      ctx,
+      session,
+      agent: { session },
+      start: session.surface.nodes[1],
+      end: session.surface.nodes[2],
+      summarize: async () => summaryResult,
+      signal: new AbortController().signal,
+      flush: async () => { throw hostError },
+      flushStart: async () => {},
+      transactionConfig: config,
+      transactionStore: store,
+    })
+  } catch (error) {
+    thrown = error
+  }
+  assert.ok(thrown instanceof Error)
+  assert.notEqual(thrown, hostError, 'the host error is never the thrown error object')
+  assert.notEqual(thrown, sidecarError)
+  assert.equal(thrown.code, 'CURATION_PERSISTENCE_UNCERTAIN')
+  assert.equal(thrown.hostCode, 'EIO', 'the raw host code stays visible as host evidence')
+  assert.equal(thrown.cause, sidecarError, 'the original failure stays in the cause chain')
+  assert.equal(thrown.flushFailure, hostError, 'the untouched flush error stays addressable')
+  assert.match(thrown.message, /sidecar directory vanished after the batch landed/)
+  assert.match(thrown.message, /host storage rejected the flush/)
+  assert.equal(Object.hasOwn(hostError, 'cause'), false, 'the host error gained no cause property')
+  assert.equal(hostError.message, 'host storage rejected the flush', 'the host message is untouched')
+})
+
+for (const state of ['intent', 'summary_started', 'summary_ready']) {
+  test(`a complete published checkpoint beside a ${state} sidecar is reconciled forward, not fatal`, async () => {
+    const config = resolveConfig({
+      stateDir: mkdtempSync(path.join(os.tmpdir(), `curator-forward-${state}-`)),
+      memory: { enabled: false },
+    })
+    const txnId = `txn-forward-${state}`
+    const { session } = completePublishedCheckpoint(config, { txnId, state })
+    // The log was reopened by a later session lifecycle: every later pre-step
+    // used to fail here forever.
+    session.append('session/end-seed', {})
+    const surfaceBefore = [...session.surface.nodes]
+    const engine = engineFor(config)
+    const seqBefore = session.seq
+    await engine.prepareSession(session, config)
+    const txn = readTransaction(config, session.id, txnId)
+    assert.equal(txn.state, 'committed', 'the log authority proves the checkpoint landed')
+    assert.equal(txn.reconciledFromLog, true)
+    assert.equal(txn.landing.startSeq,
+      inspectLogTransaction(session, txnId).start.seq, 'the landing names the published start marker')
+    assert.equal(txn.landing.startSeq < txn.landing.summarySeq, true)
+    assert.equal(txn.landing.summarySeq < txn.landing.endSeq, true)
+    assert.equal(inspectLogTransaction(session, txnId).committed, true)
+    assert.equal(session.seq, seqBefore, 'reconcile-forward appends nothing')
+    assert.deepEqual(session.surface.nodes, surfaceBefore, 'the published surface is untouched')
+    // Idempotent: a repeated pre-step neither appends nor rewrites the sidecar.
+    await engine.prepareSession(session, config)
+    assert.equal(session.seq, seqBefore)
+    assert.equal(readTransaction(config, session.id, txnId).state, 'committed')
+    assert.equal(readTransaction(config, session.id, txnId).revision,
+      txn.revision, 'no sidecar revision is written twice')
+    assert.equal(listPendingTransactions(config, session.id).length, 0)
+    const pruned = pruneTerminalTransactions(config, session.id, {
+      now: Date.now() + 31 * 24 * 60 * 60 * 1000,
+      keep: 0,
+    })
+    assert.equal(pruned.includes(txnId), true, 'the reconciled transaction is prunable')
+  })
+}
+
+test('a complete published manual checkpoint behind a summary_started sidecar is reconciled forward', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-forward-manual-')),
+    memory: { enabled: false },
+  })
+  const txnId = 'txn-forward-manual'
+  const sourceCommandId = 'manual-command-forward'
+  const { session } = completePublishedCheckpoint(config, {
+    txnId,
+    state: 'summary_started',
+    kind: 'manual',
+    sourceCommandId,
+  })
+  session.append('session/end-seed', {})
+  const engine = engineFor(config)
+  await engine.prepareSession(session, config)
+  const txn = readTransaction(config, session.id, txnId)
+  assert.equal(txn.state, 'committed')
+  assert.equal(txn.reconciledFromLog, true)
+  assert.equal(txn.landing.endSeq, session.seq - 2, 'the close marker is the second-to-last event')
+})
+
+test('a replacement attributed to another compaction id is never reconciled forward', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-forward-foreign-')),
+    memory: { enabled: false },
+  })
+  const txnId = 'txn-forward-foreign'
+  const { session } = completePublishedCheckpoint(config, { txnId, state: 'summary_started' })
+  const replacement = session.events.find(event => event.type === 'user/message'
+    && event.data?.source?.kind === 'compact-checkpoint')
+  replacement.data.source.compactionId = 'some-other-compaction'
+  session.append('session/end-seed', {})
+  const seqBefore = session.seq
+  const engine = engineFor(config)
+  let flushCalls = 0
+  engine.ctx.sessions = { async flush() { flushCalls += 1; return true } }
+  await assert.rejects(() => engine.prepareSession(session, config),
+    error => error.code === 'CURATION_RECOVERY_REQUIRED'
+      && /is not recoverable automatically|successful compaction end exists without its replacement event/
+        .test(error.message))
+  assert.equal(session.seq, seqBefore, 'contradictory evidence is never published')
+  assert.equal(flushCalls, 0)
+  assert.equal(readTransaction(config, session.id, txnId).state, 'summary_started')
+})
+
+test('an out-of-order checkpoint log is never reconciled forward', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-forward-order-')),
+    memory: { enabled: false },
+  })
+  const txnId = 'txn-forward-order'
+  const { session, inputs } = completePublishedCheckpoint(config, { txnId, state: 'intent' })
+  // Move the closing marker before the replacement: all four markers exist but
+  // the lifecycle is not ordered as the commit writes it.
+  session.events.splice(session.events.length - 2, 2, session.events.at(-1), session.events.at(-2))
+  session.events.forEach((event, index) => { event.seq = index })
+  session.append('session/end-seed', {})
+  const seqBefore = session.seq
+  const engine = engineFor(config)
+  let flushCalls = 0
+  engine.ctx.sessions = { async flush() { flushCalls += 1; return true } }
+  await assert.rejects(() => recoverSavedTransaction({
+    ctx: engine.ctx,
+    session,
+    txn: readTransaction(config, session.id, txnId),
+    flush: async () => { flushCalls += 1; return true },
+    config,
+  }), error => error.code === 'CURATION_RECOVERY_REQUIRED'
+    && /out of order or contradictory|not adjacent/.test(error.message))
+  assert.equal(session.seq, seqBefore)
+  assert.equal(flushCalls, 0)
+  assert.equal(readTransaction(config, session.id, txnId).state, 'intent')
+  assert.equal(inputs.length, 3)
+})
+
+test('a published checkpoint without its closing marker stays fail-closed', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-forward-noend-')),
+    memory: { enabled: false },
+  })
+  const txnId = 'txn-forward-noend'
+  const { session, inputs } = residualSummaryPrefix(config, { txnId, state: 'summary_started' })
+  // The replacement landed but the closing marker never did.
+  session.append(inputs[1][0], inputs[1][1], inputs[1][2])
+  session.append('session/end-seed', {})
+  const seqBefore = session.seq
+  const engine = engineFor(config)
+  await assert.rejects(() => engine.prepareSession(session, config),
+    error => error.code === 'CURATION_RECOVERY_REQUIRED'
+      && /is not recoverable automatically/.test(error.message))
+  assert.equal(session.seq, seqBefore, 'the missing close marker is never fabricated')
+  assert.equal(readTransaction(config, session.id, txnId).state, 'summary_started')
+})
+
+test('reconcile-forward refuses to promote a view without landing coordinates', () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-forward-store-')),
+    memory: { enabled: false },
+  })
+  const sessionId = 'forward-store-session'
+  const txnId = 'txn-forward-store'
+  beginTransaction(config, { txnId, sessionId, kind: 'automatic', turn: 1, preconditions: {} })
+  updateTransaction(config, sessionId, txnId, { state: 'summary_started' })
+  for (const landing of [
+    undefined,
+    { startSeq: 5, summarySeq: 4, endSeq: 6, shadowedSeqs: [1, 2] },
+    { startSeq: 4, summarySeq: 5, endSeq: 6, shadowedSeqs: [] },
+    { startSeq: 4, summarySeq: 5, endSeq: 6, shadowedSeqs: ['1'] },
+  ]) {
+    assert.throws(() => updateTransaction(config, sessionId, txnId, {
+      state: 'committed',
+      landing,
+      reconciledFromLog: true,
+    }, { reconcileFromLog: true }), error => error.code === 'CURATION_RECOVERY_REQUIRED')
+    assert.equal(readTransaction(config, sessionId, txnId).state, 'summary_started')
+  }
+  // Without the explicit option the stored view still cannot jump forward.
+  assert.throws(() => updateTransaction(config, sessionId, txnId, {
+    state: 'committed',
+    landing: { startSeq: 4, summarySeq: 5, endSeq: 6, shadowedSeqs: [1, 2] },
+    reconciledFromLog: true,
+  }), error => error.code === 'CURATION_RECOVERY_REQUIRED')
+  const promoted = updateTransaction(config, sessionId, txnId, {
+    state: 'committed',
+    landing: { startSeq: 4, summarySeq: 5, endSeq: 6, shadowedSeqs: [1, 2] },
+    reconciledFromLog: true,
+  }, { reconcileFromLog: true })
+  assert.equal(promoted.state, 'committed')
+})
+
+test('a failed sidecar beside a complete published log is reconciled forward and loses its residual trace', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-forward-failed-')),
+    memory: { enabled: false },
+  })
+  const txnId = 'txn-forward-failed'
+  const { session } = completePublishedCheckpoint(config, { txnId, state: 'summary_started' })
+  const published = inspectLogTransaction(session, txnId)
+  // The sidecar recorded a failure after the whole batch had already landed,
+  // including a downgrade trace that claims the summary was never published.
+  updateTransaction(config, session.id, txnId, {
+    state: 'failed',
+    reason: 'commit-flush-unconfirmed',
+    error: 'curator could not confirm the batch flush',
+    failedAt: new Date().toISOString(),
+    residualSummary: { kind: 'uncommitted', summarySeq: Number(published.summary.seq) },
+  })
+  assert.equal(readTransaction(config, session.id, txnId).state, 'failed')
+  session.append('session/end-seed', {})
+  const surfaceBefore = [...session.surface.nodes]
+  const engine = engineFor(config)
+  const seqBefore = session.seq
+  const revisionBefore = readTransaction(config, session.id, txnId).revision
+  await engine.prepareSession(session, config)
+  const txn = readTransaction(config, session.id, txnId)
+  assert.equal(txn.state, 'committed', 'the published log overturns the unconfirmed failure')
+  assert.equal(txn.reconciledFromLog, true)
+  assert.equal(txn.reconciledFromState, 'failed')
+  assert.equal(txn.landing.summarySeq, Number(published.summary.seq))
+  assert.equal(txn.residualSummary, undefined, 'the degradation trace is cleared')
+  assert.equal(txn.reason, 'commit-flush-unconfirmed', 'the earlier decision stays auditable')
+  assert.equal(session.seq, seqBefore, 'reconcile-forward appends nothing')
+  assert.deepEqual(session.surface.nodes, surfaceBefore)
+  // Idempotent and terminal: a repeated pre-step writes nothing new.
+  await engine.prepareSession(session, config)
+  assert.equal(session.seq, seqBefore)
+  assert.equal(readTransaction(config, session.id, txnId).revision, revisionBefore + 1)
+  assert.equal(readTransaction(config, session.id, txnId).residualSummary, undefined)
+  const pruned = pruneTerminalTransactions(config, session.id, {
+    now: Date.now() + 31 * 24 * 60 * 60 * 1000,
+    keep: 0,
+  })
+  assert.equal(pruned.includes(txnId), true, 'the reconciled transaction is prunable')
+})
+
+test('a failed sidecar beside an incomplete log still needs an operator', async () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-forward-failed-short-')),
+    memory: { enabled: false },
+  })
+  const txnId = 'txn-forward-failed-short'
+  const { session } = completePublishedCheckpoint(config, { txnId, state: 'summary_started' })
+  // The closing marker never landed, so the log is not a complete publication.
+  session.events.pop()
+  updateTransaction(config, session.id, txnId, {
+    state: 'failed',
+    reason: 'commit-flush-unconfirmed',
+  })
+  session.append('session/end-seed', {})
+  const seqBefore = session.seq
+  const engine = engineFor(config)
+  await assert.rejects(() => engine.prepareSession(session, config),
+    error => error.code === 'CURATION_RECOVERY_REQUIRED'
+      && /contradicting its failed sidecar/.test(error.message))
+  assert.equal(session.seq, seqBefore, 'an incomplete log is never closed or published')
+  assert.equal(readTransaction(config, session.id, txnId).state, 'failed')
+})
+
+test('reconcile-forward also gates a failed record behind the landing evidence', () => {
+  const config = resolveConfig({
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-forward-failed-store-')),
+    memory: { enabled: false },
+  })
+  const sessionId = 'forward-failed-store-session'
+  const txnId = 'txn-forward-failed-store'
+  beginTransaction(config, { txnId, sessionId, kind: 'automatic', turn: 1, preconditions: {} })
+  updateTransaction(config, sessionId, txnId, { state: 'summary_started' })
+  updateTransaction(config, sessionId, txnId, { state: 'failed' })
+  const landing = { startSeq: 4, summarySeq: 5, endSeq: 6, shadowedSeqs: [1, 2] }
+  // No explicit option: a terminal record never jumps forward by accident.
+  assert.throws(() => updateTransaction(config, sessionId, txnId, {
+    state: 'committed', landing, reconciledFromLog: true,
+  }), error => error.code === 'CURATION_RECOVERY_REQUIRED')
+  // Explicit option but no landing evidence is refused too.
+  assert.throws(() => updateTransaction(config, sessionId, txnId, {
+    state: 'committed',
+  }, { reconcileFromLog: true }), error => error.code === 'CURATION_RECOVERY_REQUIRED')
+  assert.equal(readTransaction(config, sessionId, txnId).state, 'failed')
+  const promoted = updateTransaction(config, sessionId, txnId, {
+    state: 'committed', landing, reconciledFromLog: true,
+  }, { reconcileFromLog: true })
+  assert.equal(promoted.state, 'committed')
+  assert.equal(promoted.landing.summarySeq, 5)
 })

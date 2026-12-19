@@ -34,7 +34,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { writeDurableText } from './state-store.js'
@@ -48,6 +48,14 @@ const GATE_WAIT_MS = 15_000
 const RELEASE_RETRY_ATTEMPTS = 2
 const RELEASE_RETRY_GATE_WAIT_MS = 1_000
 const RELEASE_RETRY_DELAY_MS = 25
+/**
+ * A live holder refreshes `heartbeatAt` this often. A record whose published
+ * identity cannot be compared (`unknown`, e.g. a legacy record or a probe that
+ * failed) is only reclaimed once its last heartbeat is older than
+ * `DEFAULT_LEASE_STALE_MS`; a record proven `alive` is never reclaimed by age.
+ */
+const HEARTBEAT_INTERVAL_MS = 15_000
+const DEFAULT_LEASE_STALE_MS = 90_000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 function hashSession(session) {
@@ -80,6 +88,157 @@ function writeOwner(directory, owner) {
   writeFileSync(file, `${JSON.stringify(owner)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'w' })
   const descriptor = openSync(file, 'r+')
   try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
+}
+
+/**
+ * Replace `heartbeatAt` atomically so a concurrent reader never observes a
+ * half-written owner record (a truncated read would be treated as an
+ * uninspectable owner and fail closed). Only the exact published generation is
+ * refreshed; a record that was released or replaced is left alone.
+ */
+function refreshOwnerHeartbeat(directory, owner) {
+  const current = readOwner(directory)
+  if (!sameOwnerRecord(current, owner)) return false
+  const next = { ...current, heartbeatAt: new Date().toISOString() }
+  const file = path.join(directory, 'owner.json')
+  const temporary = path.join(directory, `owner.${randomUUID()}.tmp`)
+  try {
+    writeFileSync(temporary, `${JSON.stringify(next)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    let lastError
+    for (let attempt = 0; attempt < 9; attempt += 1) {
+      try {
+        renameSync(temporary, file)
+        lastError = undefined
+        break
+      } catch (error) {
+        lastError = error
+        // Windows can briefly refuse the replacement while a reader holds the
+        // file open for scanning; only those transient sharing errors retry.
+        if (process.platform !== 'win32' || !['EACCES', 'EBUSY', 'EPERM'].includes(error?.code) || attempt === 8) {
+          throw error
+        }
+        pause(5 * 2 ** Math.min(3, attempt))
+      }
+    }
+    if (lastError !== undefined) throw lastError
+    return true
+  } finally {
+    try { rmSync(temporary, { force: true }) } catch { /* temp is not authority */ }
+  }
+}
+
+/**
+ * Keep one published owner record fresh. The timer is unref'd so a lease never
+ * pins the host event loop, and every release/teardown stops it. A holder that
+ * is paused (suspension, debugger, host stall) simply stops refreshing: after
+ * the stale window its record becomes reclaimable, which is exactly the
+ * suspended-owner isolation the age rule exists for.
+ */
+function startHeartbeat(directory, owner, options = {}) {
+  const interval = Number.isFinite(options.heartbeatIntervalMs) && options.heartbeatIntervalMs > 0
+    ? options.heartbeatIntervalMs
+    : HEARTBEAT_INTERVAL_MS
+  let stopped = false
+  const timer = setInterval(() => {
+    if (stopped) return
+    try {
+      if (!refreshOwnerHeartbeat(directory, owner)) {
+        // Reclaimed or replaced: this generation no longer holds the record.
+        clearInterval(timer)
+        stopped = true
+      }
+    } catch {
+      // A failed refresh is retried on the next tick; a holder that keeps
+      // failing will age out like a crashed one.
+    }
+  }, interval)
+  timer.unref?.()
+  return {
+    stop() {
+      stopped = true
+      clearInterval(timer)
+    },
+    get stopped() { return stopped },
+  }
+}
+
+/**
+ * Age of a published owner record from its own freshness fields, falling back
+ * to the owner file's mtime. `null` means the age cannot be established, and
+ * such a record is never reclaimed.
+ */
+function ownerRecordAgeMs(owner, directory) {
+  for (const value of [owner?.heartbeatAt, owner?.publishedAt, owner?.startedAt]) {
+    if (typeof value !== 'string' || value.length === 0) continue
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return Math.max(0, Date.now() - parsed)
+  }
+  try {
+    const stats = statSync(path.join(directory, 'owner.json'))
+    if (Number.isFinite(stats?.mtimeMs)) return Math.max(0, Date.now() - stats.mtimeMs)
+  } catch {
+    // No readable owner file; the caller treats the record as uninspectable.
+  }
+  return null
+}
+
+function leaseStaleMs(options = {}) {
+  return Number.isFinite(options.leaseStaleMs) && options.leaseStaleMs >= 0
+    ? options.leaseStaleMs
+    : DEFAULT_LEASE_STALE_MS
+}
+
+/**
+ * A published record whose identity cannot be compared is reclaimable only
+ * when it is old enough that no heartbeat could belong to a live holder. A
+ * record proven `alive` (or `dead`) is never decided here: `dead` already has
+ * its own recovery path and `alive` must never be stolen by age.
+ */
+function staleUnknownOwner(owner, directory, env, options = {}) {
+  const state = ownerState(owner, env)
+  if (state !== 'unknown') return { state, stale: false, ageMs: null }
+  const ageMs = ownerRecordAgeMs(owner, directory)
+  const limit = leaseStaleMs(options)
+  if (ageMs === null || !(limit > 0) || ageMs < limit) return { state, stale: false, ageMs }
+  return { state, stale: true, ageMs }
+}
+
+/**
+ * Publish the explicit stale-reclaim event. A reclaim of an owner that could
+ * not be proven dead is an operator-visible fact, not a silent cleanup.
+ */
+function reportStaleReclaim(pathname, ageMs, options = {}) {
+  const fields = {
+    event: 'lease-stale-reclaim',
+    path: pathname,
+    ageMs,
+    staleAfterMs: leaseStaleMs(options),
+    at: new Date().toISOString(),
+  }
+  try {
+    if (typeof options?.hooks?.onStaleReclaim === 'function') {
+      options.hooks.onStaleReclaim(fields)
+      return
+    }
+    if (typeof options?.logger?.warn === 'function') {
+      options.logger.warn(`[context-curator] ${JSON.stringify({ level: 'warn', ...fields })}`)
+      return
+    }
+    process.emitWarning(
+      `context-curator: reclaimed a stale session lease at ${pathname} after ${ageMs}ms without a heartbeat`,
+      { code: 'CURATOR_LEASE_STALE_RECLAIM' },
+    )
+  } catch {
+    // Diagnostics never change whether the reclaim happened.
+  }
+}
+
+function pause(milliseconds) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds)
+  } catch {
+    // A retry pause is advisory only.
+  }
 }
 
 /** True when two records describe the exact same published owner generation. */
@@ -331,7 +490,11 @@ async function withGate(directory, task, env, options = {}) {
   const hooks = options.hooks
   const token = randomUUID()
   const ownPath = contenderPath(directory, token)
-  publishOwnerDirectory(ownPath, buildLeaseOwner(token, env, { purpose: 'gate' }))
+  const gateOwner = buildLeaseOwner(token, env, { purpose: 'gate' })
+  publishOwnerDirectory(ownPath, gateOwner)
+  // A contender can hold the gate for the whole guarded task, so it heartbeats
+  // too: age-based reclaim of an `unknown` record must never hit a live waiter.
+  const heartbeat = startHeartbeat(ownPath, gateOwner, options)
   try {
     await hooks?.afterContenderPublished?.({ gate: `${directory}.gate`, token, directory: ownPath })
     // Choosing a ticket: take one above every ticket currently published. A
@@ -357,8 +520,9 @@ async function withGate(directory, task, env, options = {}) {
       for (const item of listContenders(directory, token)) {
         if (item.kind === 'legacy') {
           const owner = readOwner(item.path)
-          const state = ownerState(owner, env)
-          if (state === 'dead') {
+          const judged = staleUnknownOwner(owner, item.path, env, options)
+          if (judged.state === 'dead' || judged.stale) {
+            if (judged.stale) reportStaleReclaim(item.path, judged.ageMs, options)
             const recovery = await removeObservedOwner(item.path, owner, hooks, 'legacy-gate')
             if (recovery.removed || recovery.missing) continue
             // Contended recovery: a live replacement was restored (or the
@@ -368,7 +532,7 @@ async function withGate(directory, task, env, options = {}) {
             continue
           }
           blocked = true
-          if (state === 'unknown') unknown = true
+          if (judged.state === 'unknown') unknown = true
           continue
         }
         const owner = readOwner(item.path)
@@ -379,14 +543,21 @@ async function withGate(directory, task, env, options = {}) {
           unknown = true
           continue
         }
-        const state = ownerState(owner, env)
-        if (state === 'dead') {
+        const judged = staleUnknownOwner(owner, item.path, env, options)
+        if (judged.stale) {
+          reportStaleReclaim(item.path, judged.ageMs, options)
+          const recovery = await removeObservedOwner(item.path, owner, hooks, 'stale-contender')
+          if (recovery.removed || recovery.missing) continue
+          blocked = true
+          continue
+        }
+        if (judged.state === 'dead') {
           // Safe GC: this exact unique token can never be published again by
           // a live owner, so removing the dead record cannot steal a lock.
           try { rmSync(item.path, { recursive: true, force: true }) } catch { /* dead record may be removed later */ }
           continue
         }
-        if (state === 'unknown') unknown = true
+        if (judged.state === 'unknown') unknown = true
         const ticket = readTicket(item.path)
         if (ticket.state !== 'ready' || ticket.token !== item.token) {
           // The contender is still choosing (or its ticket is unreadable).
@@ -408,6 +579,7 @@ async function withGate(directory, task, env, options = {}) {
     }
     return await task()
   } finally {
+    heartbeat.stop()
     // Only the caller's own unique record is removed. This is never a stale
     // path: no other contender can publish at this random token.
     try { rmSync(ownPath, { recursive: true, force: true }) } catch { /* dead record is ignored by the next scan */ }
@@ -492,13 +664,19 @@ export async function acquireSessionLease(config, session, options = {}) {
     } catch (error) {
       if (!contention(error, directory)) throw error
       const observed = readOwner(directory)
-      const state = ownerState(observed, env)
+      const judged = staleUnknownOwner(observed, directory, env, options)
+      const state = judged.state
       // A release that failed after its task finished leaves this process's own
       // (still live) identity on disk. The abandon marker proves that exact
       // generation was relinquished, so recovery may finish the interrupted
       // release, while a lease whose holder never gave it up is never touched.
       const abandoned = state !== 'dead' && abandonMatches(directory, observed)
-      if (state !== 'dead' && !abandoned) {
+      // A record whose identity cannot be compared is reclaimable once no
+      // heartbeat refreshed it for the whole stale window: that is a crashed or
+      // suspended holder, not a live one. `state === 'alive'` is never reclaimed
+      // by age.
+      if (judged.stale) reportStaleReclaim(directory, judged.ageMs, options)
+      if (state !== 'dead' && !abandoned && !judged.stale) {
         throw busyError(operatorMessage(directory, state), {
           reason: state === 'unknown' ? 'lease-identity-unknown' : 'lease-busy',
           path: directory,
@@ -508,7 +686,7 @@ export async function acquireSessionLease(config, session, options = {}) {
         directory,
         observed,
         hooks,
-        abandoned ? 'lease-abandoned' : 'lease-recovery',
+        abandoned ? 'lease-abandoned' : judged.stale ? 'lease-stale-reclaim' : 'lease-recovery',
       )
       if (!recovery.removed && !recovery.missing) {
         throw busyError('context-curator: dead lease changed while recovering; retry', {
@@ -531,9 +709,14 @@ export async function acquireSessionLease(config, session, options = {}) {
     // This generation is now the visible owner; any earlier abandoned record
     // is obsolete and must not be able to reclaim a future generation.
     clearAbandonMarker(directory)
+    // A live holder must keep its record fresh: an `unknown` owner with a fresh
+    // heartbeat is never stolen by another process (and a live peer reading
+    // this record keeps seeing it as young). Cleared by every release path.
+    const heartbeat = startHeartbeat(directory, owner, options)
     let released = false
     let releaseFailure = null
     let relinquished = false
+    let abandonMarker = null
     const handle = {
       directory,
       token,
@@ -557,6 +740,13 @@ export async function acquireSessionLease(config, session, options = {}) {
        * authorise a write that races the process that took the lease over.
        */
       get relinquished() { return relinquished },
+      /**
+       * true when a failed release recorded its exact owner generation in the
+       * `.abandon` marker, false when that marker could not be written (the
+       * next acquisition may therefore need manual recovery), null before any
+       * release attempt failed.
+       */
+      get abandonMarker() { return abandonMarker },
       /** Synchronous check that this handle still owns the session's lease file. */
       isHeld() {
         return isSessionLeaseHeld(config, session, handle)
@@ -573,6 +763,7 @@ export async function acquireSessionLease(config, session, options = {}) {
               released = true
               if (abandonMatches(directory, owner)) clearAbandonMarker(directory)
               releaseFailure = null
+              abandonMarker = null
               return
             }
             await hooks?.afterReleaseObserved?.({ directory, observed, token, epoch })
@@ -580,6 +771,7 @@ export async function acquireSessionLease(config, session, options = {}) {
             if (removal.removed || removal.missing) {
               released = true
               releaseFailure = null
+              abandonMarker = null
               clearAbandonMarker(directory)
               return
             }
@@ -589,6 +781,7 @@ export async function acquireSessionLease(config, session, options = {}) {
             })
           }, env, { ...options, ...overrides })
         } catch (error) {
+          heartbeat.stop()
           releaseFailure = error
           // Freeze the handle before publishing the marker: the marker invites
           // the next acquisition to reclaim a generation we are giving up, so
@@ -596,8 +789,29 @@ export async function acquireSessionLease(config, session, options = {}) {
           relinquished = true
           // Record the relinquished generation so the next acquisition can
           // finish this release instead of waiting for this process to exit.
-          try { writeAbandonMarker(directory, owner) } catch { /* retry is still possible */ }
+          // A marker that cannot be written must not be reported as if it had
+          // been: without it the next acquisition cannot reclaim this
+          // generation automatically, which the caller has to know.
+          let markerError = null
+          try {
+            writeAbandonMarker(directory, owner)
+            abandonMarker = true
+          } catch (failure) {
+            abandonMarker = false
+            markerError = failure
+          }
+          if (markerError !== null) {
+            try {
+              error.abandonMarker = false
+              error.abandonMarkerError = markerError instanceof Error ? markerError.message : String(markerError)
+              error.manualRecoveryRequired = true
+            } catch {
+              // A frozen/primitive error still surfaces through the handle.
+            }
+          }
           throw error
+        } finally {
+          if (released) heartbeat.stop()
         }
       },
     }
@@ -659,8 +873,17 @@ export function isSessionLeaseHeld(config, sessionId, lease) {
  */
 function releaseFailureMessage(lease, error) {
   const reason = error?.reason ?? error?.code ?? 'unknown'
+  // The message must describe what actually happened: when the abandon marker
+  // could not be written, no later acquisition can finish this release, so the
+  // operator has to act instead of being told a reclaim is automatic.
+  if (lease?.abandonMarker === false) {
+    return `context-curator: could not release the session lease at ${lease.directory} (${reason}); `
+      + 'the owner generation could NOT be marked abandoned (abandonMarker: false), so no later '
+      + 'acquisition can reclaim it automatically. Retry release(), or remove the lease manually '
+      + 'after confirming it is inactive.'
+  }
   return `context-curator: could not release the session lease at ${lease.directory} (${reason}); `
-    + 'its owner generation was marked abandoned so the next acquisition can reclaim it. '
+    + 'its owner generation was marked abandoned (abandonMarker: true) so the next acquisition can reclaim it. '
     + 'Retry release() before relying on this session, or remove the lease manually after '
     + 'confirming it is inactive.'
 }

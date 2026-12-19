@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs'
 import * as nodeFs from 'node:fs'
+import { spawn } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -222,6 +223,17 @@ function writeLiveContender(file, ticket = 0) {
   return { path: contender, token }
 }
 
+/**
+ * A PID whose owner this host has observed exiting, so the liveness probe has a
+ * provably dead answer (`ESRCH`) instead of a platform-dependent guess.
+ */
+async function exitedPid() {
+  const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+  const pid = child.pid
+  await new Promise(resolve => child.once('exit', resolve))
+  return pid
+}
+
 test('a contended lock wait is bounded in the low seconds instead of freezing for 15s', () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-bounded-'))
   const file = path.join(root, 'doc.json')
@@ -271,16 +283,79 @@ test('a lock record from another host is never reclaimed by this one', () => {
   assert.equal(existsSync(foreign), true, 'a foreign record is evidence from an unknowable peer, not garbage')
 })
 
-test('a lock record older than any legitimate hold is isolated so the document heals', () => {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-stale-'))
+test('a same-host lock record whose owner is still alive is never isolated by age', () => {
+  // Replacement for the earlier "a lock record older than any legitimate hold is
+  // isolated so the document heals" case. That case wrote a record with
+  // `pid: process.pid` and `hostname: os.hostname()` — the strongest possible
+  // "the owner is alive" answer — and expected the record to be quarantined by
+  // age anyway. That was the opposite of the documented contract (`processIsAlive`
+  // and `DEFAULT_LOCK_STALE_MS`): on this machine a PID probe is real evidence,
+  // so only an explicit `ESRCH` may reclaim a record; `true` and `null` may not,
+  // because stealing a possibly live writer's record is exactly the double-write
+  // the whole ticket/CAS gate exists to prevent. Age is the recovery channel only
+  // for a record this host cannot inspect at all (another host) — covered below.
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-live-stale-'))
   const file = path.join(root, 'doc.json')
   const token = randomUUID()
   const stale = `${file}.lock.${token}`
-  // A live PID is not proof of the owner: a crashed writer's PID can be reused
-  // by an unrelated process, which makes the record look alive forever.
   writeFileSync(stale, `${JSON.stringify({
     pid: process.pid,
     hostname: os.hostname(),
+    token,
+    ticket: 0,
+    createdAt: new Date(Date.now() - 60 * 60_000).toISOString(),
+  })}\n`, 'utf8')
+  const quarantined = []
+  const started = Date.now()
+  assert.throws(() => writeStateDocument(file, { n: 1 }, {
+    kind: 'test-doc',
+    lockTimeoutMs: 300,
+    lockStaleMs: 1_000,
+    lockHooks: { afterStaleContenderQuarantined: event => quarantined.push(event) },
+  }), error => (
+    error instanceof StateStoreError && error.code === 'STATE_BUSY'
+      && error.reason === 'lock-timeout'
+      // The blocking record is named, so an operator can clear a wedged gate.
+      && error.message.includes(stale)
+  ))
+  assert.ok(Date.now() - started < 2_000, 'the wait stayed bounded')
+  assert.deepEqual(quarantined, [], 'a live same-host owner is never aged out')
+  assert.equal(existsSync(stale), true, 'the live record is kept, not moved aside')
+})
+
+test('a same-host lock record whose owner provably died is reclaimed immediately', async () => {
+  const pid = await exitedPid()
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-dead-owner-'))
+  const file = path.join(root, 'doc.json')
+  const token = randomUUID()
+  const dead = `${file}.lock.${token}`
+  writeFileSync(dead, `${JSON.stringify({
+    pid,
+    hostname: os.hostname(),
+    token,
+    ticket: 0,
+    createdAt: new Date().toISOString(),
+  })}\n`, 'utf8')
+  const removed = []
+  writeStateDocument(file, { n: 1 }, {
+    kind: 'test-doc',
+    lockTimeoutMs: 2_000,
+    lockHooks: { beforeDeadContenderRemoved: event => removed.push(event) },
+  })
+  assert.equal(removed.length, 1, 'an explicitly dead owner is reclaimed without waiting for age')
+  assert.equal(removed[0].path, dead)
+  assert.equal(existsSync(dead), false)
+  assert.deepEqual(readStateDocument(file, { kind: 'test-doc' }).payload, { n: 1 })
+})
+
+test('a foreign host record older than any legitimate hold is isolated by age so the document heals', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-foreign-stale-'))
+  const file = path.join(root, 'doc.json')
+  const token = randomUUID()
+  const foreign = `${file}.lock.${token}`
+  writeFileSync(foreign, `${JSON.stringify({
+    pid: process.pid,
+    hostname: 'another-machine',
     token,
     ticket: 0,
     createdAt: new Date(Date.now() - 60 * 60_000).toISOString(),
@@ -292,11 +367,46 @@ test('a lock record older than any legitimate hold is isolated so the document h
     lockStaleMs: 1_000,
     lockHooks: { afterStaleContenderQuarantined: event => quarantined.push(event) },
   })
-  assert.equal(quarantined.length, 1, 'the stale record was isolated exactly once')
-  assert.equal(existsSync(stale), false)
+  assert.equal(quarantined.length, 1, 'the foreign record was isolated exactly once')
+  assert.equal(quarantined[0].path, foreign)
+  assert.equal(existsSync(foreign), false)
   assert.deepEqual(readStateDocument(file, { kind: 'test-doc' }).payload, { n: 1 })
   assert.equal(readdirSync(root).filter(name => name.includes('.stale-')).length, 1,
     'the isolated record is kept as evidence')
+})
+
+test('quarantine evidence is retained per document and kind, newest five only', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-evidence-keep-'))
+  const file = path.join(root, 'doc.json')
+  const old = (name, minutesAgo) => {
+    const target = path.join(root, name)
+    writeFileSync(target, 'older evidence', 'utf8')
+    const when = new Date(Date.now() - minutesAgo * 60_000)
+    utimesSync(target, when, when)
+  }
+  for (let index = 0; index < 7; index += 1) {
+    old(`doc.json.lock.evidence${index}.stale-${1_000 + index}-deadbeef.bak`, 60 - index)
+  }
+  // A different document and a different evidence kind must never be pruned by
+  // this document's retention policy.
+  old('other.json.lock.other.stale-1-deadbeef.bak', 90)
+  old('doc.json.lock.evidence.invalid-1-deadbeef.bak', 90)
+  const token = randomUUID()
+  writeFileSync(`${file}.lock.${token}`, `${JSON.stringify({
+    pid: process.pid,
+    hostname: 'another-machine',
+    token,
+    ticket: 0,
+    createdAt: new Date(Date.now() - 60 * 60_000).toISOString(),
+  })}\n`, 'utf8')
+  writeStateDocument(file, { n: 1 }, { kind: 'test-doc', lockTimeoutMs: 5_000, lockStaleMs: 1_000 })
+  const stale = readdirSync(root).filter(name => name.startsWith('doc.json.') && name.includes('.stale-'))
+  assert.equal(stale.length, 5, 'only the newest five stale evidence files for this document remain')
+  assert.equal(stale.some(name => /evidence0\.stale/.test(name)), false, 'the oldest evidence is dropped first')
+  assert.equal(readdirSync(root).includes('other.json.lock.other.stale-1-deadbeef.bak'), true,
+    'another document keeps its evidence')
+  assert.equal(readdirSync(root).includes('doc.json.lock.evidence.invalid-1-deadbeef.bak'), true,
+    'another evidence kind keeps its evidence')
 })
 
 test('an unparsable lock record is isolated by CAS rename so the document heals', () => {

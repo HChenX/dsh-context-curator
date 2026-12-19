@@ -27,6 +27,7 @@ import {
 import { writeStateDocument } from '../src/runtime/state-store.js'
 import { extractLedgerFromMessages } from '../src/memory/memory.js'
 import { readOmission } from '../src/compaction/omissions.js'
+import { collectPtcFacts } from '../src/compaction/ptc.js'
 
 class SummarySession {
   constructor(events = []) {
@@ -916,7 +917,7 @@ function lastText(message) {
   return message.content.map(block => (block?.type === 'text' ? block.text : '')).join('')
 }
 
-test('A02 a manifest reserve that consumes the output allocation fails typed before the final request', async () => {
+test('A02 an allocation too small for even a compact manifest fails typed before the final request', async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-a02-'))
   const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
   const calls = []
@@ -935,6 +936,10 @@ test('A02 a manifest reserve that consumes the output allocation fails typed bef
   const session = new SummarySession([userEvent])
   session.config.maxTokens = 128
   const originalText = `ORIGINAL_NEEDLE ${'important detail '.repeat(2_500)}END_NEEDLE`
+  // A synthetic 100-token summary allocation, below the 128-token floor the
+  // real policy always applies. A full manifest page cannot fit; the reserve now
+  // degrades to a compact id list first, so this only reaches the typed failure
+  // because not even that compact page leaves the 64-token checkpoint floor.
   await assert.rejects(summarizeCurator(ctx, config, {
     messages: [{ role: 'user', content: [{ type: 'text', text: originalText }] }],
     messageSeqs: [17],
@@ -944,13 +949,104 @@ test('A02 a manifest reserve that consumes the output allocation fails typed bef
     assert.equal(error.code, 'SUMMARY_OMISSION_MANIFEST_UNFIT')
     assert.match(error.message, /omission manifest reserve/)
     assert.match(error.message, /output allocation/)
+    assert.match(error.message, /64-token checkpoint floor/)
     return true
   })
-  assert.equal(calls.some(call => /Write concise English engineering prose/.test(lastInstruction(call))), false,
-    'the final checkpoint is never requested with a cap the manifest reserve has consumed')
+  // The weak assertion this replaces was `call.maxTokens > 8`, which the actual
+  // bug satisfied: the 8192-token route sent the ten-section final request with
+  // a 21-token cap and reported a bare MAX_TOKENS on every turn. Assert the
+  // request shape instead: no final checkpoint request may be sent at all, and
+  // every request that is sent can carry at least a short note.
+  assert.equal(calls.some(call => /## Open Threads/.test(lastInstruction(call))), false,
+    'no final checkpoint request may be sent when the allocation cannot name its omissions')
   for (const call of calls) {
-    assert.ok(call.maxTokens > 8, `no request may be sent with an unanswerable cap (got ${call.maxTokens})`)
+    assert.ok(call.maxTokens >= 32, `no request may be sent with a cap it cannot answer (got ${call.maxTokens})`)
   }
+})
+
+test('A02b the reported 8192-token route commits a checkpoint with a compact manifest instead of a bare MAX_TOKENS', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-a02b-'))
+  const config = resolveConfig({ stateDir: root })
+  const calls = []
+  const instructionOf = options => lastInstruction(options)
+  const ctx = ctxWith([options => {
+    const text = instructionOf(options)
+    if (/Condense part \d+ of \d+/.test(text)) return 'short staged note'
+    if (/Merge these partial notes/.test(text)) return 'short merged note'
+    // A 21-token request cannot carry a checkpoint (nor a ten-section one at
+    // ~70 tokens), exactly like a real provider that stops at its cap.
+    const structured = /## Primary Request and Intent/.test(text)
+    if (options.maxTokens < (structured ? 150 : 40)) {
+      const truncated = new Error(`output truncated at maxTokens ${options.maxTokens}`)
+      truncated.code = 'MAX_TOKENS'
+      return truncated
+    }
+    return 'short consolidated checkpoint'
+  }], calls, 8_192)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const messages = []
+  const messageSeqs = []
+  for (let index = 0; index < 2; index += 1) {
+    // Each unit alone exceeds the staged input budget, so both are clipped and
+    // the pre-fix run died on SUMMARY_OMISSION_MANIFEST_UNFIT at this window.
+    messages.push({ role: 'user', content: [{ type: 'text', text: `Unit ${index}: ${'important detail '.repeat(8_192)}` }] })
+    messageSeqs.push(index + 1)
+  }
+  const result = await summarizeCurator(ctx, config, { messages, messageSeqs }, { session, options: {} })
+  assert.equal(result.meta.usedHierarchy, true)
+  const clipped = result.meta.omissions.filter(item => item.kind === 'source-messages-clipped')
+  assert.equal(clipped.length, 2, 'both oversized units must be clipped into recallable omissions')
+  assert.equal(result.meta.manifest.format, 'compact', 'a 128-token output allocation gets the compact manifest')
+  assert.equal(result.meta.manifest.degraded, 'output-allocation')
+  assert.equal(result.meta.dangling, 0)
+  const finalCalls = calls.filter(call => /## Open Threads/.test(instructionOf(call)))
+  assert.equal(finalCalls.length, 1, 'exactly one final checkpoint request')
+  const finalCall = finalCalls[0]
+  assert.equal(/## Primary Request and Intent/.test(instructionOf(finalCall)), false,
+    'the final request asks for the compact checkpoint the cap can carry')
+  assert.ok(finalCall.maxTokens >= 40,
+    `the final request must be answerable (got ${finalCall.maxTokens} tokens; the pre-fix code sent 21)`)
+  assert.match(instructionOf(finalCall), /at most \d+ output tokens/)
+  const visible = result.summary.map(block => block.text).join('\n')
+  assert.match(visible, /OMISSION MANIFEST/)
+  assert.match(visible, /short consolidated checkpoint/)
+  // Every omission id the compact page could not list is reported as a count,
+  // so nothing disappears silently.
+  const listed = new Set([...visible.matchAll(/o-[a-f0-9]{20}/g)].map(match => match[0]))
+  if (!clipped.every(item => listed.has(item.id))) {
+    assert.match(visible, /first \d+ of 2 omitted source item/)
+  }
+})
+
+test('F4 the PTC file ledger returns the files edited last, not the files discovered first', () => {
+  const events = []
+  let seq = 0
+  const dispatch = filePath => {
+    const subCallId = `c:ptc:${seq}`
+    const data = { parentCallId: 'c', rootCallId: 'c', subCallId, name: 'read', arguments: { file_path: filePath } }
+    events.push({ seq: seq++, type: 'tool/ptc-dispatch-start', data })
+    events.push({
+      seq: seq++,
+      type: 'tool/ptc-dispatch',
+      data: { ...data, isError: false, content: [{ type: 'text', text: 'ok' }] },
+    })
+  }
+  // 21 files were touched, then the very first one was edited again.
+  for (let index = 1; index <= 21; index += 1) dispatch(`src/file-${index}.js`)
+  dispatch('src/file-1.js')
+  const session = { seq: events.length, eventAt: at => events[Number(at)] }
+  const facts = collectPtcFacts(session)
+  const ledger = facts.fileLedger.map(entry => entry.path)
+  assert.equal(ledger.length, 20, 'the ledger keeps its default cap')
+  assert.equal(ledger.at(-1), 'src/file-1.js', 'the last-edited file must be the newest ledger entry')
+  assert.equal(ledger.includes('src/file-1.js'), true,
+    'the most recently edited file must not be dropped by the cap')
+  assert.equal(ledger.includes('src/file-2.js'), false,
+    'the least recently touched file is the one the cap drops')
+  // First-seen order is a different, still-valid view of the same events.
+  assert.deepEqual(facts.files.map(file => file.path).slice(0, 3),
+    ['src/file-1.js', 'src/file-2.js', 'src/file-3.js'])
 })
 
 test('A03 the lossless omission original keeps every message and block field', async () => {

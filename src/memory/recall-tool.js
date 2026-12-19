@@ -24,16 +24,20 @@ const FORGOTTEN = 'Context memory is unavailable because this session was forgot
  * The journal a read-only recall searches.
  *
  * `readJournal` returns the persisted snapshot together with the replay cursor
- * it was built from. Once that cursor covers every committed event, the
- * persisted facts are exactly the facts a fresh (still unpersisted) ingest
- * would produce, so recall reuses them instead of cloning the whole ledger and
- * re-scanning the log on every call. `ingest` is invoked only when the journal
- * is behind the session; the result is never written back either way.
+ * it was built from. Only a snapshot whose cursor is exactly the live head is
+ * reused: then the persisted facts are exactly the facts a fresh (still
+ * unpersisted) ingest would produce, so recall avoids cloning the whole ledger
+ * and re-scanning the log on every call. A cursor *behind* the session is stale
+ * and a cursor *ahead* of it means the live log was truncated or replaced;
+ * `ingestJournal` treats that as a replay from zero (`cursorRolledBack`), so
+ * recall must take the same repair path instead of serving facts from a
+ * rolled-back journal. `ingest` is therefore invoked for any mismatch; the
+ * result is never written back either way.
  */
 export function recallJournal(saved, sessionSeq, ingest) {
   const cursor = Number.isSafeInteger(saved?.cursor) && saved.cursor >= 0 ? saved.cursor : -1
   const seq = Number(sessionSeq)
-  if (Number.isFinite(seq) && cursor >= seq) return saved
+  if (Number.isFinite(seq) && cursor === seq) return saved
   return ingest()
 }
 

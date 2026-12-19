@@ -61,6 +61,18 @@ function switchedHeader(previous, selection) {
   return header
 }
 
+/**
+ * A recorded failure backoff belongs to one destination route. Legacy records
+ * carry the bare model string; current records carry { provider, model }. An
+ * absent route cannot be compared and is treated as still applying.
+ */
+function routeMatchesRecorded(recorded, target) {
+  if (recorded === undefined || recorded === null) return true
+  if (target === null || target === undefined) return true
+  if (typeof recorded === 'string') return recorded === target.model
+  return recorded.provider === target.provider && recorded.model === target.model
+}
+
 /** The single diagnostic for a model switch whose required curation failed. */
 function switchCompactionFailure(modelSelection, error) {
   return new LlmError(
@@ -348,11 +360,16 @@ export class CuratorEngine extends CompactionEngine {
       const switched = switchedHeader(agent.session.requestHeader(), modelSelection)
       if (switched !== undefined) {
         const backoff = this.failureBackoff.get(agent.session)
-        if (backoff !== undefined && Date.now() < backoff.until) {
+        // A backoff belongs to the destination route it was recorded for. A
+        // different destination is a different repair and must not inherit it.
+        const backoffApplies = backoff !== undefined && Date.now() < backoff.until
+          && routeMatchesRecorded(backoff.route, routeOf(switched))
+        if (backoffApplies) {
           // A destination that still fits is allowed to proceed without paying
           // for the same known-unsuccessful rewrite every turn.
-          const safety = await this.withinAdmission(agent.session, switched, signal, pendingTokens).catch(() => null)
-          if (safety?.safe === true) {
+          const probe = await this.admissionProbe(agent.session, switched, signal, pendingTokens)
+          const safety = probe.safety
+          if (probe.status === 'safe') {
             this.publishHealth(agent.session, {
               phase: 'idle',
               provider: safety.target.provider,
@@ -372,15 +389,16 @@ export class CuratorEngine extends CompactionEngine {
             })
             return next()
           }
-          if (backoff.outsideAdmission === true && safety !== null && safety.safe === false) {
+          if (backoff.outsideAdmission === true && probe.status === 'unsafe') {
             // The same repair already failed while the destination was outside
             // this admission envelope. Repeating it would run the entire
             // summarization again for a result already known not to fit, so
             // fail fast inside the backoff window instead.
             const retryAt = new Date(backoff.until).toISOString()
             const waiting = new Error(
-              `context curation failed ${backoff.failures} time(s) while the destination was outside its `
-              + `admission envelope; the next repair attempt is allowed after ${retryAt}`,
+              `context curation failed ${backoff.failures} time(s) and the destination is still outside its `
+              + `admission envelope (${safety.total} measured tokens vs ${safety.admission} admitted); `
+              + `the next repair attempt is allowed after ${retryAt}`,
             )
             waiting.code = 'CURATION_BACKOFF'
             waiting.retryAt = retryAt
@@ -397,8 +415,9 @@ export class CuratorEngine extends CompactionEngine {
             signal.throwIfAborted()
             throw switchCompactionFailure(modelSelection, waiting)
           }
-          // The earlier failure happened while the destination still fitted;
-          // now that it does not, one real repair attempt is worth making.
+          // An unknown measurement is not evidence the destination is unsafe,
+          // and a destination that measured inside the envelope has earned one
+          // real repair attempt: fall through instead of failing fast.
         }
         try {
           await this.serializer.run(agent.session, () => this.pressure(agent, switched, signal, { pendingTokens }))
@@ -406,9 +425,10 @@ export class CuratorEngine extends CompactionEngine {
         } catch (error) {
           signal.throwIfAborted()
           if (isFatalCompactionFailure(error) || isMemoryDeletedFailure(error)) throw error
-          const safety = await this.withinAdmission(agent.session, switched, signal, pendingTokens).catch(() => null)
-          if (safety?.safe === true) {
-            this.noteFailure(agent.session, error)
+          const probe = await this.admissionProbe(agent.session, switched, signal, pendingTokens)
+          const safety = probe.safety
+          if (probe.status === 'safe') {
+            this.noteFailure(agent.session, error, { header: switched })
             this.log('pressure-deferred', {
               reason: 'switch-attempt-failed-inside-safety-envelope',
               total: safety.total,
@@ -421,10 +441,25 @@ export class CuratorEngine extends CompactionEngine {
             })
             return next()
           }
-          // The destination is still unsafe, so this failure must arm the
-          // backoff before it is reported. Otherwise every later turn would
-          // repeat the identical full summarization unconditionally.
-          this.noteFailure(agent.session, error, { outsideAdmission: true })
+          // Only a measurement that actually proved the destination unsafe may
+          // arm the outside-admission fail-fast; an unmeasurable destination is
+          // recorded as unknown, which never claims it does not fit.
+          if (probe.status === 'unsafe') {
+            // The destination is still unsafe, so this failure must arm the
+            // backoff before it is reported. Otherwise every later turn would
+            // repeat the identical full summarization unconditionally.
+            this.noteFailure(agent.session, error, { header: switched, outsideAdmission: true })
+          } else {
+            this.noteFailure(agent.session, error, { header: switched, admissionUnknown: true })
+            this.log('switch-admission-unknown', {
+              reason: 'admission-measurement-failed',
+              error: error instanceof Error ? error.message : String(error),
+              errorCode: error?.code,
+              measurementError: probe.error instanceof Error ? probe.error.message : null,
+              provider: modelSelection.provider,
+              model: modelSelection.model,
+            })
+          }
           throw switchCompactionFailure(modelSelection, error)
         }
       } else {
@@ -587,20 +622,45 @@ export class CuratorEngine extends CompactionEngine {
     }
   }
 
+  /**
+   * Measure the destination against its hard admission envelope without
+   * conflating "could not be measured" with "does not fit". An unknown probe
+   * (a throwing meter or missing model info) is not evidence that the
+   * destination is unsafe, so fail-fast decisions require `status === 'unsafe'`
+   * while bookkeeping keeps the unknown outcome addressable.
+   */
+  async admissionProbe(session, header, signal, pendingTokens = 0) {
+    try {
+      const safety = await this.withinAdmission(session, header, signal, pendingTokens)
+      if (safety === null || safety === undefined || typeof safety !== 'object') {
+        return { status: 'unknown', safety: null, error: null }
+      }
+      return { status: safety.safe === true ? 'safe' : 'unsafe', safety, error: null }
+    } catch (error) {
+      return { status: 'unknown', safety: null, error }
+    }
+  }
+
   noteFailure(session, error, options = {}) {
     const previous = this.failureBackoff.get(session)
     const failures = (previous?.failures ?? 0) + 1
     const retryAfterMs = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(5, failures - 1))
+    // Record the route the failing attempt actually used, so a later retry on a
+    // different destination can tell the two repairs apart.
+    const route = routeOf(options.header) ?? routeOf(session.requestHeader?.())
     this.failureBackoff.set(session, {
       failures,
       until: Date.now() + retryAfterMs,
-      route: session.requestHeader()?.config?.model,
+      ...(route === null ? {} : { route }),
       message: error instanceof Error ? error.message : String(error),
       // A repair that already failed while its destination was outside the
       // admission envelope cannot become a different repair by being repeated.
       // Mark it so the model-switch path can fail fast inside the window
       // instead of paying for the identical full summarization every turn.
       ...(options.outsideAdmission === true ? { outsideAdmission: true } : {}),
+      // A failure whose destination was never measured must not masquerade as
+      // "known not to fit"; it is recorded as unknown instead.
+      ...(options.admissionUnknown === true ? { admissionUnknown: true } : {}),
     })
     return { failures, retryAfterMs }
   }
@@ -616,11 +676,20 @@ export class CuratorEngine extends CompactionEngine {
    */
   trackMemoryLease(session, lease) {
     const table = this.memoryLeases ?? (this.memoryLeases = new WeakMap())
-    const release = lease.release.bind(lease)
     table.set(session, lease)
-    lease.release = async () => {
+    if (typeof lease.release !== 'function') {
+      // A handle without a release method cannot be wrapped; leaving it
+      // untouched lets the serializer report the broken contract instead of
+      // failing the acquisition with a TypeError.
+      return lease
+    }
+    // Forward every release option (notably the retry's shortened gate wait):
+    // dropping them would silently make a retried release pay the full default
+    // gate timeout while the same session's serializer queue is blocked.
+    const release = lease.release.bind(lease)
+    lease.release = async (...args) => {
       if (table.get(session) === lease) table.delete(session)
-      return release()
+      return release(...args)
     }
     return lease
   }
@@ -633,20 +702,24 @@ export class CuratorEngine extends CompactionEngine {
    */
   reportLeaseReleaseFailure(session, error, lease = undefined) {
     const message = error instanceof Error ? error.message : String(error)
-    this.log('lease-release-failed', {
+    // A lease handle without a release method is a host contract gap: report it
+    // as its own evidence instead of pretending cleanup succeeded.
+    const unsupported = error?.code === 'CURATION_LEASE_RELEASE_UNSUPPORTED'
+    this.log(unsupported ? 'lease-release-unsupported' : 'lease-release-failed', {
       ...(typeof error?.code === 'string' ? { code: error.code } : {}),
       ...(typeof error?.reason === 'string' ? { reason: error.reason } : {}),
       ...(typeof lease?.directory === 'string' ? { directory: lease.directory } : {}),
       message,
     })
     if (session === undefined || session === null) return
+    const evidence = {
+      at: new Date().toISOString(),
+      ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+      ...(typeof error?.reason === 'string' ? { reason: error.reason } : {}),
+      message,
+    }
     this.publishHealth(session, {
-      leaseReleaseError: {
-        at: new Date().toISOString(),
-        ...(typeof error?.code === 'string' ? { code: error.code } : {}),
-        ...(typeof error?.reason === 'string' ? { reason: error.reason } : {}),
-        message,
-      },
+      [unsupported ? 'leaseReleaseUnsupported' : 'leaseReleaseError']: evidence,
     })
   }
 
@@ -836,6 +909,24 @@ export class CuratorEngine extends CompactionEngine {
       if (txn.state === 'committed') continue
       if (txn.state === 'failed') {
         const log = inspectLogTransaction(session, txn.txnId)
+        // A crash can leave the sidecar failed while the whole commit batch
+        // landed: the log authority then proves the checkpoint was published
+        // and its surface replaced, so the record is reconciled forward
+        // instead of costing the session its compaction capability forever.
+        // Anything less than a complete lifecycle keeps the fail-closed path
+        // below (a failed record is never re-downgraded or reopened).
+        if (log.committed) {
+          const recovered = await recoverSavedTransaction({
+            ctx: this.ctx,
+            session,
+            txn,
+            flush: this.committedFlush(session),
+            config,
+            header: session.requestHeader(),
+          })
+          this.reportTransactionWarnings(session, recovered.transactionStoreWarnings)
+          continue
+        }
         assertNoCommittedLogEvents(txn, log)
         if (log.start === undefined) continue
         if (log.end === undefined) {
@@ -863,6 +954,25 @@ export class CuratorEngine extends CompactionEngine {
       }
       const log = inspectLogTransaction(session, txn.txnId)
       if (txn.state === 'intent') {
+        // A crash that lost the sidecar writes can leave an intent transaction
+        // beside markers that already landed. The shared recovery path decides
+        // from the append-only log: a residual summary without its replacement
+        // is validated and downgraded to a retryable failure, while a complete
+        // start/summary/replacement/end lifecycle is reconciled forward to
+        // committed. Without this the contradicting marker would fail every
+        // later turn and the session would never compact again.
+        if (log.summary !== undefined) {
+          const recovered = await recoverSavedTransaction({
+            ctx: this.ctx,
+            session,
+            txn,
+            flush: this.committedFlush(session),
+            config,
+            header: session.requestHeader(),
+          })
+          this.reportTransactionWarnings(session, recovered.transactionStoreWarnings)
+          continue
+        }
         assertNoCommittedLogEvents(txn, log)
         // The model is invoked only after the state leaves 'intent', so this
         // transaction can be closed safely without re-summarizing.
@@ -903,6 +1013,25 @@ export class CuratorEngine extends CompactionEngine {
         continue
       }
       if (txn.state === 'summary_started') {
+        // The append batch landed events while the sidecar still said
+        // `summary_started` (a crash that lost the `summary_ready` write). The
+        // shared recovery path decides from the append-only log: a residual
+        // summary without its replacement is closed for retry, a complete
+        // lifecycle is reconciled forward to committed. The plain path below
+        // cannot decide either case, because the summary would contradict the
+        // sidecar forever.
+        if (log.summary !== undefined) {
+          const recovered = await recoverSavedTransaction({
+            ctx: this.ctx,
+            session,
+            txn,
+            flush: this.committedFlush(session),
+            config,
+            header: session.requestHeader(),
+          })
+          this.reportTransactionWarnings(session, recovered.transactionStoreWarnings)
+          continue
+        }
         // No validated result was persisted. This is a retryable failure, not
         // an uncertain commit; close and flush the opening marker first.
         assertNoCommittedLogEvents(txn, log)
@@ -1099,12 +1228,25 @@ export class CuratorEngine extends CompactionEngine {
     }
     const backoff = this.failureBackoff.get(session)
     if (recordBackoff && backoff !== undefined && Date.now() < backoff.until) {
-      const error = new Error(
-        `context curation is waiting until ${new Date(backoff.until).toISOString()} after `
-        + `${backoff.failures} failure(s): ${backoff.message}`,
-      )
-      error.code = 'CURATION_BACKOFF'
-      throw error
+      if (routeMatchesRecorded(backoff.route, target)) {
+        const error = new Error(
+          `context curation is waiting until ${new Date(backoff.until).toISOString()} after `
+          + `${backoff.failures} failure(s): ${backoff.message}`,
+        )
+        error.code = 'CURATION_BACKOFF'
+        throw error
+      }
+      // The recorded failure belongs to a route the user already left (for
+      // example a small-window model they switched away from). It stays visible
+      // for diagnostics, but it must not block a repair for this destination.
+      this.log('pressure-backoff-skipped', {
+        reason: 'route-changed-since-failure',
+        recordedRoute: backoff.route,
+        provider: target.provider,
+        model: target.model,
+        failures: backoff.failures,
+        retryAt: new Date(backoff.until).toISOString(),
+      })
     }
 
     let last = null
@@ -1347,7 +1489,7 @@ export class CuratorEngine extends CompactionEngine {
         },
       })
       if (recordBackoff && signal?.aborted !== true && !isMemoryDeletedFailure(error)) {
-        const { failures, retryAfterMs } = this.noteFailure(session, error)
+        const { failures, retryAfterMs } = this.noteFailure(session, error, { header })
         this.publishHealth(session, {
           retryAt: new Date(Date.now() + retryAfterMs).toISOString(),
         })

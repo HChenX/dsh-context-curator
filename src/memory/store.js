@@ -480,8 +480,16 @@ export function writeJournal(config, session, journal) {
   if (!Number.isSafeInteger(payload.generation) || payload.generation < 0) payload.generation = 0
   // A v2 payload may legally omit an entry revision (older writers did), and a
   // historical arithmetic bug could have produced a non-integer before this
-  // write. Normalize here so one legacy entry can never make the whole journal
-  // fail validation and become permanently unreadable/unwritable.
+  // write. Normalize the payload this writer is about to persist so one such
+  // entry can never make the whole journal fail its own post-write validation.
+  //
+  // Scope, stated honestly: this is a write-side last resort for a caller-built
+  // payload. It cannot repair bytes already on disk. `readJournalFile` validates
+  // every stored entry's revision (`validateJournalPayload`) and rejects a
+  // non-integer with STATE_CORRUPT/invalid-journal-entries, so a file that
+  // already contains such a value never reaches this code. Recovering a file in
+  // that state requires an operator repair (or an explicit migration), not a
+  // write.
   if (Array.isArray(payload.entries)) {
     for (const item of payload.entries) {
       if (item !== null && typeof item === 'object' && !Number.isSafeInteger(item.revision)) {

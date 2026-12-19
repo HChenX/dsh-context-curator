@@ -8,7 +8,14 @@
  */
 
 import { createHash } from 'node:crypto'
-import { collectSpanFacts, currentGoal, extractLedgerFromMessages, renderLedgerBlock } from './memory.js'
+import {
+  PENDING_CALLS_FORMAT,
+  collectSpanFacts,
+  currentGoal,
+  extractLedgerFromMessages,
+  legacyKeyMatches,
+  renderLedgerBlock,
+} from './memory.js'
 import { classifyUserText } from './facts.js'
 import { isSessionLeaseHeld } from '../runtime/lease.js'
 import {
@@ -113,11 +120,25 @@ function upsert(entries, item) {
   // A deleted or superseded fact is durable user state. Re-ingesting the
   // append-only log must never resurrect it.
   if (previous.status === 'deleted' || previous.status === 'superseded') return false
-  const changed = previous.text !== item.text || previous.status !== item.status
+  // Replaying the very event that was already archived must not un-archive it.
+  // A resolved error is archived because a later success event settled it; when
+  // the log is replayed from an older cursor (a truncated or replaced log)
+  // that original failure event is seen again with the same sourceSeq. Without
+  // this guard the `...item` spread would copy `status:'active'` back over the
+  // durable resolution. A genuinely new failure is a new event, i.e. a new
+  // sourceSeq, and still becomes active again.
+  const status = previous.kind === 'error' && previous.status === 'archived'
+    && item.status === 'active'
+    && Number.isSafeInteger(Number(previous.sourceSeq))
+    && Number(previous.sourceSeq) === Number(item.sourceSeq)
+    ? 'archived'
+    : item.status
+  const changed = previous.text !== item.text || previous.status !== status
   entries[index] = {
     ...previous,
     ...item,
     id: previous.id,
+    status,
     pinned: previous.pinned ?? item.pinned,
     origin: previous.origin === 'user' ? 'user' : (item.origin ?? previous.origin),
     authority: previous.authority === 'user' ? 'user' : (item.authority ?? previous.authority),
@@ -126,6 +147,14 @@ function upsert(entries, item) {
     updatedAt: changed ? new Date().toISOString() : previous.updatedAt,
   }
   return true
+}
+
+/** True for an error key stored in the pre-digest raw canonical-arguments form. */
+function isLegacyErrorKey(key, tool) {
+  if (typeof key !== 'string') return false
+  const prefix = `${tool}\u0000`
+  if (!key.startsWith(prefix)) return false
+  return !/^[0-9a-f]{20}$/.test(key.slice(prefix.length))
 }
 
 function archiveMissing(entries, kind, keep) {
@@ -294,8 +323,14 @@ export function ingestJournal(previous, ctx, agent, limits = {}) {
       }
     }
   }
-  const facts = collectSpanFacts(session, cursor, sessionSeq - 1, journal.pendingCalls)
+  // Journals written by this release stamp `pendingCallsFormat`; only older
+  // journals without it may still hold the retired in-argument truncation
+  // marker, which must never be read out of a real argument object.
+  const facts = collectSpanFacts(session, cursor, sessionSeq - 1, journal.pendingCalls, {
+    legacyPendingMarker: journal.pendingCallsFormat !== PENDING_CALLS_FORMAT,
+  })
   journal.pendingCalls = facts.pendingCalls
+  journal.pendingCallsFormat = PENDING_CALLS_FORMAT
   journal.cursor = sessionSeq
   for (const directive of facts.directives) {
     const classification = classifyUserText(directive.classificationText ?? directive.text)
@@ -320,24 +355,79 @@ export function ingestJournal(previous, ctx, agent, limits = {}) {
   // Replaying all events from an empty set would lose the fact that an error
   // was later resolved. Apply this snapshot's ordered operations to the live
   // entries instead.
+  const diagnostics = Array.isArray(facts.diagnostics) ? [...facts.diagnostics] : []
   for (const op of facts.errorOps) {
     if (op.op === 'resolve') {
+      let unresolvedLegacy = 0
       for (const existing of journal.entries) {
         if (existing.kind === 'error' && existing.status === 'active'
-          && (existing.key === op.key || (typeof op.legacyKey === 'string' && existing.key === op.legacyKey))
           && existing.pinned !== true) {
+          const matched = existing.key === op.key
+            || (typeof op.legacyKey === 'string' && existing.key === op.legacyKey)
+            || (op.legacyMatch !== undefined && legacyKeyMatches(existing.key, op.legacyMatch))
+          if (!matched) {
+            // A truncated call cannot reproduce a legacy raw key it dropped
+            // fields from. Record that the old failure was not resolved instead
+            // of claiming safety it cannot prove.
+            if (op.legacyUnresolvable !== undefined
+              && isLegacyErrorKey(existing.key, op.legacyUnresolvable.name)) {
+              unresolvedLegacy += 1
+            }
+            continue
+          }
           existing.status = 'archived'
           existing.revision = revisionOf(existing.revision) + 1
           existing.updatedAt = new Date().toISOString()
         }
       }
+      if (unresolvedLegacy > 0) {
+        diagnostics.push({
+          code: 'LEGACY_ERROR_UNRESOLVED',
+          tool: op.legacyUnresolvable.name,
+          count: unresolvedLegacy,
+          reason: 'arguments were truncated and fields were not retained; the legacy raw key cannot be reconstructed',
+          dropped: op.legacyUnresolvable.dropped,
+        })
+      }
     } else {
       const value = op.item
+      const legacyKey = typeof op.legacyKey === 'string' ? op.legacyKey : undefined
+      // A journal written before error keys were digested stores the raw
+      // canonical arguments as the key, so the same failure has a different id.
+      // Recognize that entry and upgrade it in place instead of adding a second
+      // active copy beside it (a replay used to leave both an active legacy
+      // record and an active digested duplicate).
+      // The second condition recognizes the entry an earlier replay already
+      // upgraded, so repeated replays stay a no-op and never mint another copy.
+      const legacyId = legacyKey === undefined
+        ? undefined
+        : `E-${digest(`error\u0000${legacyKey}\u0000${value.text}`)}`
+      const twin = legacyKey === undefined
+        ? undefined
+        : journal.entries.find(existing => existing.kind === 'error'
+          && (existing.key === legacyKey || existing.id === legacyId))
+      if (twin !== undefined) {
+        twin.key = value.key
+        if (twin.status === 'active' && typeof value.text === 'string' && twin.text !== value.text) {
+          twin.text = value.text
+          twin.revision = revisionOf(twin.revision) + 1
+          twin.updatedAt = new Date().toISOString()
+        }
+        continue
+      }
       upsert(journal.entries, entry('error', value.key, value.text, {
         identity: `${value.key}\u0000${value.text}`,
         sourceSeq: value.sourceSeq,
       }))
     }
+  }
+  if (diagnostics.length > 0) {
+    // Diagnostics are bounded metadata, never ledger facts: a failed fact
+    // extraction must be visible to the operator without silently entering the
+    // summary as an instruction-shaped item.
+    const previousDiagnostics = Array.isArray(journal.diagnostics) ? journal.diagnostics : []
+    const at = new Date().toISOString()
+    journal.diagnostics = [...previousDiagnostics, ...diagnostics.map(item => ({ at, ...item }))].slice(-32)
   }
 
   const todoSnapshots = Array.isArray(facts.todoSnapshots) && facts.todoSnapshots.length > 0

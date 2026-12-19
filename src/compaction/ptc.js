@@ -251,9 +251,14 @@ export function collectPtcFacts(session, options = {}) {
       const entry = fileLedger.get(path) ?? { path, ops: [], last: call.name }
       entry.ops.push(call.name)
       entry.last = call.name
+      // Re-insert the touched path so Map iteration order is last-touch order,
+      // not first-discovery order. `newestOf` below takes the tail, so keeping
+      // the original insertion slot silently returned the first-discovered
+      // files and dropped the file that was edited last.
+      fileLedger.delete(path)
       fileLedger.set(path, entry)
-      // Map iteration order is insertion order, so dropping the first key
-      // evicts the oldest path once the ledger reaches its hard bound.
+      // Dropping the first key now evicts the least recently touched path once
+      // the ledger reaches its hard bound.
       if (fileLedger.size > MAX_FILE_LEDGER) fileLedger.delete(fileLedger.keys().next().value)
       if (!seenFilePaths.has(path)) {
         seenFilePaths.add(path)

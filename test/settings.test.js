@@ -142,7 +142,7 @@ test('Host settings reject mistyped, nested-only and unknown fields instead of s
   assert.equal(accepted.value.summaryLanguage.get(), 'zh')
 })
 
-test('an explicit null is rejected for every flat setting instead of being reset to its default', () => {
+test('an explicit null is rejected for every flat setting except stateDir, where it means "unset"', () => {
   const cases = [
     ['triggerPercent', /triggerPercent must be an integer in 1\.\.100, got null/],
     ['targetPercent', /targetPercent must be an integer in 1\.\.100, got null/],
@@ -152,7 +152,6 @@ test('an explicit null is rejected for every flat setting instead of being reset
     ['memoryEnabled', /memoryEnabled must be a boolean/],
     ['focusEnabled', /focusEnabled must be a boolean/],
     ['summaryLanguage', /summaryLanguage must be auto, zh or en/],
-    ['stateDir', /stateDir must be a string/],
     ['modelPolicies', /modelPolicies must be an array/],
   ]
   for (const [key, pattern] of cases) {
@@ -171,4 +170,22 @@ test('an explicit null is rejected for every flat setting instead of being reset
   assert.equal(Config.simplify(Config({ triggerPercent: undefined }))?.triggerPercent, undefined)
   assert.equal(Config({}).triggerPercent.get(), DEFAULTS.triggerPercent)
   assert.equal(Config({ triggerPercent: undefined }).triggerPercent.get(), DEFAULTS.triggerPercent)
+  // stateDir used to be in the list above, which made the Host settings stricter
+  // than the runtime they configure: `resolveConfig` has always read it as
+  // `raw.stateDir ?? default`, so `{ stateDir: null }` already meant "use the
+  // default directory". Rejecting it in the schema (and in mergeSettings) turned
+  // that harmless null into a hard settings error while the runtime accepted it.
+  // Null now means "unset" for this one field, and every entry point agrees; a
+  // wrong type is still rejected everywhere.
+  const nullStateDir = Config['~standard'].validate({ stateDir: null })
+  assert.equal('issues' in nullStateDir, false, 'stateDir: null is "unset", not an error')
+  assert.equal(Config({ stateDir: null }).stateDir.get(), DEFAULTS.stateDir)
+  assert.equal(resolveConfig({ stateDir: null }).stateDir, DEFAULTS.stateDir)
+  assert.equal(resolveConfig({}).stateDir, DEFAULTS.stateDir)
+  assert.throws(() => Config({ stateDir: 5 }), /\$\.stateDir expected string/,
+    'a wrong type is still rejected')
+  assert.equal('issues' in Config['~standard'].validate({ stateDir: 5 }), true)
+  // mergeSettings has no null notion of its own; the runtime normalizes null
+  // before calling it (covered by runtime.test.js).
+  assert.throws(() => mergeSettings(DEFAULTS, { stateDir: null }), /stateDir must be a string/)
 })

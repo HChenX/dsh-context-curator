@@ -80,14 +80,17 @@ test('recall only replays a journal that is behind the session', () => {
   let ingests = 0
   const ingest = () => { ingests += 1; return replayed }
   assert.equal(recallJournal(saved, 4, ingest), saved, 'a journal at the session head is reused as-is')
-  assert.equal(recallJournal(saved, 3, ingest), saved, 'a journal ahead of the session still covers every event')
-  assert.equal(ingests, 0, 'an up-to-date journal must not be re-ingested')
-  assert.equal(recallJournal(saved, 5, ingest), replayed, 'a journal behind the session is replayed')
+  assert.equal(recallJournal(saved, 3, ingest), replayed, 'a journal ahead of the live log is repaired')
+  // A cursor ahead of the live log means the log was truncated or replaced:
+  // ingestJournal replays it from zero (cursorRolledBack), so recall must
+  // repair instead of serving rolled-back facts.
   assert.equal(ingests, 1)
+  assert.equal(recallJournal(saved, 5, ingest), replayed, 'a journal behind the session is replayed')
+  assert.equal(ingests, 2)
   // Missing or malformed cursor metadata is stale, never silently current.
   assert.equal(recallJournal({}, 0, ingest), replayed)
   assert.equal(recallJournal({ cursor: 'bad' }, 0, ingest), replayed)
-  assert.equal(ingests, 3)
+  assert.equal(ingests, 4)
 })
 
 test('the model-facing failure code prefers the native OS cause over a typed wrapper', () => {

@@ -1013,6 +1013,62 @@ test('the serial form queue keeps order and keeps running after a rejected task'
   assert.deepEqual(order, ['first:start', 'first:end', 'second', 'third'])
 })
 
+test('an own earlier publication never drops the newest accepted value', () => {
+  const { reconcilePending, acceptedEntry } = createClientPlugin().settingsTransfer
+  const snapshot = { triggerPercent: 20, targetPercent: 12, memoryEnabled: true }
+  // Write A (30) is accepted while the Host still publishes the observed 20.
+  const firstEntry = acceptedEntry(30, 20)
+  assert.deepEqual(firstEntry, { value: 30, observed: 20, own: [30] })
+  const afterFirst = reconcilePending(snapshot, { triggerPercent: firstEntry })
+  assert.equal(afterFirst.value.triggerPercent, 30)
+  // Write B (50) is accepted before A's publication arrives.
+  const secondEntry = acceptedEntry(50, 20, afterFirst.pending.triggerPercent)
+  assert.deepEqual(secondEntry.own, [30, 50], 'accepted values accumulate so any of them can be recognized')
+  const afterSecond = reconcilePending(snapshot, { triggerPercent: secondEntry })
+  assert.equal(afterSecond.value.triggerPercent, 50)
+  assert.deepEqual(afterSecond.pending, { triggerPercent: secondEntry })
+  // A's publication arrives (30). This page wrote 30 earlier, so it is our own
+  // write publishing, not a competing writer: the newer 50 must stay visible.
+  const ownEarlier = reconcilePending({ ...snapshot, triggerPercent: 30 }, afterSecond.pending)
+  assert.equal(ownEarlier.value.triggerPercent, 50,
+    'the newest accepted value used to be dropped here, so an export or pre-check saw 30')
+  assert.deepEqual(ownEarlier.pending, { triggerPercent: secondEntry })
+  // B's publication arrives: the overlay is now reflected and retires.
+  const published = reconcilePending({ ...snapshot, triggerPercent: 50 }, ownEarlier.pending)
+  assert.equal(published.value.triggerPercent, 50)
+  assert.deepEqual(published.pending, {})
+  // A genuine external change still wins: nothing this page wrote equals 40.
+  const external = reconcilePending({ ...snapshot, triggerPercent: 40 }, afterSecond.pending)
+  assert.deepEqual(external.pending, {})
+  assert.equal(external.value.triggerPercent, 40)
+  // The record stays bounded over a long edit session.
+  let entry = acceptedEntry(1, 1)
+  for (let value = 2; value <= 12; value += 1) entry = acceptedEntry(value, 1, entry)
+  assert.equal(entry.own.length, 8)
+  assert.deepEqual(entry.own.slice(-2), [11, 12])
+})
+
+test('the memory switch applies the Host rule: only an explicit true enables memory', () => {
+  const plugin = createClientPlugin()
+  const { memoryEnabledOf, warnings } = plugin.settingsTransfer
+  for (const value of [undefined, null, {}, { memoryEnabled: false }, { memoryEnabled: 'true' }, { memoryEnabled: 1 }]) {
+    assert.equal(memoryEnabledOf(value), false,
+      `${value === undefined ? 'undefined' : JSON.stringify(value)} must mean disabled, like the Host`)
+  }
+  assert.equal(memoryEnabledOf({ memoryEnabled: true }), true)
+  // Render the parameters too: memory changes the reported reserve share, not
+  // just the warning key.
+  const identity = (key, params = {}) => `${key}${JSON.stringify(params)}`
+  const factors = { triggerPercent: 20, targetPercent: 13, retainPercent: 12, minShadowPercent: 1 }
+  const off = warnings({ ...factors, memoryEnabled: false }, identity)
+  const on = warnings({ ...factors, memoryEnabled: true }, identity)
+  assert.equal(off.length > 0, true, 'the combination exhausts the target once the memory reserve is counted')
+  assert.deepEqual(warnings(factors, identity), off,
+    'a value without the flag must be judged exactly like the Host, which requires an explicit true')
+  assert.notDeepEqual(warnings(factors, identity), on,
+    'the previous rule read a missing flag as enabled and under-reported the budget')
+})
+
 // ---------------------------------------------------------------------------
 // NumberField rollback and atomic batch errors
 // ---------------------------------------------------------------------------
@@ -1062,6 +1118,26 @@ test('NumberField keeps an accepted value and reflects later snapshot publicatio
   await settle()
   assert.equal(view.form.getSnapshot().value.triggerPercent, 60)
   assert.equal(nodeById(view, 'curator-field-triggerPercent').props.value, '60')
+})
+
+test('a boolean control shows the accepted value before publication, so one click is enough', async () => {
+  const view = await mountSettings({ behavior: { lag: true, set: 'accept' } })
+  const control = () => nodeById(view, 'curator-field-clearEnabled')
+  assert.equal(control().props.checked, false)
+  const writes = () => view.form.calls.filter(call => call.op === 'set' && call.field === 'clearEnabled')
+  control().props.onChange({ target: { checked: true } })
+  await settle()
+  assert.equal(writes().length, 1)
+  // Accepted by the Host, publication still in flight. Before the fix the
+  // checkbox rendered from the published snapshot only, so it bounced back to
+  // false and the user's second click wrote false again.
+  assert.equal(control().props.checked, true,
+    'the accepted value must be visible before the Host publishes it')
+  view.fake.release()
+  await settle()
+  assert.equal(control().props.checked, true)
+  assert.equal(writes().length, 1, 'the publication must not produce a second write')
+  assert.deepEqual(alerts(view), [])
 })
 
 test('applyBatch catch reports a real atomic batch failure instead of blaming an undefined field', async () => {

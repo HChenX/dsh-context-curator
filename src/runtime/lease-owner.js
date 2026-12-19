@@ -47,6 +47,14 @@ let cachedMachineId
 let cachedLegacyMachineId
 let cachedBootId
 let cachedSelfEvidence = null
+/**
+ * This process's own OS-probe start time, resolved at most once per process.
+ * `undefined` means "not probed yet", `null` means "the probe failed once and
+ * this process publishes no OS evidence" (the requirement is exactly one probe,
+ * so a transient failure is not retried: the heartbeat and the uptime value
+ * still protect the record).
+ */
+let cachedSelfOsEvidence
 /** pid -> { at, value }, where value is start evidence or null for a failure. */
 const cachedPeerEvidence = new Map()
 
@@ -352,6 +360,27 @@ function selfStartEvidence() {
 }
 
 /**
+ * The OS-probe view of this process's own start, published next to the uptime
+ * estimate so a peer that probes this PID with the same OS mechanism can
+ * compare like for like. On Windows/macOS the uptime estimate and a peer's OS
+ * reading are different measurements (they drift over a long running host), so
+ * a record carrying only the uptime value is incomparable from another
+ * process and used to be stuck at 'unknown' forever. The probe runs once per
+ * process and is cached; a failure stores `null` and the field is omitted.
+ */
+function selfOsStartEvidence() {
+  if (cachedSelfOsEvidence !== undefined) return cachedSelfOsEvidence
+  let evidence = null
+  try {
+    evidence = probeStartEvidence(process.pid)
+  } catch {
+    evidence = null
+  }
+  cachedSelfOsEvidence = evidence !== null && Number.isFinite(evidence.ms) ? evidence : null
+  return cachedSelfOsEvidence
+}
+
+/**
  * Start evidence for a process: always available in-process for this process,
  * probed from the OS for anyone else. A `{ ms, ticks, bootId, source }` record
  * or null when a peer cannot be inspected. Peer results are cached briefly so a
@@ -494,6 +523,16 @@ export function buildLeaseOwner(token, env, extra = {}) {
     ? null
     : (typeof identity.bootId === 'string' && identity.bootId.length > 0 ? identity.bootId : null)
   const procStart = Number.isFinite(identity.procStart) ? identity.procStart : null
+  // The second, OS-derived evidence is only attached to a real record of this
+  // process. A caller-supplied `procStart` (or an explicit identity override)
+  // declares the whole generation itself, and a fabricated record must never
+  // carry this process's actual OS start time.
+  const selfDerived = !startOverridden
+    && identity.pid === process.pid
+    && identity.startSource === 'uptime'
+  const osEvidence = selfDerived ? selfOsStartEvidence() : null
+  const startedAt = new Date().toISOString()
+  const osStart = osEvidence !== null && Number.isFinite(osEvidence.ms) ? osEvidence.ms : null
   return {
     version: 2,
     token,
@@ -501,12 +540,20 @@ export function buildLeaseOwner(token, env, extra = {}) {
     hostname: identity.hostname,
     pid: identity.pid,
     procStart,
+    // 'os' evidence: the same probe a peer uses on this PID, so both sides can
+    // be compared exactly instead of staying 'unknown'.
+    ...(osStart === null ? {} : { procStartOs: osStart, startSourceOs: 'os' }),
     procStartTicks: ticks,
     bootId,
     startSource: typeof identity.startSource === 'string'
       ? identity.startSource
       : (ticks !== null || procStart !== null ? 'os' : 'unavailable'),
-    startedAt: new Date().toISOString(),
+    startedAt,
+    // Freshness of a live holder; refreshed every heartbeat interval. An old
+    // record with `heartbeatAt` missing falls back to `publishedAt`, then
+    // `startedAt`, then the owner file's mtime on the read side.
+    heartbeatAt: startedAt,
+    publishedAt: startedAt,
     ...extra,
   }
 }
@@ -554,6 +601,17 @@ export function compareStartEvidence(owner, evidence) {
     if (recordedBoot !== null && currentBoot !== null && recordedBoot !== currentBoot) return 'dead'
     return recordedTicks === currentTicks ? 'alive' : 'dead'
   }
+  // Prefer the like-for-like OS evidence both sides published/probed. This is
+  // what makes a record from this process comparable from another process on
+  // Windows/macOS, where the uptime estimate is not a peer-observable value.
+  const recordedOsStart = Number.isFinite(owner.procStartOs) ? owner.procStartOs : null
+  const currentSource = typeof evidence.source === 'string' && evidence.source.length > 0
+    ? evidence.source
+    : 'os'
+  const currentOsStart = currentSource === 'os' && Number.isFinite(evidence.ms) ? evidence.ms : null
+  if (recordedOsStart !== null && currentOsStart !== null) {
+    return Math.abs(recordedOsStart - currentOsStart) <= START_TOLERANCE_MS ? 'alive' : 'dead'
+  }
   const recordedStart = owner.procStart
   const currentStart = evidence.ms
   // Milliseconds are only comparable when both sides were measured the same
@@ -567,9 +625,6 @@ export function compareStartEvidence(owner, evidence) {
   const recordedSource = typeof owner.startSource === 'string' && owner.startSource.length > 0
     ? owner.startSource
     : 'unknown'
-  const currentSource = typeof evidence.source === 'string' && evidence.source.length > 0
-    ? evidence.source
-    : 'os'
   if (recordedSource !== currentSource) return null
   if (!Number.isFinite(recordedStart) || !Number.isFinite(currentStart)) return null
   return Math.abs(recordedStart - currentStart) <= START_TOLERANCE_MS ? 'alive' : 'dead'

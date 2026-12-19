@@ -82,6 +82,11 @@ function targetOf(name, args) {
   return ''
 }
 
+/** Tools whose successful call is normally accompanied by a file fact. */
+function truncatedCallNeedsEvidence(name) {
+  return name === 'read' || name === 'edit' || name === 'write'
+}
+
 function digest(value) {
   return createHash('sha256').update(String(value)).digest('hex').slice(0, 20)
 }
@@ -95,46 +100,281 @@ function canonicalArgs(value) {
 }
 
 /**
- * A bounded stand-in for persisted pending-call arguments. The full arguments
- * are deliberately not stored: one failed `write`/`edit` call carrying a whole
- * file would otherwise keep that payload in the journal forever and be cloned
- * and rewritten on every checkpoint. The digest keeps the exact call identity,
- * so a later success with identical arguments still resolves the failure.
+ * Namespace marker for a bounded pending-call argument projection.
+ *
+ * The marker is stored on the pending-call *record* (`truncation`), never
+ * inside its `args`, so a real tool argument object can never be mistaken for
+ * the curator's own bookkeeping: `args` is always exactly the caller's
+ * argument object, or a bounded projection of it.
  */
-function isTruncatedArgs(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    && value.__truncated === true && typeof value.digest === 'string'
-}
+export const PENDING_ARGS_MARKER = 'context-curator/pending-args/1'
+
+/**
+ * Persisted format stamp for `pendingCalls`. Journals written by this release
+ * (and later) carry it; journals without it predate the out-of-band marker and
+ * may hold the old in-argument `{__truncated: ...}` stand-in, which is only
+ * interpreted for them.
+ */
+export const PENDING_CALLS_FORMAT = 2
 
 const PENDING_ARGS_CHARS = 2_048
+const PENDING_PROJECTION_CHARS = 8_192
+/**
+ * Progressive projection budgets. The first level keeps the whole argument
+ * shape and only shortens over-long string values, which is what a `write`
+ * carrying a whole file (or a long todo snapshot) needs: the payload shrinks
+ * while the file path, the command and every todo stay intact. Later levels
+ * are reserved for pathological structures and are reported as truncation.
+ */
+const PENDING_LEVELS = Object.freeze([
+  Object.freeze({ valueChars: 512, arrayItems: 200, depth: 8, semanticOnly: false }),
+  Object.freeze({ valueChars: 256, arrayItems: 64, depth: 6, semanticOnly: true }),
+  Object.freeze({ valueChars: 128, arrayItems: 32, depth: 4, semanticOnly: true }),
+])
+/** Fields that carry a call's meaning; they survive even the narrowest level. */
+const PENDING_SEMANTIC_KEYS = Object.freeze([
+  'file_path', 'path', 'command', 'pattern', 'url', 'id', 'job_id', 'schedule_id', 'todos',
+])
+const PENDING_TARGET_KEYS = Object.freeze([
+  'file_path', 'path', 'command', 'pattern', 'url', 'id', 'job_id', 'schedule_id',
+])
 
-function pendingArgs(args) {
-  if (args === null || args === undefined || isTruncatedArgs(args)) return args
+/** Shorten one string value with an explicit, countable omission note. */
+function shortenText(value, max) {
+  const points = [...value]
+  if (points.length <= max) return value
+  return `${points.slice(0, max).join('')}\u2026[+${points.length - max} chars omitted]`
+}
+
+function projectionPath(parent, key) {
+  return parent.length === 0 ? key : `${parent}.${key}`
+}
+
+/**
+ * Project one value into its bounded form. `shortened` records the digest of
+ * every string that had to be shortened (the digest is what makes an exact
+ * legacy-key match still possible), `dropped` records every part that was not
+ * retained at all (which makes legacy matching impossible and is reported).
+ */
+function projectValue(value, path, level, shortened, dropped, depth) {
+  if (typeof value === 'string') {
+    if ([...value].length <= level.valueChars) return value
+    shortened[path] = digest(value)
+    return shortenText(value, level.valueChars)
+  }
+  if (Array.isArray(value)) {
+    if (depth >= level.depth) {
+      dropped.push(path)
+      return []
+    }
+    const kept = value.slice(0, level.arrayItems)
+    if (kept.length < value.length) dropped.push(`${path}[${value.length} items]`)
+    return kept.map((item, index) => projectValue(
+      item, `${path}[${index}]`, level, shortened, dropped, depth + 1,
+    ))
+  }
+  if (value !== null && typeof value === 'object') {
+    if (depth >= level.depth) {
+      dropped.push(path)
+      return {}
+    }
+    const out = {}
+    for (const key of Object.keys(value)) {
+      if (level.semanticOnly && depth === 0 && !PENDING_SEMANTIC_KEYS.includes(key)) {
+        dropped.push(key)
+        continue
+      }
+      out[key] = projectValue(
+        value[key], projectionPath(path, key), level, shortened, dropped, depth + 1,
+      )
+    }
+    return out
+  }
+  return value
+}
+
+/** Last-resort projection: only short scalar targeting fields survive. */
+function projectTargetsOnly(args) {
+  const shortened = {}
+  const dropped = []
+  const kept = {}
+  for (const key of Object.keys(args)) {
+    if (!PENDING_TARGET_KEYS.includes(key)) {
+      dropped.push(key)
+      continue
+    }
+    const value = args[key]
+    if (typeof value === 'string') {
+      if ([...value].length > 128) shortened[key] = digest(value)
+      kept[key] = shortenText(value, 128)
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      kept[key] = value
+    } else {
+      dropped.push(key)
+    }
+  }
+  return { args: kept, shortened, dropped }
+}
+
+/** Project oversized arguments while keeping every semantic field it can. */
+function projectArgs(args) {
+  let last = { args: {}, shortened: {}, dropped: [] }
+  for (const level of PENDING_LEVELS) {
+    const shortened = {}
+    const dropped = []
+    const projected = projectValue(args, '', level, shortened, dropped, 0)
+    last = { args: projected, shortened, dropped }
+    let text
+    try {
+      text = JSON.stringify(projected)
+    } catch {
+      text = undefined
+    }
+    if (typeof text === 'string' && text.length <= PENDING_PROJECTION_CHARS) return last
+  }
+  return projectTargetsOnly(args)
+}
+
+/**
+ * Bounded stand-in for persisted pending-call arguments.
+ *
+ * The full arguments are deliberately not stored: one failed `write`/`edit`
+ * call carrying a whole file would otherwise keep that payload in the journal
+ * forever and be cloned and rewritten on every checkpoint. Bounding must not
+ * throw away the semantics the next refresh depends on, though: the file path a
+ * call touched, the command it ran and the todos it wrote are facts about the
+ * call, not payload. Truncation therefore keeps the argument shape and shortens
+ * only over-long string values, while the truncation itself travels out of band
+ * in `truncation` (see PENDING_ARGS_MARKER). `shortened` keeps a digest per
+ * shortened value and `dropped` names every part that could not be retained, so
+ * nothing is lost silently. The digest of the original canonical arguments
+ * keeps the exact call identity, so a later identical call still resolves the
+ * failure.
+ */
+function pendingCallArgs(args, truncation) {
+  if (truncation !== null && truncation !== undefined) return { args, truncation }
+  if (args === null || args === undefined) return { args, truncation: null }
   let text
   try {
     text = JSON.stringify(args)
   } catch {
     // A value that cannot be serialized is not stored in a bounded form; the
     // journal write will reject it exactly as before.
-    return args
+    return { args, truncation: null }
   }
-  if (typeof text !== 'string' || text.length <= PENDING_ARGS_CHARS) return args
+  if (typeof text !== 'string' || text.length <= PENDING_ARGS_CHARS) {
+    return { args, truncation: null }
+  }
+  const projected = projectArgs(args)
   return {
-    __truncated: true,
-    bytes: Buffer.byteLength(text, 'utf8'),
-    digest: digest(canonicalArgs(args)),
+    args: projected.args,
+    truncation: {
+      marker: PENDING_ARGS_MARKER,
+      digest: digest(canonicalArgs(args)),
+      bytes: Buffer.byteLength(text, 'utf8'),
+      keptChars: JSON.stringify(projected.args).length,
+      shortened: projected.shortened,
+      dropped: projected.dropped,
+    },
   }
 }
 
-function errorKey(name, args) {
+/** Read the out-of-band truncation marker from one persisted pending call. */
+function truncationOf(record) {
+  const value = record?.truncation
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+  if (value.marker !== PENDING_ARGS_MARKER) return null
+  if (typeof value.digest !== 'string' || !/^[0-9a-f]{20}$/.test(value.digest)) return null
+  return value
+}
+
+/**
+ * Recognize the older in-argument marker (`{__truncated:true, bytes, digest}`)
+ * that releases before 1.0.1 wrote. It retained no semantic field at all, so
+ * the resulting truncation record carries an explicit `dropped` note: file
+ * facts, todo snapshots and legacy raw-key error matching cannot be rebuilt
+ * from it and must be reported instead of guessed. The match is deliberately
+ * narrow (exactly the old fields, a hex digest) so a real argument object is
+ * essentially impossible to confuse with it.
+ */
+function legacyTruncationOf(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return null
+  }
+  if (value.__truncated !== true || typeof value.digest !== 'string') return null
+  if (!/^[0-9a-f]{20}$/.test(value.digest)) return null
+  const keys = Object.keys(value).sort().join(',')
+  if (keys !== '__truncated,bytes,digest' && keys !== '__truncated,digest') return null
+  return {
+    marker: PENDING_ARGS_MARKER,
+    legacy: true,
+    digest: value.digest,
+    bytes: Number.isSafeInteger(value.bytes) ? value.bytes : undefined,
+    shortened: {},
+    dropped: ['<legacy marker: argument fields were not retained>'],
+  }
+}
+
+function errorKey(name, args, truncation = null) {
   // Use the complete normalised arguments. A successful read at another
   // offset, or a grep with the same pattern on another path, cannot resolve an
   // unrelated failure just because one display target happens to match. The
   // arguments are represented by a digest so the key stays bounded; a truncated
   // pending call carries the digest of its original arguments, so matching
   // remains exact across refreshes.
-  const identity = isTruncatedArgs(args) ? String(args.digest) : digest(canonicalArgs(args))
+  const identity = truncation !== null && typeof truncation.digest === 'string'
+    ? truncation.digest
+    : digest(canonicalArgs(args))
   return `${name}\u0000${identity}`
+}
+
+/**
+ * Compare a value that was compared digest-only while being shortened.
+ * `shortened` maps a value path to the digest of its original string, so a
+ * shortened value can still be matched exactly against a legacy raw key that
+ * still contains the original string.
+ */
+function sameWithDigests(kept, legacy, shortened, path) {
+  if (path.length > 0 && Object.hasOwn(shortened, path)) {
+    return typeof legacy === 'string' && digest(legacy) === shortened[path]
+  }
+  if (Array.isArray(kept)) {
+    if (!Array.isArray(legacy) || legacy.length !== kept.length) return false
+    return kept.every((item, index) => sameWithDigests(item, legacy[index], shortened, `${path}[${index}]`))
+  }
+  if (kept !== null && typeof kept === 'object') {
+    if (legacy === null || typeof legacy !== 'object' || Array.isArray(legacy)) return false
+    const keptKeys = Object.keys(kept)
+    if (keptKeys.length !== Object.keys(legacy).length) return false
+    return keptKeys.every(key => Object.hasOwn(legacy, key)
+      && sameWithDigests(kept[key], legacy[key], shortened, projectionPath(path, key)))
+  }
+  return Object.is(kept, legacy)
+}
+
+/**
+ * Exact match of a legacy (raw canonical arguments) error key against a
+ * truncated call's preserved projection. Returns false when the projection
+ * dropped anything, because a partial comparison could resolve an unrelated
+ * failure.
+ */
+export function legacyKeyMatches(key, match) {
+  if (match === null || typeof match !== 'object' || typeof key !== 'string') return false
+  const separator = key.indexOf('\u0000')
+  if (separator <= 0) return false
+  if (key.slice(0, separator) !== match.name) return false
+  let parsed
+  try {
+    parsed = JSON.parse(key.slice(separator + 1))
+  } catch {
+    return false
+  }
+  const dropped = Array.isArray(match.dropped) ? match.dropped : []
+  if (dropped.length > 0) return false
+  const shortened = match.shortened !== null && typeof match.shortened === 'object'
+    ? match.shortened
+    : {}
+  return sameWithDigests(match.args, parsed, shortened, '')
 }
 
 function fileItem(seq, path, op) {
@@ -152,19 +392,33 @@ function fileItem(seq, path, op) {
  * `errorOps` is ordered: a later successful call with the same tool/target
  * removes earlier errors with that key.
  */
-export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undefined) {
+export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undefined, options = {}) {
   const first = Math.max(0, Number(startSeq))
   const last = Math.min(Number(session?.seq ?? 0) - 1, Number(endSeq))
   const calls = new Map()
+  // Only a journal written before the out-of-band marker may contain the old
+  // in-argument stand-in. This release stamps `pendingCallsFormat`, so a real
+  // argument object that happens to look like the old marker is never
+  // reinterpreted and cannot collapse a call's identity.
+  const legacyPendingMarker = options.legacyPendingMarker === true
   // Call ids abandoned by a turn boundary in this span. A late result or PTC
   // dispatch for one of them must never settle the abandoned call.
   const abandoned = new Set()
   if (pendingCalls !== null && typeof pendingCalls === 'object' && !Array.isArray(pendingCalls)) {
     for (const [callId, call] of Object.entries(pendingCalls)) {
       if (typeof callId === 'string' && call !== null && typeof call === 'object') {
+        const storedTruncation = truncationOf(call)
+        const rawArgs = call.args ?? null
+        const legacy = storedTruncation === null && legacyPendingMarker
+          ? legacyTruncationOf(rawArgs)
+          : null
         calls.set(callId, {
           name: typeof call.name === 'string' ? call.name : 'tool',
-          args: call.args ?? null,
+          // A pre-1.0.1 marker replaced the whole argument object, so there is
+          // no argument object left to preserve; keep the truncated identity
+          // and let settlement report what it cannot rebuild.
+          args: legacy !== null ? null : rawArgs,
+          truncation: storedTruncation ?? legacy,
         })
       }
     }
@@ -177,6 +431,10 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
     todos: null,
     todoSnapshots: [],
     pendingCalls: {},
+    // Explicit record of anything truncation prevented from becoming a fact.
+    // `ingestJournal` persists these into `journal.diagnostics`; nothing is
+    // dropped silently.
+    diagnostics: [],
   }
 
   const addDirective = (seq, content) => {
@@ -198,9 +456,9 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
     })
     result.directives.push(directive)
   }
-  const settle = (seq, name, args, isError, content) => {
+  const settle = (seq, name, args, isError, content, truncation = null) => {
     const target = targetOf(name, args)
-    const key = errorKey(name, args)
+    const key = errorKey(name, args, truncation)
     if (isError === true) {
       const text = textOf(content)
       result.errorOps.push({
@@ -221,22 +479,75 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
     // The tool reported success even when its result carries images or files.
     // Resolution depends on the original call identity and isError, not on
     // whether the returned content happens to be plain text.
+    const shortened = truncation !== null && typeof truncation.shortened === 'object'
+      && truncation.shortened !== null
+      ? truncation.shortened
+      : {}
+    const dropped = truncation !== null && Array.isArray(truncation.dropped) ? truncation.dropped : []
+    // Journals written before error keys were digested stored the raw
+    // canonical arguments as the key. A live (untruncated) call can reproduce
+    // that form exactly. A truncated call can still match those entries exactly
+    // whenever no field was dropped: shortened values are verified through the
+    // digest captured at truncation time. When something really was dropped,
+    // that fact is reported instead of pretending the entry was resolved.
+    const legacyKey = truncation === null ? `${name}\u0000${canonicalArgs(args)}` : undefined
+    const legacyMatch = truncation !== null && dropped.length === 0
+      ? { name, args, shortened, dropped }
+      : undefined
     result.errorOps.push({
       op: 'resolve',
       key,
-      // Journals written before error keys were digested stored the raw
-      // canonical arguments as the key. Keep resolving those older entries;
-      // a truncated pending call cannot reproduce the old form, but its key is
-      // already the digested one.
-      legacyKey: isTruncatedArgs(args) ? undefined : `${name}\u0000${canonicalArgs(args)}`,
+      ...(legacyKey === undefined ? {} : { legacyKey }),
+      ...(legacyMatch === undefined ? {} : { legacyMatch }),
+      ...(truncation !== null && dropped.length > 0
+        ? { legacyUnresolvable: { name, dropped } }
+        : {}),
     })
     if (args !== null && typeof args.file_path === 'string'
       && (name === 'read' || name === 'edit' || name === 'write')) {
-      result.files.push(fileItem(seq, args.file_path, name))
+      if (Object.hasOwn(shortened, 'file_path')) {
+        // The path itself was too long to retain. Recording the shortened path
+        // would be a false file fact; say so instead.
+        result.diagnostics.push({
+          code: 'PENDING_ARGS_TRUNCATED',
+          name,
+          sourceSeq: seq,
+          skipped: 'file-fact',
+          dropped: ['file_path (shortened)'],
+        })
+      } else {
+        result.files.push(fileItem(seq, args.file_path, name))
+      }
+    } else if (truncation !== null && truncatedCallNeedsEvidence(name)
+      && dropped.length > 0) {
+      result.diagnostics.push({
+        code: 'PENDING_ARGS_TRUNCATED',
+        name,
+        sourceSeq: seq,
+        skipped: 'file-fact',
+        dropped,
+      })
     }
-    if (name === 'todo_write' && Array.isArray(args?.todos)) {
-      result.todos = { seq, items: args.todos }
-      result.todoSnapshots.push(result.todos)
+    if (name === 'todo_write') {
+      // A partial snapshot must never be applied: `applyTodoSnapshot` archives
+      // every todo a snapshot no longer lists, so a snapshot with a shortened
+      // or dropped item would silently retire real tasks. Apply only a complete
+      // snapshot; otherwise report the skipped snapshot.
+      const todosComplete = Array.isArray(args?.todos)
+        && dropped.every(path => !String(path).startsWith('todos'))
+        && Object.keys(shortened).every(path => !path.startsWith('todos'))
+      if (todosComplete) {
+        result.todos = { seq, items: args.todos }
+        result.todoSnapshots.push(result.todos)
+      } else if (truncation !== null) {
+        result.diagnostics.push({
+          code: 'PENDING_ARGS_TRUNCATED',
+          name,
+          sourceSeq: seq,
+          skipped: 'todo-snapshot',
+          dropped: dropped.length > 0 ? dropped : ['todos (content shortened)'],
+        })
+      }
     }
   }
 
@@ -264,6 +575,7 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
       calls.set(event.data?.callId, {
         name: typeof event.data?.name === 'string' ? event.data.name : 'tool',
         args: objectArgs(event.data?.arguments),
+        truncation: null,
       })
       pending.set(event.data?.callId, calls.get(event.data?.callId))
       continue
@@ -273,6 +585,7 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
       calls.set(event.data?.subCallId, {
         name: typeof event.data?.name === 'string' ? event.data.name : 'tool',
         args: objectArgs(event.data?.arguments),
+        truncation: null,
       })
       pending.set(event.data?.subCallId, calls.get(event.data?.subCallId))
       continue
@@ -285,7 +598,7 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
       // must never fabricate a generic tool record.
       const call = calls.get(event.data?.subCallId)
       if (call === undefined) continue
-      settle(seq, call.name, call.args, event.data?.isError === true, event.data?.content)
+      settle(seq, call.name, call.args, event.data?.isError === true, event.data?.content, call.truncation)
       pending.delete(event.data?.subCallId)
       continue
     }
@@ -300,13 +613,22 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
       // from pendingCalls and still settle normally across refreshes.
       const call = calls.get(callId)
       if (call === undefined) continue
-      settle(seq, call.name, call.args, message?.isError === true, message?.content)
+      settle(seq, call.name, call.args, message?.isError === true, message?.content, call.truncation)
       pending.delete(callId)
     }
   }
   result.pendingCalls = Object.fromEntries([...pending].map(([callId, call]) => [
     callId,
-    { ...call, args: pendingArgs(call.args) },
+    (() => {
+      const bounded = pendingCallArgs(call.args, call.truncation)
+      return {
+        name: call.name,
+        args: bounded.args,
+        ...(bounded.truncation === null || bounded.truncation === undefined
+          ? {}
+          : { truncation: bounded.truncation }),
+      }
+    })(),
   ]))
   return result
 }

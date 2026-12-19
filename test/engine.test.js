@@ -840,9 +840,83 @@ test('a failed model-switch repair arms backoff and the next turn short-circuits
       signal,
       modelSelection: { provider: 'other', model: 'other' },
     }, next), error => error.code === 'MODEL_SWITCH_COMPACTION_FAILED'
-      && error.cause?.code === 'CURATION_BACKOFF')
+      && error.cause?.code === 'CURATION_BACKOFF'
+      // The diagnostic names the measurement that actually failed.
+      && /980 measured tokens vs 950 admitted/.test(error.cause.message))
     assert.equal(pressureCalls, 1, 'the backoff window short-circuits the repeated repair')
     assert.equal(downstreamCalls, 0, 'an unsafe destination never reaches downstream pre-step hooks')
+  } finally {
+    await engine.cleanup()
+  }
+})
+
+test('an unmeasurable admission probe is recorded as unknown and never fails fast', async () => {
+  const ctx = new Context()
+  ctx.provide('logger', { info() {}, warn() {} })
+  ctx.provide('llm', {
+    async resolveModelInfo() { return { context: { contextWindow: 1_000 }, defaultMaxTokens: 0 } },
+  })
+  ctx.provide('tokenMeter', {
+    measure(session) {
+      return {
+        totalTokens: session.totalTokens,
+        nodes: session.surface.nodes.map(seq => ({
+          seq, tokens: session.totalTokens, heuristicTokens: session.totalTokens,
+        })),
+      }
+    },
+  })
+  ctx.provide('sessions', { async flush() {} })
+  ctx.provide('systemPrompt', { context() { return () => {} } })
+  ctx.provide('tools', { register() { return () => {} } })
+  const engine = new CuratorEngine(ctx, {
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-engine-switch-unknown-')),
+    triggerPercent: 60,
+    targetPercent: 20,
+    retainPercent: 5,
+    minShadowPercent: 8,
+    memory: { enabled: false },
+    focus: { enabled: false },
+  })
+  await engine[Service.init]()
+  try {
+    const session = {
+      id: 'engine-switch-unknown-admission',
+      totalTokens: 980,
+      events: [{ seq: 0, type: 'system/message', data: {} }],
+      surface: { nodes: [0], replaceGeneration: 0 },
+      eventAt(seq) { return this.events[Number(seq)] },
+      requestHeader() { return { config: { provider: 'p', model: 'm', maxTokens: 0 }, tools: [] } },
+      toolHistory() { return [] },
+      deriveEventMessage() { return null },
+    }
+    const agent = { session, options: {} }
+    // A meter/model-info failure leaves the destination unmeasured: that is not
+    // proof it does not fit.
+    engine.withinAdmission = async () => { throw new Error('the token meter is unavailable') }
+    let pressureCalls = 0
+    engine.pressure = async () => {
+      pressureCalls += 1
+      throw new Error('summary route cannot fit this destination')
+    }
+    const next = () => Promise.resolve({ kind: 'enter', messages: [] })
+    const modelSelection = { provider: 'other', model: 'other' }
+    await assert.rejects(ctx.waterfall('agent/pre-step', {
+      agent, messages: [], signal, modelSelection,
+    }, next), error => error.code === 'MODEL_SWITCH_COMPACTION_FAILED'
+      && error.cause?.message === 'summary route cannot fit this destination')
+    const backoff = engine.failureBackoff.get(session)
+    assert.equal(backoff.admissionUnknown, true, 'the unknown measurement is recorded as unknown')
+    assert.equal(backoff.outsideAdmission, undefined,
+      'an unmeasured destination must not be recorded as outside its envelope')
+    assert.deepEqual(backoff.route, { provider: 'other', model: 'other' })
+    // A later turn may still attempt the real repair: "unknown" never claims
+    // "known not to fit", so no repair is skipped.
+    await assert.rejects(ctx.waterfall('agent/pre-step', {
+      agent, messages: [], signal, modelSelection,
+    }, next), error => error.code === 'MODEL_SWITCH_COMPACTION_FAILED'
+      && !/outside its admission envelope/.test(error.cause?.message ?? ''))
+    assert.equal(pressureCalls, 2, 'the unknown record never short-circuits the repair')
   } finally {
     await engine.cleanup()
   }
@@ -885,4 +959,80 @@ test('the memory lease table keys by Session identity so shared ids cannot swap 
     'both leases were released by their own task')
   assert.equal(engine.memoryLeases.get(first), undefined)
   assert.equal(engine.memoryLeases.get(second), undefined)
+})
+
+test('the tracked memory lease forwards the bounded release options to the real release', async () => {
+  const engine = Object.create(CuratorEngine.prototype)
+  const session = { id: 'lease-option-session' }
+  const gateWaits = []
+  const lease = {
+    released: false,
+    async release(options = {}) {
+      gateWaits.push(options?.gateWaitMs)
+      // Stay busy: the serializer retries the release exactly once.
+      throw new Error('lease gate is busy')
+    },
+  }
+  // Production wiring: the serializer acquires through trackMemoryLease, so
+  // the wrapped release is what releaseTaskLease actually calls.
+  const serializer = new SessionSerializer(
+    async () => engine.trackMemoryLease(session, lease),
+    { onReleaseError: () => {} },
+  )
+  const value = await serializer.run(session, async () => 'committed checkpoint')
+  assert.equal(value, 'committed checkpoint')
+  assert.deepEqual(gateWaits, [undefined, 1_000],
+    'the retry reaches the real release with the shortened gate wait instead of the default')
+  assert.equal(engine.memoryLeases.get(session), undefined,
+    'the tracked handle is retired even though its release kept failing')
+})
+
+test('a lease handle without a release method is reported instead of silently succeeding', async () => {
+  const engine = Object.create(CuratorEngine.prototype)
+  engine.ctx = { get() { return undefined } }
+  engine.sessionHealth = new Map()
+  const logs = []
+  engine.log = (event, fields = {}) => { logs.push({ event, ...fields }) }
+  const session = { id: 'lease-unsupported-session' }
+  const serializer = new SessionSerializer(
+    async () => ({ held: true }),
+    { onReleaseError: (current, error, lease) => engine.reportLeaseReleaseFailure(current, error, lease) },
+  )
+  const value = await serializer.run(session, async () => 'committed checkpoint')
+  assert.equal(value, 'committed checkpoint',
+    'a broken cleanup contract never replaces the task result')
+  const diagnostic = logs.find(entry => entry.event === 'lease-release-unsupported')
+  assert.ok(diagnostic !== undefined, 'the missing release method is reported, not swallowed')
+  assert.equal(diagnostic.code, 'CURATION_LEASE_RELEASE_UNSUPPORTED')
+  const health = engine.sessionHealth.get('lease-unsupported-session')
+  assert.equal(health.leaseReleaseUnsupported.code, 'CURATION_LEASE_RELEASE_UNSUPPORTED')
+  assert.equal(health.leaseReleaseError, undefined,
+    'a contract gap is not published as an ordinary release failure')
+})
+
+test('a failure backoff recorded for a route the user left does not block the current route', async () => {
+  const session = new EngineSession(600)
+  const engine = engineFor(session)
+  engine.noteFailure(session, new Error('the small-window model could not fit'), {
+    header: { config: { provider: 'small', model: 'tiny' } },
+  })
+  assert.deepEqual(engine.failureBackoff.get(session).route, { provider: 'small', model: 'tiny' })
+  // The recorded destination still honors its own window.
+  await assert.rejects(
+    engine.pressure(
+      { session },
+      { config: { provider: 'small', model: 'tiny', maxTokens: 0 }, tools: [] },
+      signal,
+      { recordBackoff: true },
+    ),
+    error => error.code === 'CURATION_BACKOFF',
+  )
+  // Back on the safe model, the abandoned route's failure must not turn into a
+  // CURATION_BACKOFF that drags the whole turn down.
+  const result = await engine.pressure(
+    { session }, session.requestHeader(), signal, { recordBackoff: true },
+  )
+  assert.equal(result, null)
+  assert.equal(engine.failureBackoff.has(session), true,
+    'the record stays visible for diagnostics after being ignored')
 })

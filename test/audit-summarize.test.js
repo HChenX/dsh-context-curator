@@ -704,6 +704,15 @@ test('summary language defaults to English for multilingual input and explicit C
   assert.match(lastInstruction(zhCalls[0]), /Write concise Simplified Chinese engineering prose/)
 })
 
+test('checkpoint prompt never presents the summarized history as the live latest request', () => {
+  const instruction = renderInstruction({ language: 'en', evidence: '', hasPrior: true })
+  assert.match(instruction, /newer user work may be intentionally retained verbatim outside this checkpoint/)
+  assert.match(instruction, /Never claim a request is the "latest", "current", "now", or "still pending" request/)
+  assert.match(instruction, /Treat such wording in a prior checkpoint as historical, not as evidence about the live request/)
+  assert.match(instruction, /## Next Step\n- \[one next action for unfinished work evidenced in the supplied history, or "\(none\)"\]/)
+  assert.equal(instruction.includes('next action for the latest request'), false)
+})
+
 test('default English is enforced in every staged chunk and merge prompt', async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-staged-language-'))
   const config = resolveConfig({ memory: { enabled: false }, stateDir: root })

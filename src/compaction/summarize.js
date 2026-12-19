@@ -179,7 +179,7 @@ export function mergeEvidence(evidence, ptcEvidence, maxTokens, measure = undefi
 export function renderInstruction(options) {
   const sections = [
     '## Primary Request and Intent',
-    '- [original/evolving user goals; quote exact wording where it matters]',
+    '- [user goals evidenced in the supplied history; quote exact wording where it matters]',
     '',
     '## User Directives (verbatim)',
     '- [every explicit instruction, constraint, correction or preference, verbatim with its turn]',
@@ -194,13 +194,13 @@ export function renderInstruction(options) {
     '- [error string and resolution, plus related user feedback]',
     '',
     '## Pending Jobs',
-    '- [explicitly requested work still incomplete]',
+    '- [explicitly requested work that the supplied history leaves incomplete]',
     '',
     '## Current Work',
-    '- [what was in progress at this checkpoint]',
+    '- [work in progress at the end of the supplied history]',
     '',
     '## Next Step',
-    '- [the one next action for the latest request, or "(none)"]',
+    '- [one next action for unfinished work evidenced in the supplied history, or "(none)"]',
     '',
     '## Critical Context',
     '- [decisions and rationale, constraints, preferences, data needed to continue]',
@@ -212,6 +212,7 @@ export function renderInstruction(options) {
   const rules = [
     `Write concise ${languageName(options.language)} engineering prose for every bullet and note, even if the transcript or prior checkpoint is multilingual; keep these headings. Preserve exact paths, commands, errors, identifiers, numbers, signatures and syntax; verbatim quotes keep their original language.`,
     'Capture user feedback and explicit instructions faithfully; never paraphrase behavior-changing directives.',
+    'Scope every section to the supplied history: newer user work may be intentionally retained verbatim outside this checkpoint. Never claim a request is the "latest", "current", "now", or "still pending" request, or state the user\'s present intent, from this span alone. Treat such wording in a prior checkpoint as historical, not as evidence about the live request.',
     'Use evidence for exact strings; never invent facts. Mark unknowns "(unverified)".',
     'Do NOT mention this summarization request or that the context was compacted.',
     'Open Threads is ONLY unresolved questions, hypotheses or risks later work depends on; never completed work, raw tool-call history or durable memory data.',

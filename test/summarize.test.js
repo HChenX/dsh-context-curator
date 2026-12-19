@@ -797,7 +797,9 @@ test('a tight multi-parameter tool-call budget keeps every parameter key and too
   const root = mkdtempSync(path.join(os.tmpdir(), 'curator-tight-params-'))
   const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
   const calls = []
-  const ctx = ctxWith(['short staged note', 'short consolidated checkpoint'], calls, 1_300)
+  // The fixed instruction now carries the temporal-scope rule; keep the same
+  // tiny working window with room for that rule and the staged tool evidence.
+  const ctx = ctxWith(['short staged note', 'short consolidated checkpoint'], calls, 1_500)
   const session = new SummarySession([userEvent])
   session.config.maxTokens = 128
   const callId = 'call_multi_param_tight_03'

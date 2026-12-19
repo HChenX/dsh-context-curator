@@ -404,7 +404,10 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     async resolveModelInfo(provider) {
       if (provider === 'summary') return { context: { contextWindow: 50_000 }, defaultMaxTokens: 2_048 }
       if (provider === 'medium') return { context: { contextWindow: 4_000 }, defaultMaxTokens: 0 }
-      if (provider === 'small') return { context: { contextWindow: 1_200 }, defaultMaxTokens: 0 }
+      // Leave room for the fixed curator instruction and one staged rewrite;
+      // this route still cannot hold the existing checkpoint, so it must fail
+      // closed as "summary is not smaller" after attempting the repair.
+      if (provider === 'small') return { context: { contextWindow: 1_400 }, defaultMaxTokens: 0 }
       return { context: { contextWindow: 3_000 }, defaultMaxTokens: 0 }
     },
     async *stream() {

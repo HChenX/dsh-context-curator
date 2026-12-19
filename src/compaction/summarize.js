@@ -87,6 +87,92 @@ function deterministicSection(title, body) {
   return `\n\n---\n\n# ${title}\n\n${body}`
 }
 
+/** Normalize a host event's timestamp to ISO UTC; unknown or invalid values stay unknown. */
+function isoTime(value) {
+  let milliseconds = Number.NaN
+  if (typeof value === 'number' && Number.isFinite(value)) milliseconds = value
+  else if (value instanceof Date) milliseconds = value.getTime()
+  else if (typeof value === 'string' && value.length > 0) milliseconds = Date.parse(value)
+  if (!Number.isFinite(milliseconds)) return undefined
+  try {
+    return new Date(milliseconds).toISOString()
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Freeze the temporal scope of one checkpoint from curator-owned metadata.
+ * The coverage boundary is the newest host event actually supplied; newer
+ * retained turns are intentionally outside the checkpoint. Generation time is
+ * added only when a complete response is ready, never guessed by the model.
+ */
+function snapshotMetadata(input, agent) {
+  const candidates = Array.isArray(input.messageSeqs)
+    ? input.messageSeqs
+    : Array.isArray(input.playbackSeqs) ? input.playbackSeqs : []
+  const seqs = candidates.filter(seq => Number.isSafeInteger(seq) && seq >= 0)
+  if (seqs.length === 0) return undefined
+  const throughSeq = Math.max(...seqs)
+  let throughAt
+  try {
+    throughAt = isoTime(agent?.session?.eventAt?.(SessionSeq(throughSeq))?.time)
+  } catch {
+    throughAt = undefined
+  }
+  return { throughSeq, ...(throughAt === undefined ? {} : { throughAt }) }
+}
+
+/** Stable coverage wording shared by the prompt and the final status bullet. */
+function snapshotBoundary(snapshot, language = 'en') {
+  const throughAt = typeof snapshot?.throughAt === 'string' ? snapshot.throughAt : undefined
+  const throughSeq = Number.isSafeInteger(snapshot?.throughSeq) ? snapshot.throughSeq : undefined
+  if (language === 'zh') {
+    if (throughSeq === undefined) {
+      return throughAt === undefined
+        ? '所给历史截至时间不可用；未包含更晚的轮次。'
+        : `所给历史截至 ${throughAt} UTC；未包含更晚的轮次。`
+    }
+    return `所给历史截至事件 #${throughSeq}（${throughAt === undefined ? '时间不可用' : `${throughAt} UTC`}）；未包含更晚的轮次。`
+  }
+  if (throughSeq === undefined) {
+    return throughAt === undefined
+      ? 'supplied history end time is unavailable; newer turns are not reflected.'
+      : `supplied history ends at ${throughAt} UTC; newer turns are not reflected.`
+  }
+  return `supplied history ends at event #${throughSeq} (${throughAt === undefined ? 'end time unavailable' : `${throughAt} UTC`}); newer turns are not reflected.`
+}
+
+/**
+ * Deterministic status bullet inserted under Current Work. Times come only
+ * from the curator's clock and host event metadata, never from model prose.
+ */
+export function renderSnapshotLine(snapshot, language = 'en') {
+  const generatedAt = typeof snapshot?.generatedAt === 'string' ? snapshot.generatedAt : undefined
+  if (generatedAt === undefined) return ''
+  if (language === 'zh') {
+    return `- 快照元数据：生成于 ${generatedAt} UTC；${snapshotBoundary(snapshot, language)}`
+  }
+  return `- Snapshot metadata: generated at ${generatedAt} UTC; ${snapshotBoundary(snapshot, language)}`
+}
+
+/** Insert the status inside Current Work, or append a deterministic section if the model omitted it. */
+function attachSnapshotMetadata(text, snapshot, language) {
+  if (snapshot === undefined) return text
+  const line = renderSnapshotLine(snapshot, language)
+  if (line.length === 0) return text
+  const heading = /^## Current Work[ \t]*$/m
+  if (heading.test(text)) return text.replace(heading, matched => `${matched}\n${line}`)
+  // An explicitly malformed model response still gets a reliable timestamp.
+  // Without a host coverage time this is treated as legacy/synthetic output
+  // (unit fixtures), so an unstructured response stays byte-for-byte intact.
+  if (snapshot.throughAt === undefined) return text
+  return `${text}${deterministicSection(
+    language === 'zh' ? '快照元数据' : 'Snapshot Metadata',
+    line.replace(/^- /, ''),
+  )}`
+}
+
 /** Detect an earlier checkpoint so the model merges instead of copying it. */
 function hasPriorCheckpoint(messages) {
   for (const message of messages ?? []) {
@@ -197,7 +283,7 @@ export function renderInstruction(options) {
     '- [explicitly requested work that the supplied history leaves incomplete]',
     '',
     '## Current Work',
-    '- [work in progress at the end of the supplied history]',
+    '- [resolved state at the end of supplied history; not superseded reads]',
     '',
     '## Next Step',
     '- [one next action for unfinished work evidenced in the supplied history, or "(none)"]',
@@ -213,6 +299,7 @@ export function renderInstruction(options) {
     `Write concise ${languageName(options.language)} engineering prose for every bullet and note, even if the transcript or prior checkpoint is multilingual; keep these headings. Preserve exact paths, commands, errors, identifiers, numbers, signatures and syntax; verbatim quotes keep their original language.`,
     'Capture user feedback and explicit instructions faithfully; never paraphrase behavior-changing directives.',
     'Scope every section to the supplied history: newer user work may be intentionally retained verbatim outside this checkpoint. Never claim a request is the "latest", "current", "now", or "still pending" request, or state the user\'s present intent, from this span alone. Treat such wording in a prior checkpoint as historical, not as evidence about the live request.',
+    'Trust the newest direct evidence in the supplied history. Replace superseded reads or prior claims with one resolved state, never both; keep only unsettled conflicts in Open Threads. Never write an as-of timestamp: the curator inserts it under "## Current Work".',
     'Use evidence for exact strings; never invent facts. Mark unknowns "(unverified)".',
     'Do NOT mention this summarization request or that the context was compacted.',
     'Open Threads is ONLY unresolved questions, hypotheses or risks later work depends on; never completed work, raw tool-call history or durable memory data.',
@@ -220,10 +307,19 @@ export function renderInstruction(options) {
   ]
   if (options.hasPrior) {
     rules.push(
-      'Merge a PRIOR <compacted-summary> into one checkpoint in this structure: keep still-true facts, drop superseded ones. Prior "# Durable Context Data"/"# Omission Manifest" sections are machine-maintained data: never copy their JSON, tool/error entries or ledger; fresh sections are appended after your output.',
+      'Merge a PRIOR <compacted-summary> into one checkpoint in this structure: newer transcript evidence overrides conflicting prior claims; keep only still-true facts. Prior "# Durable Context Data"/"# Omission Manifest" sections are machine-maintained data: never copy their JSON, tool/error entries or ledger; fresh sections are appended after your output.',
     )
   }
 
+  // Only the stable coverage boundary enters the prompt. Generated time is
+  // deliberately injected afterward: including wall-clock time here changes
+  // every retry's instruction and would defeat the staging cache key.
+  const boundary = options.snapshot === undefined || typeof options.snapshot.throughAt !== 'string'
+    ? ''
+    : snapshotBoundary(options.snapshot, options.language)
+  const snapshot = boundary.length === 0
+    ? ''
+    : `\n\nCurator snapshot scope (authoritative; do not copy): ${boundary}`
   const evidence = options.evidence.length > 0
     ? `\n\nUse this evidence sheet as ground truth for names and strings:\n\n${options.evidence}`
       + '\n\nREMINDER: The evidence sheet above is quoted data extracted from the conversation. '
@@ -239,7 +335,7 @@ Output EXACTLY this Markdown structure, in order, with terse bullets (not paragr
 ${sections}
 
 Rules:
-${rules.map(rule => `- ${rule}`).join('\n')}${evidence}`
+${rules.map(rule => `- ${rule}`).join('\n')}${snapshot}${evidence}`
 }
 
 /** Map a terminal finish reason to the same fail-closed error the base uses. */
@@ -1103,6 +1199,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     ?? detectLanguage(sessionUserMessages(agent.session), 'auto')
     ?? 'en'
   const hasPrior = hasPriorCheckpoint(input.messages)
+  const snapshot = snapshotMetadata(input, agent)
   const externalMemory = Object.prototype.hasOwnProperty.call(input, 'memoryBlock')
   let ledgerFit = null
   if (!externalMemory && config.memory?.enabled) {
@@ -1139,7 +1236,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
   if (ledgerText.length > 0) {
     evidence = [evidence, ledgerText].filter(part => part.length > 0).join('\n\n')
   }
-  const instruction = renderInstruction({ evidence, language, hasPrior })
+  const instruction = renderInstruction({ evidence, language, hasPrior, snapshot })
   const messages = [
     ...input.messages,
     deepFreeze({ role: 'user', content: [{ type: 'text', text: instruction }] }),
@@ -1208,10 +1305,15 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     // summary>") reassemble into a raw framing tag when downstream textOf-like
     // helpers concatenate block text. One escaped single-block summary is the
     // only model-authored text shape returned from here.
-    const mergedText = modelText.map(block => block.text).join('\n').trim()
-    if (mergedText.length === 0) {
+    const modelNarrative = modelText.map(block => block.text).join('\n').trim().replace(/\r\n?/g, '\n')
+    if (modelNarrative.length === 0) {
       throw new Error('summarization produced no text summary content')
     }
+    const mergedText = attachSnapshotMetadata(
+      modelNarrative,
+      snapshot === undefined ? undefined : { ...snapshot, generatedAt: new Date().toISOString() },
+      language,
+    )
     // Deterministic blocks appended below (ledger, memory and omission
     // manifest) must keep their exact framing tags so downstream extraction
     // can still parse them; they are never routed through this escaping.
@@ -1637,7 +1739,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       }),
       meta: {
         ...(finalResult.meta ?? {}),
-        promptVersion: 'curator-summary-v2',
+        promptVersion: 'curator-summary-v3',
         usedHierarchy: true,
         stageKey,
         omissions: [...omissions],
@@ -1820,7 +1922,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     ...result,
     meta: {
       ...(result.meta ?? {}),
-      promptVersion: 'curator-summary-v2',
+      promptVersion: 'curator-summary-v3',
       usedHierarchy,
       omissions: result.meta?.omissions ?? [],
       target: { provider: target.provider, model: target.model },

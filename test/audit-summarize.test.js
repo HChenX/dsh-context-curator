@@ -6,7 +6,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { resolveConfig } from '../src/runtime/config.js'
-import { summarizeCurator, mergeEvidence, renderInstruction } from '../src/compaction/summarize.js'
+import {
+  summarizeCurator,
+  mergeEvidence,
+  renderInstruction,
+  renderSnapshotLine,
+} from '../src/compaction/summarize.js'
 import {
   EVIDENCE_DATA_NOTE,
   EVIDENCE_FENCE_CLOSE,
@@ -711,6 +716,86 @@ test('checkpoint prompt never presents the summarized history as the live latest
   assert.match(instruction, /Treat such wording in a prior checkpoint as historical, not as evidence about the live request/)
   assert.match(instruction, /## Next Step\n- \[one next action for unfinished work evidenced in the supplied history, or "\(none\)"\]/)
   assert.equal(instruction.includes('next action for the latest request'), false)
+})
+
+test('checkpoint stamps curator time and history cutoff under Current Work without trusting model prose', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-snapshot-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const cutoff = '2026-12-19T06:30:10.032Z'
+  const events = []
+  events[3] = { ...userEvent, seq: 3, time: Date.parse('2026-12-19T06:00:00.000Z') }
+  events[8] = { ...userEvent, seq: 8, time: Date.parse(cutoff) }
+  const session = new SummarySession(events)
+  const narrative = [
+    '## Primary Request and Intent',
+    '- Ship the reviewed change.',
+    '',
+    '## Current Work',
+    '- The newest direct check shows the fix is complete; the earlier failing read is superseded.',
+    '',
+    '## Open Threads',
+    '- (none)',
+  ].join('\n')
+  const calls = []
+  const before = Date.now()
+  const result = await summarizeCurator(ctxWith([narrative], calls), config, {
+    messages: [keepMessage],
+    // Deliberately unsorted: the newest covered event is the maximum seq, not the last array item.
+    messageSeqs: [8, 3, 0],
+  }, { session, options: {} })
+  const after = Date.now()
+
+  const status = /- Snapshot metadata: generated at (\S+) UTC; supplied history ends at event #8 \(2026-12-19T06:30:10\.032Z UTC\); newer turns are not reflected\./
+  const match = result.summary[0].text.match(status)
+  assert.ok(match, 'Current Work starts with curator-generated time and coverage metadata')
+  const generatedMs = Date.parse(match[1])
+  assert.ok(generatedMs >= before && generatedMs <= after, 'generated time comes from the curator clock')
+  assert.equal(result.summary[0].text,
+    narrative.replace('## Current Work', `## Current Work\n${match[0]}`),
+    'the status is inserted verbatim without rewriting the model state or creating another heading')
+  assert.equal(result.summary[0].text.split('Snapshot metadata:').length - 1, 1)
+  assert.equal(result.meta.promptVersion, 'curator-summary-v3')
+
+  const instruction = lastInstruction(calls[0])
+  assert.match(instruction, new RegExp(`Curator snapshot scope \\(authoritative; do not copy\\): supplied history ends at event #8 \\(${cutoff.replace(/[.]/g, '\\.')} UTC\\); newer turns are not reflected\\.`))
+  assert.equal(instruction.includes(match[1]), false, 'wall-clock generated time stays out of the cache-sensitive prompt')
+  assert.match(instruction, /Trust the newest direct evidence in the supplied history/)
+  assert.match(instruction, /Replace superseded reads or prior claims with one resolved state, never both/)
+  assert.match(instruction, /resolved state at the end of supplied history; not superseded reads/)
+  assert.match(instruction, /the curator inserts it under "## Current Work"/)
+
+  // A model that violates the heading contract still cannot omit the time: a
+  // clearly separate deterministic section is appended instead.
+  const malformedCalls = []
+  const malformed = await summarizeCurator(ctxWith(['- stale unstructured response'], malformedCalls), config, {
+    messages: [keepMessage],
+    messageSeqs: [8, 3, 0],
+  }, { session, options: {} })
+  assert.match(malformed.summary[0].text,
+    /^- stale unstructured response\n\n---\n\n# Snapshot Metadata\n\nSnapshot metadata: generated at \S+ UTC; supplied history ends at event #8 \(2026-12-19T06:30:10\.032Z UTC\); newer turns are not reflected\.$/)
+  await assert.rejects(summarizeCurator(ctxWith(['   '], []), config, {
+    messages: [keepMessage],
+    messageSeqs: [8, 3, 0],
+  }, { session, options: {} }), /summarization produced no text summary content/,
+  'snapshot metadata must never turn an empty model response into a committed checkpoint')
+})
+
+test('snapshot prompt stays stable across wall-clock retries while the status line is localized', () => {
+  const throughSeq = 7295
+  const throughAt = '2026-12-19T06:30:10.032Z'
+  const first = { generatedAt: '2026-12-19T06:51:26.576Z', throughSeq, throughAt }
+  const second = { generatedAt: '2026-12-19T06:52:00.000Z', throughSeq, throughAt }
+  const firstInstruction = renderInstruction({ language: 'en', evidence: '', hasPrior: true, snapshot: first })
+  const secondInstruction = renderInstruction({ language: 'en', evidence: '', hasPrior: true, snapshot: second })
+  assert.equal(firstInstruction, secondInstruction,
+    'coverage-only prompt text keeps the staging cache key stable when generation time differs')
+  assert.match(firstInstruction, /newer transcript evidence overrides conflicting prior claims; keep only still-true facts/)
+  assert.equal(firstInstruction.includes(first.generatedAt), false)
+  assert.notEqual(renderSnapshotLine(first), renderSnapshotLine(second))
+  assert.equal(renderSnapshotLine(first),
+    '- Snapshot metadata: generated at 2026-12-19T06:51:26.576Z UTC; supplied history ends at event #7295 (2026-12-19T06:30:10.032Z UTC); newer turns are not reflected.')
+  assert.equal(renderSnapshotLine(first, 'zh'),
+    '- 快照元数据：生成于 2026-12-19T06:51:26.576Z UTC；所给历史截至事件 #7295（2026-12-19T06:30:10.032Z UTC）；未包含更晚的轮次。')
 })
 
 test('default English is enforced in every staged chunk and merge prompt', async () => {

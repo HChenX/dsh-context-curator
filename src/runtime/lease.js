@@ -533,6 +533,7 @@ export async function acquireSessionLease(config, session, options = {}) {
     clearAbandonMarker(directory)
     let released = false
     let releaseFailure = null
+    let relinquished = false
     const handle = {
       directory,
       token,
@@ -547,6 +548,15 @@ export async function acquireSessionLease(config, session, options = {}) {
        * the next acquisition can finish the cleanup.
        */
       get releaseFailure() { return releaseFailure },
+      /**
+       * True once a release attempt failed. From that moment this handle no
+       * longer fences anything: the exact owner generation was marked abandoned
+       * on disk so another process may finish the cleanup, which means this
+       * process must stop treating the session as its own. `isHeld()` and
+       * `isSessionLeaseHeld` both fail closed on it so a stale handle can never
+       * authorise a write that races the process that took the lease over.
+       */
+      get relinquished() { return relinquished },
       /** Synchronous check that this handle still owns the session's lease file. */
       isHeld() {
         return isSessionLeaseHeld(config, session, handle)
@@ -580,6 +590,10 @@ export async function acquireSessionLease(config, session, options = {}) {
           }, env, { ...options, ...overrides })
         } catch (error) {
           releaseFailure = error
+          // Freeze the handle before publishing the marker: the marker invites
+          // the next acquisition to reclaim a generation we are giving up, so
+          // this handle must not be usable as proof of ownership afterwards.
+          relinquished = true
           // Record the relinquished generation so the next acquisition can
           // finish this release instead of waiting for this process to exit.
           try { writeAbandonMarker(directory, owner) } catch { /* retry is still possible */ }
@@ -602,6 +616,7 @@ export async function acquireSessionLease(config, session, options = {}) {
 export function isSessionLeaseHeld(config, sessionId, lease) {
   if (lease === null || typeof lease !== 'object') return false
   if (lease.released === true) return false
+  if (lease.relinquished === true) return false
   const session = sessionId !== null && typeof sessionId === 'object'
     ? sessionId
     : { id: String(sessionId) }

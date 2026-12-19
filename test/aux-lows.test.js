@@ -29,7 +29,7 @@ import {
 import { readFocusSnapshot, writeFocusSnapshot } from '../src/focus/focus-store.js'
 import { shortPath } from '../src/compaction/plan-clear.js'
 import { parseArgs } from '../src/compaction/evidence.js'
-import { collectPtcFacts } from '../src/compaction/ptc.js'
+import { collectPtcFacts, renderPtcEvidence } from '../src/compaction/ptc.js'
 import { registerStatusTool } from '../src/runtime/status-tool.js'
 import { CuratorRuntime } from '../src/runtime/runtime.js'
 
@@ -251,6 +251,76 @@ test('PTC fact ledgers stay hard-bounded and file paths are deduplicated', () =>
   assert.equal(facts.fileLedger[0].path, 'src/file-101.js', 'the oldest paths are dropped first')
   assert.equal(facts.commands.length, 20, 'command output stays bounded after deduplication')
   assert.equal(facts.commands.at(-1), 'echo 299')
+})
+
+test('PTC file caps clamp to zero and the list and ledger share one default', () => {
+  const events = []
+  let seq = 0
+  const dispatch = data => {
+    const subCallId = `c:ptc:${seq}`
+    events.push({ seq: seq++, type: 'tool/ptc-dispatch-start', data: { ...data, subCallId } })
+    events.push({
+      seq: seq++,
+      type: 'tool/ptc-dispatch',
+      data: { ...data, subCallId, isError: false, content: [{ type: 'text', text: 'ok' }] },
+    })
+  }
+  const call = data => ({ parentCallId: 'c', rootCallId: 'c', ...data })
+  for (let index = 0; index < 25; index += 1) {
+    dispatch(call({ name: 'read', arguments: { file_path: `src/file-${index}.js` } }))
+  }
+  const session = { seq: events.length, eventAt: at => events[Number(at)] }
+  // `slice(-0)` is `slice(0)` and would return every path; a zero budget must
+  // return nothing from both the first-seen list and the working ledger.
+  for (const maxFiles of [0, -5]) {
+    const facts = collectPtcFacts(session, { maxFiles })
+    assert.deepEqual(facts.files, [], `maxFiles=${maxFiles} must not return every file`)
+    assert.deepEqual(facts.fileLedger, [], `maxFiles=${maxFiles} must not return the whole ledger`)
+  }
+  // The two halves of the same option no longer default to 20 vs 40.
+  const defaults = collectPtcFacts(session)
+  assert.equal(defaults.files.length, 20)
+  assert.equal(defaults.fileLedger.length, 20)
+  const capped = collectPtcFacts(session, { maxFiles: 3 })
+  assert.equal(capped.files.length, 3)
+  assert.equal(capped.fileLedger.length, 3)
+  assert.deepEqual(capped.files.map(file => file.path), ['src/file-0.js', 'src/file-1.js', 'src/file-2.js'])
+  assert.deepEqual(capped.fileLedger.map(entry => entry.path),
+    ['src/file-22.js', 'src/file-23.js', 'src/file-24.js'])
+})
+
+test('PTC call facts stay bounded and successful output text is not retained', () => {
+  const events = []
+  let seq = 0
+  const dispatch = (name, text, isError, filePath) => {
+    const subCallId = `c:ptc:${seq}`
+    const data = { parentCallId: 'c', rootCallId: 'c', subCallId, name, arguments: { file_path: filePath } }
+    events.push({ seq: seq++, type: 'tool/ptc-dispatch-start', data })
+    events.push({
+      seq: seq++,
+      type: 'tool/ptc-dispatch',
+      data: { ...data, isError, content: [{ type: 'text', text }] },
+    })
+  }
+  for (let index = 0; index < 500; index += 1) dispatch('read', `FULL-RESULT-BODY-${index}`, false, `src/${index}.js`)
+  dispatch('read', 'BOOM: the diagnostic that must stay', true, 'src/broken.js')
+
+  const session = { seq: events.length, eventAt: at => events[Number(at)] }
+  const facts = collectPtcFacts(session)
+  assert.equal(facts.callsTotal, 501, 'every paired fact is still counted')
+  assert.equal(facts.calls.length, 200, 'the returned ledger keeps its hard bound')
+  assert.equal(facts.calls.at(-1).isError, true, 'the newest facts survive the cap')
+  for (const fact of facts.calls) {
+    if (fact.isError === true) continue
+    assert.equal(fact.text, '', 'a successful result must not pin its output text')
+    assert.ok(fact.textLength > 0, 'only the result length is kept')
+  }
+  // Error evidence is unaffected: the diagnostic is still rendered.
+  assert.match(facts.calls.at(-1).text, /BOOM/)
+  assert.match(renderPtcEvidence(facts), /BOOM: the diagnostic that must stay/)
+  // A caller can ask for every paired fact when it needs exact eligibility.
+  const exact = collectPtcFacts(session, { maxCalls: 1000 })
+  assert.equal(exact.calls.length, 501)
 })
 
 // ---------------------------------------------------------------------------

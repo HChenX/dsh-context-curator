@@ -656,3 +656,79 @@ test('A03: older untouched oversized results are still reduced after previews ar
   }
   assert.deepEqual(session.events.slice(0, 4).map(event => event.data.message.content[0].text), originals)
 })
+
+/** One large historical exchange plus a protected latest instruction. */
+function appendCheckpointHistory(session) {
+  session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: 'old instruction '.repeat(750) }],
+    source: { kind: 'user' },
+  }), { surfaceOp: 'append' })
+  session.append('assistant/message', assistantEvent(1, [
+    { type: 'text', text: 'old answer '.repeat(750) },
+  ]), { surfaceOp: 'append' })
+  session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: 'latest instruction' }],
+    source: { kind: 'user' },
+  }), { surfaceOp: 'append' })
+}
+
+test('E07: a lease release failure after a committed checkpoint never replaces its result', async () => {
+  const session = pressureSession('audit-release-failure')
+  appendCheckpointHistory(session)
+  const gateWaits = []
+  const lease = {
+    released: false,
+    async release(options = {}) {
+      gateWaits.push(options.gateWaitMs)
+      throw new Error('lease gate is busy')
+    },
+  }
+  const logs = []
+  const engine = bareEngine({ stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-audit-e07-')) }, {
+    flush: async () => true,
+  })
+  // Mirror the production wiring: the engine's own serializer reports a release
+  // failure as a diagnostic instead of failing the completed checkpoint.
+  engine.serializer = new SessionSerializer(async () => lease, {
+    onReleaseError: (releasedSession, error) => engine.reportLeaseReleaseFailure(releasedSession, error),
+  })
+  engine.log = (event, fields = {}) => { logs.push({ event, ...fields }) }
+  const result = await engine.compactIfNeeded({ session }, 'pressure', signal)
+  assert.ok(result !== null && result.compactionId !== undefined,
+    'the committed checkpoint stays successful despite the failed cleanup')
+  assert.equal(gateWaits.length, 2, 'the release is retried exactly once')
+  assert.equal(gateWaits[0], undefined)
+  assert.equal(gateWaits[1], 1_000, 'the retry is bounded by a shortened gate wait')
+  assert.equal(engine.failureBackoff.has(session), false, 'cleanup never arms a compaction backoff')
+  const health = engine.sessionHealth.get(session.id)
+  assert.equal(health.phase, 'idle')
+  assert.equal(health.lastFailure, null)
+  assert.match(health.leaseReleaseError.message, /lease gate is busy/)
+  const diagnostic = logs.find(entry => entry.event === 'lease-release-failed')
+  assert.ok(diagnostic !== undefined, 'the final release failure is logged as a diagnostic')
+  assert.match(diagnostic.message, /lease gate is busy/)
+})
+
+test('E04/E08: a concurrent abort never hides an unconfirmed persistence failure', async () => {
+  const session = pressureSession('audit-abort-persistence')
+  appendCheckpointHistory(session)
+  const controller = new AbortController()
+  const host = new Error('host storage rejected the write')
+  host.code = 'EIO'
+  const engine = bareEngine({ stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-audit-e08-')) }, {
+    flush: async () => {
+      controller.abort(new Error('operator cancelled while the host was writing'))
+      throw host
+    },
+  })
+  await assert.rejects(
+    () => engine.compactIfNeeded({ session }, 'pressure', controller.signal),
+    error => error.code === 'CURATION_PERSISTENCE_UNCERTAIN' && error.hostCode === 'EIO',
+  )
+  const health = engine.sessionHealth.get(session.id)
+  assert.equal(health.phase, 'failed', 'a durability failure is not reported as an idle cancellation')
+  assert.equal(health.persistenceUnknown, true)
+  assert.equal(health.lastFailure.code, 'CURATION_PERSISTENCE_UNCERTAIN')
+  assert.equal(health.lastFailure.hostCode, 'EIO')
+  assert.equal(engine.failureBackoff.has(session), false, 'a cancelled turn still arms no backoff')
+})

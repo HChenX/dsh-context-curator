@@ -133,6 +133,15 @@ async function initializedRuntime(fixture, { registry = true } = {}) {
   return { runtime, ctx, logs }
 }
 
+/** Bound one test-side await and keep the event loop alive for its deadline. */
+function withTestDeadline(promise, label, milliseconds = 3_000) {
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not settle within ${milliseconds}ms`)), milliseconds)
+  })
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer))
+}
+
 test('the runtime reflects live settings and exposes a detached health view', async () => {
   const { ctx } = root()
   const runtime = new CuratorRuntime(ctx, {})
@@ -402,15 +411,17 @@ test('a preset loaded while binding is marked dirty and reconciled after the tak
     updateHook: async ({ entry, loader }) => {
       if (entry.options.id !== 'preset-standard' || emitted) return
       emitted = true
-      const late = {
-        options: {
-          id: 'preset-late',
-          name: '@deepseek-ai/dsh-agent-preset',
-          config: presetConfig('late'),
-        },
-      }
+      // Host-faithful shape: `loader/entry-init` is emitted from the Entry
+      // constructor while `options` is still empty, and `entry.update(options,
+      // true, true)` writes the name afterwards without re-emitting it.
+      const late = { options: {} }
       loader.store['preset-late'] = late
       ctxRef.emit('loader/entry-init', late)
+      late.options = {
+        id: 'preset-late',
+        name: '@deepseek-ai/dsh-agent-preset',
+        config: presetConfig('late'),
+      }
     },
   })
   const { runtime, ctx } = runtimeWith(fixture)
@@ -430,6 +441,95 @@ test('a preset loaded while binding is marked dirty and reconciled after the tak
   assert.equal(lateGroup.find(row => row.id === 'curator-compaction').name, CURATOR_ENGINE)
   assert.equal(runtime.modeDirty, false)
   await runtime.teardown()
+})
+
+test('a preset row added after startup is reconciled from its construct-time entry-init and converges fail-closed', async () => {
+  const fixture = hostFixture({ presets: [], compositions: [], registry: false })
+  const { runtime, ctx } = await initializedRuntime(fixture, { registry: false })
+  const fiber = Promise.resolve()
+  fiber.dispose = async () => {}
+  runtime.ctx.plugin = () => fiber
+  await runtime.bindModes()
+  assert.equal(runtime.snapshot().modes.complete, true, 'a root-only profile starts complete')
+  // The host only identifies a row after construction, so the runtime cannot
+  // filter this event by name. Dropping it would leave the new declaration's
+  // native compaction active while health still reported complete (fail-open).
+  const late = { options: {} }
+  fixture.store['preset-late'] = late
+  ctx.emit('loader/entry-init', late)
+  assert.notEqual(runtime.reconcileTimer, undefined,
+    'a construct-time entry-init still schedules a reconciliation')
+  const lateConfig = presetConfig('late')
+  lateConfig.plugins[0].config.push({ id: 'third-party-compaction', name: '@third-party/compaction' })
+  late.options = {
+    id: 'preset-late',
+    name: '@deepseek-ai/dsh-agent-preset',
+    config: lateConfig,
+  }
+  const deadline = Date.now() + 3_000
+  while (Date.now() < deadline) {
+    const view = runtime.snapshot().modes
+    if (view.phase === 'error' && view.failClosed === true) break
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.complete, false, 'the late declaration is never reported complete')
+  assert.equal(modes.phase, 'error')
+  assert.equal(modes.failClosed, true, 'the late preset was disarmed instead of left active native')
+  assert.deepEqual(modes.nativeResidual.presets, [])
+  assertNoActiveNative(fixture.store['preset-late'].options.config, 'late')
+  await runtime.teardown()
+})
+
+test('a host await that never settles fails the bind under the bounded deadline and can be retried', async () => {
+  let hang = true
+  const fixture = hostFixture({ compositions: [] })
+  fixture.loader.await = () => (hang ? new Promise(() => {}) : Promise.resolve())
+  const { runtime } = runtimeWith(fixture)
+  runtime.hostTimeoutMs = 60
+  let failure
+  await assert.rejects(() => withTestDeadline(
+    runtime.bindModes(),
+    'bind with a hung loader.await',
+  ), error => {
+    failure = error
+    return error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED' && error.reason === 'host-timeout'
+  })
+  assert.equal(failure.details.operation, 'loader.await')
+  assert.equal(failure.details.timeoutMs, 60)
+  assert.match(failure.message, /did not settle loader\.await within 60ms/)
+  const failed = runtime.snapshot().modes
+  assert.equal(failed.phase, 'error')
+  assert.equal(failed.errorCode, 'CURATOR_TAKEOVER_UPDATE_FAILED')
+  assert.equal(failed.retry.lastResult, 'scheduled',
+    'the bounded timeout still uses the existing transient-retry path instead of being swallowed')
+  assert.equal(runtime._binding, false, 'the hung host await does not pin the binding window')
+  hang = false
+  const retried = await withTestDeadline(runtime.retryTakeover(), 'retry after the hung await settled')
+  assert.equal(retried.ok, true)
+  assert.equal(retried.modes.complete, true)
+  assert.equal(retried.modes.attempts, 2)
+  await runtime.teardown()
+  assert.equal(fixture.store['preset-standard'].options.config.plugins[0].config[0].name, BASIC_ENGINE)
+})
+
+test('teardown returns under the bounded deadline while a bind is pinned by a hung host await', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  fixture.loader.await = () => new Promise(() => {})
+  const { runtime, logs } = await initializedRuntime(fixture)
+  runtime.hostTimeoutMs = 30
+  const settled = runtime.bindModes().then(() => 'fulfilled', error => error)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.notEqual(runtime.bindPromise, undefined, 'a bind pass is in flight')
+  const started = Date.now()
+  const result = await withTestDeadline(runtime.teardown(), 'teardown with a pinned bind')
+  assert.ok(Date.now() - started < 2_000, 'teardown must not wait for a host that never settles')
+  assert.equal(result.ok, true)
+  assert.equal(result.bindTimeout, true, 'the bounded wait is reported, not hidden')
+  assert.ok(logs.some(line => /teardown-bind-timeout/.test(line)), 'the host logger sees the timed-out pass')
+  const outcome = await withTestDeadline(settled, 'the pinned pass settles on its own')
+  assert.equal(outcome instanceof Error, true)
+  assert.equal(outcome.reason, 'host-timeout', 'the pinned pass still settles with its own bounded error')
 })
 
 test('root fallback disposal failure keeps the handle and root degraded, never reports success', async () => {

@@ -1042,3 +1042,160 @@ test('terminal retention prunes only old valid terminal records and isolates cor
   assert.throws(() => listTransactions(config, sessionId),
     error => error?.code === 'CURATION_RECOVERY_REQUIRED' || error?.code === 'CURATION_STATE_NEWER')
 })
+
+test('a stale automatic summary prefix is downgraded to a retryable failure and the session compacts again', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-residual-summary-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session, ctx } = setup()
+  const txnId = 'txn-residual-summary'
+  const pending = pendingTransaction(session, ctx, config, txnId)
+  const inputs = commitInputs(session, txnId, pending.preconditions)
+  // A crash can leave the legal prefix "summary landed, replacement missing".
+  appendCommitPrefix(session, inputs, 1)
+  updateTransaction(config, session.id, txnId, { state: 'committing' })
+  // DSH closes an interrupted turn when it reopens the crashed log.
+  session.append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
+  session.append('turn/start', { turn: 2 })
+  const before = session.seq
+  const flush = countingFlush()
+  const recovered = await recoverSavedTransaction({
+    ctx,
+    session,
+    txn: readTransaction(config, session.id, txnId),
+    flush: flush.flush,
+    config,
+  })
+  assert.equal(recovered.status, 'recovered-failed')
+  assert.equal(recovered.reason, 'automatic-turn-ended-before-commit')
+  assert.equal(session.seq, before + 1, 'only an error close marker is appended')
+  assert.equal(flush.calls(), 1)
+  const txn = readTransaction(config, session.id, txnId)
+  assert.equal(txn.state, 'failed')
+  assert.equal(typeof txn.closeFlushedAt, 'string')
+  assert.equal(txn.residualSummary.kind, 'uncommitted')
+  const log = inspectLogTransaction(session, txnId)
+  assert.equal(log.summary.data.summary[0].text, 'condensed from sidecar')
+  assert.equal(log.replacement, undefined, 'the surface was never replaced')
+  assert.match(log.end.data.error, /downgraded a stale automatic checkpoint/)
+  assert.deepEqual(counts(session, txnId), { summary: 1, replacement: 0, end: 1 })
+
+  // The residual summary is log-only evidence; it must not wedge recovery or
+  // the next automatic checkpoint on the same session.
+  const engine = engineFor(config)
+  await engine.prepareSession(session, config)
+  const next = await compactRangeDurable({
+    ctx,
+    session,
+    agent: { session },
+    start: session.surface.nodes[1],
+    end: session.surface.nodes[2],
+    summarize: async () => summaryResult,
+    signal: new AbortController().signal,
+    flush: async () => true,
+    flushStart: async () => {},
+    transactionConfig: config,
+  })
+  assert.notEqual(next.compactionId, txnId)
+  assert.equal(readTransaction(config, session.id, next.compactionId).state, 'committed')
+  assert.equal(inspectLogTransaction(session, next.compactionId).committed, true)
+})
+
+test('a stale automatic summary prefix contradicting its sidecar is never downgraded silently', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-residual-summary-mismatch-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session, ctx } = setup()
+  const txnId = 'txn-residual-summary-mismatch'
+  const pending = pendingTransaction(session, ctx, config, txnId)
+  const inputs = commitInputs(session, txnId, pending.preconditions)
+  appendCommitPrefix(session, inputs, 1)
+  updateTransaction(config, session.id, txnId, { state: 'committing' })
+  session.events.at(-1).data.summary[0].text = 'forged residual summary'
+  session.append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
+  session.append('turn/start', { turn: 2 })
+  const before = session.seq
+  const flush = countingFlush()
+  await assert.rejects(() => recoverSavedTransaction({
+    ctx,
+    session,
+    txn: readTransaction(config, session.id, txnId),
+    flush: flush.flush,
+    config,
+  }), error => error.code === 'CURATION_RECOVERY_REQUIRED'
+    && /residual summary event contradicts/.test(error.message))
+  assert.equal(session.seq, before, 'contradictory evidence is never closed or replaced')
+  assert.equal(flush.calls(), 0)
+  const untouched = readTransaction(config, session.id, txnId)
+  assert.equal(untouched.state, 'committing')
+  assert.equal(untouched.residualSummary, undefined)
+})
+
+test('a secondary close-marker flush failure keeps the original compaction error as its cause', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-secondary-flush-cause-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session, ctx } = setup()
+  const summaryError = new Error('provider unavailable while summarizing')
+  let thrown
+  try {
+    await compactRangeDurable({
+      ctx,
+      session,
+      agent: { session },
+      start: session.surface.nodes[1],
+      end: session.surface.nodes[2],
+      summarize: async () => { throw summaryError },
+      signal: new AbortController().signal,
+      flush: async () => false,
+      flushStart: async () => {},
+      transactionConfig: config,
+    })
+  } catch (error) {
+    thrown = error
+  }
+  assert.notEqual(thrown, summaryError)
+  assert.equal(thrown.code, 'CURATION_PERSISTENCE_UNCERTAIN')
+  assert.equal(thrown.cause, summaryError, 'the original failure stays in the cause chain')
+  assert.match(thrown.message, /provider unavailable while summarizing/)
+  assert.match(thrown.message, /did not confirm/)
+  const [txn] = listPendingTransactions(config, session.id)
+  assert.equal(txn.state, 'summary_started', 'the unconfirmed close is still a recovery decision')
+})
+
+test('a secondary flush failure after a landed batch keeps the sidecar write error as its cause', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-secondary-flush-landed-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session, ctx } = setup()
+  const sidecarError = new Error('sidecar directory vanished after the batch landed')
+  const store = {
+    begin: (...args) => beginTransaction(...args),
+    update: (...args) => {
+      const patch = args[3]
+      if (patch.state === 'committing' && patch.landing !== undefined) throw sidecarError
+      return updateTransaction(...args)
+    },
+  }
+  let thrown
+  try {
+    await compactRangeDurable({
+      ctx,
+      session,
+      agent: { session },
+      start: session.surface.nodes[1],
+      end: session.surface.nodes[2],
+      summarize: async () => summaryResult,
+      signal: new AbortController().signal,
+      flush: async () => false,
+      flushStart: async () => {},
+      transactionConfig: config,
+      transactionStore: store,
+    })
+  } catch (error) {
+    thrown = error
+  }
+  assert.notEqual(thrown, sidecarError)
+  assert.equal(thrown.code, 'CURATION_PERSISTENCE_UNCERTAIN')
+  assert.equal(thrown.cause, sidecarError, 'the batch/append failure stays in the cause chain')
+  assert.match(thrown.message, /sidecar directory vanished after the batch landed/)
+  assert.match(thrown.message, /did not confirm/)
+  const [pending] = listPendingTransactions(config, session.id)
+  assert.equal(pending.state, 'committing', 'the landed batch still awaits a confirmed flush')
+})

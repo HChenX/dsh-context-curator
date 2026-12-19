@@ -634,7 +634,9 @@ test('B06 a pre-write conflict with active native compaction is reported as not 
   assert.equal(failure.residualNative.length, 1)
   assert.match(failure.message, /native compaction is still active in preset-second/)
   const failedEvent = events.find(([event]) => event === 'mode-bind-failed')
-  assert.equal(failedEvent[1].disarmed, false)
+  // `disarmed` is an id array on the sibling events; this field reports the
+  // resulting fail-closed verdict, so it must not borrow that name.
+  assert.equal(failedEvent[1].failClosed, false)
 })
 
 test('B06 a pre-write conflict whose declaration already has native disabled is genuinely fail-closed', async () => {
@@ -793,6 +795,37 @@ test('B13 a hung Include tree flush is bounded and the installed declaration is 
   assert.equal(events.some(([event]) => event === 'mode-disarmed'), true)
 })
 
+test('B13 a hung verify hook is bounded and the declaration this call wrote is disarmed', async () => {
+  const entry = presetEntry('preset-first')
+  const loader = fakeLoader([entry])
+  let failure
+  await assert.rejects(() => withTestDeadline(
+    bindLoadedPresetsDetailed(loader, () => {}, {
+      hostTimeoutMs: 25,
+      // The runtime's revision verification awaits the preset registry; a hung
+      // registry must not pin _binding forever with an unbounded await.
+      verify: () => new Promise(() => {}),
+    }),
+    'bind with a hung verify hook',
+  ), error => {
+    failure = error
+    return error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED' && error.reason === 'host-timeout'
+  })
+  assert.equal(failure.details.operation, 'options.verify')
+  assert.equal(failure.details.failClosed, true, 'the written declaration was converged instead of left active')
+})
+
+test('B13 a throwing snapshot hook converges through the rollback path instead of escaping', async () => {
+  const entry = presetEntry('preset-first')
+  const loader = fakeLoader([entry])
+  await assert.rejects(() => withTestDeadline(
+    bindLoadedPresetsDetailed(loader, () => {}, {
+      snapshot() { throw new Error('snapshot exploded') },
+    }),
+    'bind with a throwing snapshot hook',
+  ), error => error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED' && /snapshot exploded/.test(error.message))
+})
+
 test('B13 restore without a usable loader reports it instead of returning silence', async () => {
   const saved = new Map([['preset-first', {
     original: presetConfig('first'),
@@ -812,6 +845,21 @@ test('B13 restore without a usable loader reports it instead of returning silenc
   events.length = 0
   await restoreLoadedPresets(undefined, undefined, (event, fields) => events.push([event, fields]))
   assert.deepEqual(events, [], 'an empty ownership map is not a failure')
+})
+
+test('B13 restoring an empty ownership map is a clean no-op even without a loader', async () => {
+  const events = []
+  const result = await restoreLoadedPresets(undefined, new Map(), (event, fields) => events.push([event, fields]))
+  assert.deepEqual(result, { restored: [], skipped: [], failed: [] })
+  assert.deepEqual(events, [], 'nothing to restore is not a failure to report')
+})
+
+test('B13 a loader without the shape needed to enumerate is reported, never a silent clean result', async () => {
+  const events = []
+  const result = await disarmLoadedPresets({ store: {} }, (event, fields) => events.push([event, fields]))
+  assert.equal(result.uninspectable, true, 'fail-closed cannot be proven without update/store')
+  assert.deepEqual(result.disarmed, [])
+  assert.deepEqual(events, [['mode-disarm-failed', { reason: 'loader-unavailable' }]])
 })
 
 test('B13 an enumeration failure during failure handling keeps the structured disarm result', async () => {
@@ -1433,6 +1481,7 @@ function writeLeaseGateContender(leaseDirectory) {
     hostname: env.identity.hostname,
     pid: env.identity.pid,
     procStart: env.identity.procStart,
+    startSource: env.identity.startSource,
     purpose: 'gate',
   })}\n`)
   writeFileSync(path.join(directory, 'ticket.json'), `${JSON.stringify({ ticket: 0, token })}\n`)

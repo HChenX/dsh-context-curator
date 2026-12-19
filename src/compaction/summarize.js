@@ -42,6 +42,19 @@ import {
 const MAX_SUMMARY_TOKENS = 100_000
 
 /**
+ * Floor for the final checkpoint's output room once the omission manifest has
+ * reserved its first page. A reserve may neither squeeze the request down to a
+ * single-digit cap (which can only come back truncated, and MAX_TOKENS is not
+ * retried when the initial cap already equals the ceiling) nor take more than
+ * a tenth of the allocation; such a reserve has consumed the allocation and
+ * must raise the typed SUMMARY_OMISSION_MANIFEST_UNFIT diagnostic instead.
+ */
+const MIN_FINAL_SUMMARY_TOKENS = 10
+function finalSummaryFloor(outputCeiling) {
+  return Math.max(MIN_FINAL_SUMMARY_TOKENS, Math.floor(outputCeiling * 0.1))
+}
+
+/**
  * Fallback token estimate used only when the host token meter throws or
  * returns a non-finite/negative value. One token per UTF-16 code unit plus
  * message framing is a deliberately conservative upper bound for budget and
@@ -803,7 +816,10 @@ function renderMessageRecord(message, limit) {
   fields.sort(([left], [right]) => (
     (priority.get(left) ?? 10) - (priority.get(right) ?? 10)
   ))
-  const keptFields = fields.slice(0, MAX_RECORD_FIELDS)
+  // The lossless (Infinity) form is the persisted omission originalText, not
+  // a preview: it must keep every field and must never carry a "see recall
+  // original" note pointing at itself.
+  const keptFields = limit === Infinity ? fields : fields.slice(0, MAX_RECORD_FIELDS)
   for (const [key, value] of keptFields) {
     lines.push(`${key}: ${renderFieldValue(value, limit, key)}`)
   }
@@ -825,7 +841,7 @@ function renderMessageRecord(message, limit) {
       }
       if (typeof block.type === 'string') lines.push(`content[${index}] type: ${block.type}`)
       const blockFields = Object.entries(block).filter(([key]) => key !== 'type')
-      const keptBlockFields = blockFields.slice(0, MAX_RECORD_FIELDS)
+      const keptBlockFields = limit === Infinity ? blockFields : blockFields.slice(0, MAX_RECORD_FIELDS)
       for (const [key, value] of keptBlockFields) {
         if (key === 'type') continue
         if ((key === 'arguments' || key === 'input') && typeof value === 'string') {
@@ -1004,11 +1020,8 @@ function clipToBudget(ctx, role, text, maxTokens, marker = '\n[source clipped fo
  * with many parallel calls otherwise forces one huge record even though each
  * (call, results) pair is a self-contained, correlated unit.
  */
-function splitUnitByToolPairs(unit) {
+function toolPairPieces(unit, calls) {
   const first = unit[0]
-  if (first?.role !== 'assistant' || !Array.isArray(first.content)) return null
-  const calls = first.content.filter(block => block?.type === 'tool-call' && typeof block.id === 'string')
-  if (calls.length <= 1) return null
   const otherBlocks = first.content.filter(block => block?.type !== 'tool-call')
   const results = unit.slice(1).filter(message => message?.role === 'tool')
   const indexOf = message => unit.indexOf(message)
@@ -1025,10 +1038,31 @@ function splitUnitByToolPairs(unit) {
   return pieces
 }
 
+function splitUnitByToolPairs(unit) {
+  const first = unit[0]
+  if (first?.role !== 'assistant' || !Array.isArray(first.content)) return null
+  const calls = first.content.filter(block => block?.type === 'tool-call' && typeof block.id === 'string')
+  if (calls.length <= 1) return null
+  return toolPairPieces(unit, calls)
+}
+
 /** Last-resort split into one message/block per piece when metadata alone is too large. */
 function splitUnitForTightBudget(unit) {
   const paired = splitUnitByToolPairs(unit)
   if (paired !== null && paired.length > 1) return paired
+  // A unit built around a single tool call and its results is one correlated
+  // pair. The per-block fallback below would cut the call from its result, and
+  // batch filling only compares budgets, so the two could be staged into
+  // different requests: a tool result without the call it answers. Reuse the
+  // pair semantics so the pair is one piece; the compact/clipped rendering
+  // still bounds it while every result keeps its call.
+  const first = unit[0]
+  const singleCall = first?.role === 'assistant' && Array.isArray(first.content)
+    ? first.content.filter(block => block?.type === 'tool-call' && typeof block.id === 'string')
+    : []
+  if (singleCall.length === 1 && unit.slice(1).some(message => message?.role === 'tool')) {
+    return toolPairPieces(unit, singleCall)
+  }
   const atoms = []
   for (const [index, message] of unit.entries()) {
     if (message !== null && typeof message === 'object'
@@ -1446,6 +1480,11 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       cap,
       maxSummaryTokens: MAX_SUMMARY_TOKENS,
     })
+    // stagingKey returns null when the transcript cannot be represented in a
+    // cache key (a BigInt or circular value in a message/tool schema). Staged
+    // notes are only an optimisation, so such an attempt computes every note
+    // and skips the resume cache instead of failing the checkpoint.
+    const stagingEnabled = stageKey !== null
     const omissions = []
     const recordOmission = record => {
       return omissionIdFor({ ...record, sessionId: agent.session.id })
@@ -1498,7 +1537,11 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       }],
     })
     const leader = (system === null ? [] : [system])
-    const availableForUnit = inputBudget - estimateMessages([...leader, chunkPrompt(99, 99)])
+    // Measure the fill checks against the widest prompt any batch can carry:
+    // batch numbers are unbounded (a long transcript can exceed 99 batches),
+    // so `chunkPrompt(99, 99)` understates the real prompt cost.
+    const worstChunkPrompt = chunkPrompt(9999, 9999)
+    const availableForUnit = inputBudget - estimateMessages([...leader, worstChunkPrompt])
     if (availableForUnit < 64) {
       const error = new Error('context-curator: summary model has too little input capacity for staged notes')
       error.code = 'SUMMARY_INPUT_TOO_LARGE'
@@ -1524,15 +1567,15 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
         sourceSeqs: [...new Set(indexes.map(index => unitSeqAt[index]).filter(Number.isInteger))],
       })
       let pieces = [pieceOf(originalUnit, originalUnit.map((_, index) => index))]
-      if (estimateMessages([...leader, ...current, ...originalUnit, chunkPrompt(99, 99)]) > inputBudget) {
+      if (estimateMessages([...leader, ...current, ...originalUnit, worstChunkPrompt]) > inputBudget) {
         flushBatch()
-        if (estimateMessages([...leader, ...originalUnit, chunkPrompt(99, 99)]) > inputBudget) {
+        if (estimateMessages([...leader, ...originalUnit, worstChunkPrompt]) > inputBudget) {
           // Serialize the complete structured unit first: role/correlation,
           // tool-call ids, names and arguments, attachment references and all
           // other fields, not just text blocks. The persisted recall record is
           // this lossless form; only the model-visible preview is bounded.
           const originalText = renderMessageUnit(originalUnit, Infinity)
-          const room = inputBudget - estimateMessages([...leader, chunkPrompt(99, 99)])
+          const room = inputBudget - estimateMessages([...leader, worstChunkPrompt])
           const record = {
             kind: 'source-messages-clipped',
             stageKey,
@@ -1551,7 +1594,7 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       }
       for (const piece of pieces) {
         if (current.length > 0
-          && estimateMessages([...leader, ...current, ...piece.messages, chunkPrompt(99, 99)]) > inputBudget) {
+          && estimateMessages([...leader, ...current, ...piece.messages, worstChunkPrompt]) > inputBudget) {
           flushBatch()
         }
         current.push(...piece.messages)
@@ -1568,11 +1611,15 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     // Pin cached coverage to the exact batch boundaries computed above. Even
     // though the key now covers the window/budget inputs, the digest prefix
     // makes a boundary mismatch a cache miss instead of silent message loss.
-    const batchDigests = batches.map(batch => stagingBatchDigest(batch.messages))
-    const cached = loadStagingNotes(config, agent.session.id, stageKey, {
-      batchDigests,
-      requireBatchDigests: true,
-    })
+    const batchDigests = stagingEnabled
+      ? batches.map(batch => stagingBatchDigest(batch.messages))
+      : undefined
+    const cached = stagingEnabled
+      ? loadStagingNotes(config, agent.session.id, stageKey, {
+        batchDigests,
+        requireBatchDigests: true,
+      })
+      : { notes: [], consumed: 0, sources: null }
     const usableCache = cached.consumed > 0 && cached.consumed <= batches.length && cached.notes.length > 0
     const notes = usableCache ? [...cached.notes] : []
     // Legacy caches have no provenance. When one note per consumed batch is
@@ -1596,12 +1643,27 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
     // recall pointer. Every persisted clip carries its recallId marker into the
     // note text, which is the durable index from a cached note back to its
     // recall record.
+    //
+    // The note text is not the only index to a persisted omission. When one
+    // note is clipped in place (`reduceToFit`), the retained note keeps only
+    // the first MAX_OMISSION_POINTERS markers of its lossless original, so
+    // every further marker survives only inside that record's `originalText`.
+    // Walk each recovered record's lossless original too: a visited set keeps
+    // the walk finite and the record cap bounds it, while every already
+    // persisted omission still reaches the manifest this call commits.
+    const MAX_RECOVERED_OMISSIONS = 512
     const recoverCachedOmissions = cachedNotes => {
-      for (const note of cachedNotes) {
-        if (typeof note !== 'string' || note.length === 0) continue
-        for (const match of note.matchAll(/recallId=(o-[a-f0-9]{20})/g)) {
+      const visited = new Set()
+      const pending = cachedNotes.filter(note => typeof note === 'string' && note.length > 0)
+      let recovered = 0
+      while (pending.length > 0 && recovered < MAX_RECOVERED_OMISSIONS) {
+        const text = pending.shift()
+        for (const match of text.matchAll(/recallId=(o-[a-f0-9]{20})/g)) {
           const id = match[1]
+          if (visited.has(id)) continue
           if (omissions.some(item => item.id === id)) continue
+          if (recovered >= MAX_RECOVERED_OMISSIONS) break
+          visited.add(id)
           let stored
           try {
             stored = readOmission(config, agent.session.id, id)
@@ -1628,6 +1690,8 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
               : measureText(originalText),
             retainedTokens: Number.isFinite(record?.retainedTokens) ? record.retainedTokens : 0,
           })
+          recovered += 1
+          if (originalText.length > 0) pending.push(originalText)
         }
       }
     }
@@ -1643,7 +1707,9 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       notes.push(escapeCheckpointTags(noteText(partial)))
       noteSources.push([...batches[index].sourceSeqs])
       consumed = index + 1
-      saveStagingNotes(config, agent.session.id, stageKey, notes, consumed, noteSources, batchDigests)
+      if (stagingEnabled) {
+        saveStagingNotes(config, agent.session.id, stageKey, notes, consumed, noteSources, batchDigests)
+      }
     }
 
     const notesMessage = list => ({
@@ -1762,7 +1828,9 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
         // reduction). Persist with the unchanged batch coverage plus the
         // per-batch digests we validated above, so a failed final attempt can
         // resume from the merged notes instead of redoing every merge call.
-        saveStagingNotes(config, agent.session.id, stageKey, notes, consumed, noteSources, batchDigests)
+        if (stagingEnabled) {
+          saveStagingNotes(config, agent.session.id, stageKey, notes, consumed, noteSources, batchDigests)
+        }
       }
       const error = new Error('context-curator: staged summary notes did not converge within the summary model capacity')
       error.code = 'SUMMARY_INPUT_TOO_LARGE'
@@ -1800,7 +1868,27 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       })
     }
     const manifestReserve = manifest === null ? 0 : manifest.pages[0].tokens + 16
-    const finalCap = Math.max(1, outputCeiling - manifestReserve)
+    const finalRoom = outputCeiling - manifestReserve
+    const finalFloor = finalSummaryFloor(outputCeiling)
+    // A reserve that leaves only a handful of output tokens guarantees a
+    // truncated final call: MAX_TOKENS is not retried when the initial and
+    // ceiling caps are equal, so the omission invariant below would never run
+    // and the failure would reach the engine unclassified. Refuse the request
+    // that cannot be answered instead of sending a 1-token cap.
+    if (omissions.length > 0 && finalRoom < finalFloor) {
+      const error = new Error(
+        'context-curator: the omission manifest reserve occupies the summary output allocation; '
+        + `it needs ${manifestReserve} of ${outputCeiling} output tokens and leaves ${finalRoom} `
+        + `for the final checkpoint, below the ${finalFloor}-token floor, so omitted source material `
+        + 'could not be named; '
+        + 'refusing to commit unrecallable omissions',
+      )
+      error.code = 'SUMMARY_OMISSION_MANIFEST_UNFIT'
+      throw error
+    }
+    const finalCap = omissions.length > 0
+      ? Math.max(finalFloor, finalRoom)
+      : Math.max(1, finalRoom)
     const finalResult = await requestWithRetry(finalCap, finalCap, finalMessages, true)
     // Never let a throwing or non-finite meter turn a budget/manifest check
     // into a no-op: estimateMessageTokens falls back to a conservative count.

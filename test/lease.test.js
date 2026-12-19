@@ -3,9 +3,10 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { acquireSessionLease } from '../src/runtime/lease.js'
+import { acquireSessionLease, isSessionLeaseHeld } from '../src/runtime/lease.js'
 import {
   buildLeaseOwner,
+  compareStartEvidence,
   leaseEnvironment,
   ownerState,
   processStartEvidence,
@@ -204,4 +205,52 @@ test('own uptime evidence within ±5s of a recorded millisecond start is the sam
   const legacy = buildLeaseOwner('legacy-ms', env, { pid: process.pid, procStart: own.ms })
   assert.equal(ownerState(legacy, env), 'alive')
   assert.equal(ownerState(buildLeaseOwner('legacy-old', env, { pid: process.pid, procStart: own.ms - 60_000 }), env), 'dead')
+})
+
+test('a millisecond record is never compared across different start-evidence sources', () => {
+  const own = processStartEvidence(process.pid)
+  assert.ok(Number.isFinite(own.ms))
+  // Our own published record is derived from `process.uptime()`; a peer probing
+  // us reads the OS value. The two clocks drift apart over a long running host,
+  // so a 60s difference there proves nothing and must not prove us dead.
+  assert.equal(compareStartEvidence(
+    { pid: 4242, procStart: own.ms - 60_000, startSource: 'uptime' },
+    { ms: own.ms, ticks: null, bootId: null },
+  ), null, 'mixed sources stay incomparable')
+  assert.equal(compareStartEvidence(
+    { pid: 4242, procStart: own.ms - 60_000, startSource: 'uptime' },
+    { ms: own.ms, ticks: null, bootId: null, source: 'os' },
+  ), null, 'an explicit OS probe still does not compare with an uptime estimate')
+  assert.equal(compareStartEvidence(
+    { pid: 4242, procStart: own.ms - 60_000, startSource: 'os' },
+    { ms: own.ms, ticks: null, bootId: null, source: 'os' },
+  ), 'dead', 'like-for-like OS evidence keeps the tolerance judgement')
+  assert.equal(compareStartEvidence(
+    { pid: 4242, procStart: own.ms, startSource: 'uptime' },
+    { ms: own.ms, ticks: null, bootId: null, source: 'uptime' },
+  ), 'alive', 'our own generation still compares against itself')
+})
+
+test('a failed release relinquishes the handle instead of leaving a usable stale writer', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-lease-fence-'))
+  const config = { stateDir }
+  const session = { id: 'fenced-session' }
+  const lease = await acquireSessionLease(config, session, {
+    hooks: {
+      afterReleaseObserved: () => { throw new Error('simulated release failure') },
+    },
+  })
+  assert.equal(lease.isHeld(), true, 'the fresh handle owns the lease')
+  await assert.rejects(lease.release(), /simulated release failure/)
+  assert.equal(lease.released, false, 'an exhausted release stays retryable')
+  assert.equal(lease.relinquished, true, 'the handle was frozen before the marker was written')
+  assert.equal(lease.isHeld(), false, 'a relinquished handle never claims ownership again')
+  assert.equal(isSessionLeaseHeld(config, session, lease), false,
+    'inherited lease reuse must not authorise writes through a frozen handle')
+
+  // The abandoned generation is reclaimable: the next acquisition finishes the
+  // release rather than waiting for this process to exit.
+  const next = await acquireSessionLease(config, session)
+  assert.notEqual(next.token, lease.token)
+  await next.release()
 })

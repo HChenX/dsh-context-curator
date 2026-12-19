@@ -392,6 +392,20 @@ test('focus keeps actions committed after the newest checkpoint visible', () => 
   assert.doesNotMatch(text, /Recent verified actions/)
 })
 
+test('PTC dispatch actions reach the focus card and the dead switch is gone', () => {
+  // No projection option ever read `includePtcDispatch`; PTC actions are shown
+  // unconditionally, so the option must not advertise a switch that does
+  // nothing. This pins the behavior the option pretended to control.
+  assert.equal(Object.hasOwn(FOCUS_OPTIONS, 'includePtcDispatch'), false)
+  const session = new FakeSession([
+    { type: 'tool/ptc-dispatch-start', data: { subCallId: 'c:ptc:1', parentCallId: 'c', rootCallId: 'c', name: 'read', arguments: { file_path: 'ptc-file.js' } } },
+    { type: 'tool/ptc-dispatch', data: { subCallId: 'c:ptc:1', parentCallId: 'c', rootCallId: 'c', name: 'read', isError: false, content: [{ type: 'text', text: 'ok' }] } },
+  ])
+  const text = focusAnchorText({ get: () => undefined }, { session, id: 'agent' }, FOCUS_OPTIONS)
+  assert.match(text, /read ptc-file\.js/)
+  assert.match(text, /ptc-file\.js \(read\)/)
+})
+
 test('focus is empty without facts and immediately shows the first real instruction', () => {
   const session = new FakeSession()
   const ctx = { get: () => undefined }

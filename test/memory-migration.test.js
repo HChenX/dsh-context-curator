@@ -239,3 +239,48 @@ test('show first on a legacy journal migrates once through the same shared path'
   assert.deepEqual(shownAgain.payload, runtimePayload)
   assert.equal(readdirSync(path.dirname(show.file)).filter(name => name.endsWith('.bak')).length, 1)
 })
+
+test('listing an ownerless legacy journal never persists the filename digest as its session id', () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-migration-ownerless-'))
+  const id = 'ownerless-legacy-session'
+  const file = journalFile({ stateDir }, { id })
+  mkdirSync(path.dirname(file), { recursive: true })
+  const raw = `${JSON.stringify({
+    version: 1,
+    cursor: 3,
+    generation: 1,
+    pendingCalls: {},
+    updatedAt,
+    entries: [
+      {
+        id: 'D-ownerless', kind: 'directive', text: 'Always keep the ownerless policy.',
+        status: 'active', protected: true, sourceSeq: 0,
+      },
+    ],
+  })}\n`
+  writeFileSync(file, raw, 'utf8')
+
+  // The listing path only knows the filename digest. It must report the owner
+  // as unknown instead of migrating the raw payload under the digest.
+  const listed = listStoredSessions({ stateDir })
+  assert.equal(listed.length, 1)
+  assert.equal(listed[0].sessionId, null)
+  assert.equal(listed[0].ownerUnknown, true)
+  assert.equal(listed[0].corrupt, undefined)
+  assert.equal(listed[0].active, 1)
+  assert.equal(readFileSync(file, 'utf8'), raw, 'listing must not migrate or rewrite an ownerless legacy journal')
+  assert.equal(readdirSync(path.dirname(file)).some(name => name.endsWith('.bak')), false)
+
+  const cliRow = JSON.parse(runCli(stateDir, ['list']).trim())
+  assert.equal(cliRow.sessionId, null)
+  assert.equal(cliRow.ownerUnknown, true)
+  assert.equal(readFileSync(file, 'utf8'), raw, 'the operator CLI listing must be read-only as well')
+
+  // The real session id still adopts and reads the same file later without any
+  // session-mismatch, and the digest is never written into the payload.
+  const adopted = readJournal({ stateDir }, { id })
+  assert.equal(adopted.sessionId, id)
+  assert.equal(adopted.entries[0].id, 'D-ownerless')
+  assert.equal(readJournal({ stateDir }, { id }).sessionId, id)
+  assert.equal(persistedPayload(file).sessionId, id)
+})

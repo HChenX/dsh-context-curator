@@ -61,6 +61,16 @@ function switchedHeader(previous, selection) {
   return header
 }
 
+/** The single diagnostic for a model switch whose required curation failed. */
+function switchCompactionFailure(modelSelection, error) {
+  return new LlmError(
+    `Cannot switch to ${modelSelection.provider}/${modelSelection.model}: context curation failed: `
+      + `${error instanceof Error ? error.message : String(error)}. Retry or select a model with a larger context window.`,
+    'MODEL_SWITCH_COMPACTION_FAILED',
+    { cause: error },
+  )
+}
+
 function errorCode(error, code) {
   return error !== null && typeof error === 'object' && error.code === code
 }
@@ -117,8 +127,17 @@ function isMemoryDeletedFailure(error) {
  * A cancelled turn is not a compaction failure. The signal is the primary
  * evidence; the coded/abort shapes cover hosts that surface cancellation as a
  * plain rejection after the signal object was replaced.
+ *
+ * A fatal durability/recovery code is never a cancellation, even when the
+ * signal was aborted concurrently: publishing `idle` with no failure would
+ * erase the only evidence that the log or the sidecar needs reconciliation.
  */
 function isCancellation(error, signal) {
+  if (error !== null && typeof error === 'object') {
+    if (isPersistenceFailure(error) || isRecoveryFailure(error) || errorCode(error, 'CURATION_BUSY')) {
+      return false
+    }
+  }
   if (signal?.aborted === true) return true
   if (error === null || typeof error !== 'object') return false
   if (error.name === 'AbortError') return true
@@ -190,21 +209,16 @@ export class CuratorEngine extends CompactionEngine {
     // self-deadlocking on a second acquisition. The entry is removed by the
     // release that closes this task (success or failure), so the map only ever
     // tracks compactions whose lease is currently held.
-    this.memoryLeases = new Map()
+    this.memoryLeases = new WeakMap()
     this.serializer = new SessionSerializer(async session => {
       const config = this.effective()
       if (readJournalTombstone(config, session) !== null) {
         throw memoryDeletedError('context-curator: that session was forgotten; compaction is permanently disabled for it')
       }
       const lease = await acquireSessionLease(config, session)
-      const leaseKey = String(session.id ?? session.sessionId ?? 'session')
-      const release = lease.release.bind(lease)
-      this.memoryLeases.set(leaseKey, lease)
-      lease.release = async () => {
-        if (this.memoryLeases.get(leaseKey) === lease) this.memoryLeases.delete(leaseKey)
-        return release()
-      }
-      return lease
+      return this.trackMemoryLease(session, lease)
+    }, {
+      onReleaseError: (session, error, lease) => this.reportLeaseReleaseFailure(session, error, lease),
     })
     this.modelInfo = new Map()
     this.failureBackoff = new WeakMap()
@@ -335,9 +349,8 @@ export class CuratorEngine extends CompactionEngine {
       if (switched !== undefined) {
         const backoff = this.failureBackoff.get(agent.session)
         if (backoff !== undefined && Date.now() < backoff.until) {
-          // A destination that still fits is allowed to proceed without
-          // paying for the same known-unsuccessful rewrite every turn. An
-          // unsafe destination bypasses this shortcut and retries the repair.
+          // A destination that still fits is allowed to proceed without paying
+          // for the same known-unsuccessful rewrite every turn.
           const safety = await this.withinAdmission(agent.session, switched, signal, pendingTokens).catch(() => null)
           if (safety?.safe === true) {
             this.publishHealth(agent.session, {
@@ -359,6 +372,33 @@ export class CuratorEngine extends CompactionEngine {
             })
             return next()
           }
+          if (backoff.outsideAdmission === true && safety !== null && safety.safe === false) {
+            // The same repair already failed while the destination was outside
+            // this admission envelope. Repeating it would run the entire
+            // summarization again for a result already known not to fit, so
+            // fail fast inside the backoff window instead.
+            const retryAt = new Date(backoff.until).toISOString()
+            const waiting = new Error(
+              `context curation failed ${backoff.failures} time(s) while the destination was outside its `
+              + `admission envelope; the next repair attempt is allowed after ${retryAt}`,
+            )
+            waiting.code = 'CURATION_BACKOFF'
+            waiting.retryAt = retryAt
+            this.log('pressure-deferred', {
+              reason: 'switch-backoff-outside-safety-envelope',
+              total: safety.total,
+              trigger: safety.policy?.trigger ?? null,
+              admission: safety.admission,
+              retryAt,
+              failures: backoff.failures,
+              provider: modelSelection.provider,
+              model: modelSelection.model,
+            })
+            signal.throwIfAborted()
+            throw switchCompactionFailure(modelSelection, waiting)
+          }
+          // The earlier failure happened while the destination still fitted;
+          // now that it does not, one real repair attempt is worth making.
         }
         try {
           await this.serializer.run(agent.session, () => this.pressure(agent, switched, signal, { pendingTokens }))
@@ -381,12 +421,11 @@ export class CuratorEngine extends CompactionEngine {
             })
             return next()
           }
-          throw new LlmError(
-            `Cannot switch to ${modelSelection.provider}/${modelSelection.model}: context curation failed: `
-              + `${error instanceof Error ? error.message : String(error)}. Retry or select a model with a larger context window.`,
-            'MODEL_SWITCH_COMPACTION_FAILED',
-            { cause: error },
-          )
+          // The destination is still unsafe, so this failure must arm the
+          // backoff before it is reported. Otherwise every later turn would
+          // repeat the identical full summarization unconditionally.
+          this.noteFailure(agent.session, error, { outsideAdmission: true })
+          throw switchCompactionFailure(modelSelection, error)
         }
       } else {
         // A failure here must stop the step instead of sending a request that
@@ -548,7 +587,7 @@ export class CuratorEngine extends CompactionEngine {
     }
   }
 
-  noteFailure(session, error) {
+  noteFailure(session, error, options = {}) {
     const previous = this.failureBackoff.get(session)
     const failures = (previous?.failures ?? 0) + 1
     const retryAfterMs = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(5, failures - 1))
@@ -557,8 +596,58 @@ export class CuratorEngine extends CompactionEngine {
       until: Date.now() + retryAfterMs,
       route: session.requestHeader()?.config?.model,
       message: error instanceof Error ? error.message : String(error),
+      // A repair that already failed while its destination was outside the
+      // admission envelope cannot become a different repair by being repeated.
+      // Mark it so the model-switch path can fail fast inside the window
+      // instead of paying for the identical full summarization every turn.
+      ...(options.outsideAdmission === true ? { outsideAdmission: true } : {}),
     })
     return { failures, retryAfterMs }
+  }
+
+  /**
+   * Remember the lease the serializer holds for one Session identity so the
+   * memory refresh inside the same compaction reuses that exact lock instead
+   * of self-deadlocking on a second acquisition.
+   *
+   * The table is keyed by the Session object, never by its id string: two
+   * distinct Session instances may share an id, and a string key would let the
+   * second compaction overwrite (and hand out) the first one's live handle.
+   */
+  trackMemoryLease(session, lease) {
+    const table = this.memoryLeases ?? (this.memoryLeases = new WeakMap())
+    const release = lease.release.bind(lease)
+    table.set(session, lease)
+    lease.release = async () => {
+      if (table.get(session) === lease) table.delete(session)
+      return release()
+    }
+    return lease
+  }
+
+  /**
+   * Report a lease release that still failed after its bounded retries. This is
+   * cleanup evidence: the compaction it guarded already succeeded or failed on
+   * its own terms, so the failure is published beside the outcome instead of
+   * replacing it.
+   */
+  reportLeaseReleaseFailure(session, error, lease = undefined) {
+    const message = error instanceof Error ? error.message : String(error)
+    this.log('lease-release-failed', {
+      ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+      ...(typeof error?.reason === 'string' ? { reason: error.reason } : {}),
+      ...(typeof lease?.directory === 'string' ? { directory: lease.directory } : {}),
+      message,
+    })
+    if (session === undefined || session === null) return
+    this.publishHealth(session, {
+      leaseReleaseError: {
+        at: new Date().toISOString(),
+        ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+        ...(typeof error?.reason === 'string' ? { reason: error.reason } : {}),
+        message,
+      },
+    })
   }
 
   async flushSession(session) {
@@ -714,7 +803,25 @@ export class CuratorEngine extends CompactionEngine {
           `transaction ${txn.txnId} has duplicate compaction markers and needs operator review`,
         )
       }
-      if (log.summary !== undefined || log.replacement !== undefined) {
+      // A downgraded automatic checkpoint deliberately leaves its validated but
+      // never-replaced summary in the append-only log; the sidecar records that
+      // decision (`residualSummary`). Any other summary, or any replacement,
+      // still contradicts a non-committed sidecar and fails closed.
+      if (log.summary !== undefined) {
+        const residual = txn.residualSummary
+        const residualAccepted = residual !== null && typeof residual === 'object'
+          && residual.kind === 'uncommitted'
+          && Number.isSafeInteger(residual.summarySeq)
+          && Number(log.summary.seq) === residual.summarySeq
+          && log.replacement === undefined
+          && log.end?.data?.error !== undefined
+        if (!residualAccepted) {
+          throw recoveryFailure(
+            `transaction ${txn.txnId} has log summary/replacement events contradicting its ${txn.state} sidecar`,
+          )
+        }
+      }
+      if (log.replacement !== undefined) {
         throw recoveryFailure(
           `transaction ${txn.txnId} has log summary/replacement events contradicting its ${txn.state} sidecar`,
         )
@@ -870,9 +977,9 @@ export class CuratorEngine extends CompactionEngine {
         // Instances built with Object.create(prototype) (tests and recovery
         // helpers) never run the constructor, so the lease table is created
         // lazily rather than assumed.
-        const memoryLeases = this.memoryLeases ?? (this.memoryLeases = new Map())
+        const memoryLeases = this.memoryLeases ?? (this.memoryLeases = new WeakMap())
         const journal = await refreshJournal(this.ctx, config, agent, undefined, {
-          lease: memoryLeases.get(String(agent.session.id ?? agent.session.sessionId ?? 'session')),
+          lease: memoryLeases.get(agent.session),
         })
         const fit = workingSet(this.ctx, journal, maxTokens)
         if (fit.mandatoryOverflow !== null) {
@@ -1180,6 +1287,9 @@ export class CuratorEngine extends CompactionEngine {
           // beside an idle/no-failure health entry.
           retryAt: undefined,
           degradedReason: undefined,
+          // A release failure from an earlier run was diagnosed then; a new
+          // committed checkpoint retires it instead of showing it forever.
+          leaseReleaseError: undefined,
         })
         if (measurement.totalTokens <= policy.target) break
         if (measurement.totalTokens < policy.trigger) break

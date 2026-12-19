@@ -25,6 +25,7 @@ import {
   readTransaction,
   updateTransaction,
 } from '../src/compaction/transaction-store.js'
+import { CuratorEngine } from '../src/compaction/engine.js'
 import { createRealSession, createRealTokenMeter } from './real-session.js'
 
 const summaryResult = {
@@ -410,3 +411,89 @@ for (const [label, badSummary] of [
     assert.equal(inspectLogTransaction(session, next.compactionId).committed, true)
   })
 }
+
+function engineFor(config, flush = async () => true) {
+  const engine = Object.create(CuratorEngine.prototype)
+  engine.initialConfig = config
+  engine.defaults = resolveConfig({})
+  engine.modelInfo = new Map()
+  engine.log = () => {}
+  engine.unsettledCommits = new WeakSet()
+  engine.sessionHealth = new Map()
+  engine.flushTimeoutMs = 25
+  engine.ctx = {
+    get() { return undefined },
+    tokenMeter: createRealTokenMeter(),
+    sessions: { flush },
+  }
+  return engine
+}
+
+test('a stale automatic real-session summary prefix is downgraded and the session compacts again', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-real-residual-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session, tail, selected } = buildRealMixedHistory('real-residual-downgrade')
+  const meter = createRealTokenMeter()
+  const txnId = 'txn-real-residual'
+  const { preconditions, startEvent } = pendingRealTransaction(session, meter, config, txnId, selected)
+  // The batch failed after its summary landed and before its replacement.
+  appendPrefix(session, commitInputs(session, txnId, preconditions, startEvent), 1)
+  updateTransaction(config, session.id, txnId, { state: 'committing' })
+  // DSH closes the interrupted turn when it reopens the crashed log.
+  session.append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
+  session.append('turn/start', { turn: 2 })
+  const surfaceBefore = [...session.surface.nodes]
+  let flushCalls = 0
+  const recovered = await recoverSavedTransaction({
+    ctx: { tokenMeter: meter },
+    session,
+    txn: readTransaction(config, session.id, txnId),
+    flush: async () => { flushCalls += 1; return true },
+    config,
+    header: session.requestHeader(),
+  })
+  assert.equal(recovered.status, 'recovered-failed')
+  assert.equal(recovered.reason, 'automatic-turn-ended-before-commit')
+  assert.equal(flushCalls, 1)
+  const failed = readTransaction(config, session.id, txnId)
+  assert.equal(failed.state, 'failed')
+  assert.equal(failed.residualSummary.kind, 'uncommitted')
+  const log = inspectLogTransaction(session, txnId)
+  assert.equal(log.replacement, undefined, 'the real surface was never replaced')
+  assert.match(log.end.data.error, /downgraded a stale automatic checkpoint/)
+  assert.deepEqual(session.surface.nodes, surfaceBefore)
+  assert.equal(session.surface.nodes.includes(tail.seq), true)
+
+  // Neither recovery nor the next checkpoint may wedge on the residual summary.
+  const engine = engineFor(config)
+  await engine.prepareSession(session, config)
+  for (let index = 0; index < 3; index += 1) {
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: `follow up ${index} ${'detail '.repeat(100)}` }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+  }
+  const surface = session.surface.nodes
+  const next = await compactRangeDurable({
+    ctx: { tokenMeter: meter },
+    session,
+    agent: { session },
+    start: surface[1],
+    end: surface.at(-1),
+    summarize: async () => ({
+      summary: [{ type: 'text', text: 'second real checkpoint' }],
+      rawOutput: [{ type: 'text', text: 'second real checkpoint' }],
+      llmStreamCall: true,
+      provider: 'p',
+      model: 'm',
+      maxTokens: 100,
+      meta: { promptVersion: 'curator-summary-v2', usedHierarchy: false },
+    }),
+    signal: new AbortController().signal,
+    flush: async () => true,
+    transactionConfig: config,
+  })
+  assert.notEqual(next.compactionId, txnId)
+  assert.equal(readTransaction(config, session.id, next.compactionId).state, 'committed')
+  assert.equal(inspectLogTransaction(session, next.compactionId).committed, true)
+})

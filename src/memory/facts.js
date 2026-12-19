@@ -409,6 +409,26 @@ function touch(entry) {
   entry.updatedAt = new Date().toISOString()
 }
 
+/**
+ * Record-shaped summary for an operation that changed nothing durable. It is
+ * explicitly marked as NOT persisted: no audit id is allocated and nothing is
+ * appended to journal.audit, so the operator-facing caller (which prints the
+ * returned record) never mistakes it for a stored audit entry.
+ */
+function transientRecord(op, entry, reason, actor, at) {
+  return {
+    id: null,
+    at,
+    actor: actor === 'model' ? 'model' : actor,
+    op,
+    factId: entry.id,
+    reason,
+    before: summaryOf(entry),
+    after: summaryOf(entry),
+    persisted: false,
+  }
+}
+
 /** Apply one explicit fact operation to a journal clone. */
 export function applyFactOperation(input, operation, options = {}) {
   if (input === null || typeof input !== 'object' || !Array.isArray(input.entries)) {
@@ -435,19 +455,14 @@ export function applyFactOperation(input, operation, options = {}) {
       // Re-observing an identical candidate changes nothing durable. Keep the
       // generation stable so it cannot invalidate an unrelated operator
       // expectedGeneration, and report `changed: false` so the caller can skip
-      // rewriting the journal entirely.
-      const record = appendAudit(
-        journal,
-        {
-          op: 'candidate',
-          factId: id,
-          before: summaryOf(existing),
-          after: summaryOf(existing),
-          reason: 'duplicate candidate',
-        },
-        { actor: actor === 'model' ? 'model' : actor },
-      )
-      return { journal, record, changed: false }
+      // rewriting the journal entirely. The audit record must not be allocated
+      // here: the journal is never written, so such a record would describe an
+      // entry that does not exist and consume an id a later real operation owns.
+      return {
+        journal: input,
+        record: transientRecord('candidate', existing, 'duplicate candidate', actor, now),
+        changed: false,
+      }
     }
     const created = {
       id,
@@ -468,6 +483,38 @@ export function applyFactOperation(input, operation, options = {}) {
       journal,
       record: appendAudit(journal, { op: 'candidate', factId: id, after: summaryOf(created) }, { actor: actor === 'model' ? 'model' : actor }),
       changed: true,
+    }
+  }
+
+  // A repeated pin or a second forget of an already deleted fact changes no
+  // durable state. Such a call must not bump the generation or rewrite the
+  // journal, and its summary is not part of the audit trail.
+  if (operation.op === 'forget' || operation.op === 'delete') {
+    const { entry } = requireEntry(journal, operation.id, true)
+    if (entry.status === 'deleted') {
+      return {
+        journal: input,
+        record: transientRecord('forget', entry, 'already deleted', options.actor ?? actor, now),
+        changed: false,
+      }
+    }
+  } else if (operation.op === 'pin' || operation.op === 'unpin') {
+    const { entry } = requireEntry(journal, operation.id)
+    const desired = operation.op === 'pin'
+    // Re-pinning an archived fact is a real change (it becomes current again);
+    // only an already-current target state is a no-op.
+    if (entry.pinned === desired && !(desired && entry.status === 'archived')) {
+      return {
+        journal: input,
+        record: transientRecord(
+          operation.op,
+          entry,
+          desired ? 'already pinned' : 'already unpinned',
+          options.actor ?? actor,
+          now,
+        ),
+        changed: false,
+      }
     }
   }
 
@@ -509,9 +556,6 @@ export function applyFactOperation(input, operation, options = {}) {
 
   if (operation.op === 'forget' || operation.op === 'delete') {
     const { entry } = requireEntry(journal, operation.id, true)
-    if (entry.status === 'deleted') {
-      return { journal, record: appendAudit(journal, { op: 'forget', factId: entry.id, before: summaryOf(entry), after: summaryOf(entry), reason: 'already deleted' }, { actor, ...options }) }
-    }
     const before = summaryOf(entry)
     entry.status = 'deleted'
     entry.pinned = false

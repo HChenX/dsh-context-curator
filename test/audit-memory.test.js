@@ -433,7 +433,7 @@ test('D3 old journals without pending or abandonment fields stay compatible and 
   const errors = settled.entries.filter(item => item.kind === 'error')
   assert.equal(errors.length, 1)
   assert.match(errors[0].text, /legacy pending failure/)
-  assert.equal(errors[0].key, `read\u0000${JSON.stringify({ file_path: 'legacy-pending.js' })}`)
+  assert.match(errors[0].key, /^read\u0000[0-9a-f]{20}$/)
 })
 
 // R01 (old ledger extraction) ----------------------------------------------

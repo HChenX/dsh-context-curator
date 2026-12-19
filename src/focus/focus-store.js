@@ -155,36 +155,27 @@ export function readFocusSnapshot(config, session) {
   return payload
 }
 
-/**
- * Refuse to replace a payload this build cannot interpret. Corrupt, legacy and
- * unsupported-envelope documents are not re-checked here: `writeStateDocument`
- * already backs up and rebuilds corrupt bytes and fails closed on envelopes it
- * protects.
- */
-function assertFocusPayloadReplaceable(file) {
-  if (!existsSync(file)) return
-  let payload
-  try {
-    const existing = readStateDocument(file, { kind: 'focus-snapshot' })
-    if (existing.status === 'missing') return
-    payload = existing.payload
-  } catch {
-    // Legacy bytes (no declared migration here) and corrupt documents are a
-    // cache rebuild the writer itself decides on; never block it here.
-    return
-  }
-  const unsupported = unsupportedFocusPayloadError(payload, file)
-  if (unsupported !== null) throw unsupported
-}
-
 export function writeFocusSnapshot(config, session, snapshot) {
   if (snapshot === null || snapshot === undefined) return false
   if (readJournalTombstone(config, session) !== null) {
     throw memoryDeletedError('context-curator: that session was forgotten; focus state cannot be recreated')
   }
   const file = focusFile(config, session)
-  assertFocusPayloadReplaceable(file)
-  writeStateDocument(file, snapshot, { kind: 'focus-snapshot', backupExisting: true })
+  writeStateDocument(file, snapshot, {
+    kind: 'focus-snapshot',
+    backupExisting: true,
+    // The payload version is the document's own contract, so it has to be
+    // checked against the bytes this write is about to replace, under the same
+    // lock that guards the rename. A pre-check would leave a window in which a
+    // concurrent newer payload is replaced (silently downgraded). Corrupt and
+    // legacy bytes are a cache rebuild this writer decides on, so they pass.
+    assertReplaceable: ({ existing }) => {
+      const payload = existing?.payload
+      if (payload === undefined) return
+      const unsupported = unsupportedFocusPayloadError(payload, file)
+      if (unsupported !== null) throw unsupported
+    },
+  })
   return true
 }
 

@@ -123,6 +123,9 @@ window.__ModuleLoader__.load({
       'warning.retainAboveTarget': 'Recent work {retain}% must be below target {target}%.',
       'warning.checkpointAboveTarget': 'Recent work {retain}% plus the {budget}% checkpoint reserve must fit inside target {target}%.',
       'warning.shadowAboveGap': 'Smallest span {shadow}% must not exceed the trigger-to-target gap {gap}%.',
+      'warning.triggerAboveAdmission': 'Trigger {trigger}% leaves no room after the output reservation and the 5% safety margin.',
+      'warning.factorBudget': 'These factor shares do not produce a feasible budget for the Host.',
+      'exportFailed': 'Could not export settings: {reason}',
     }
 
     const ZH = {
@@ -179,7 +182,85 @@ window.__ModuleLoader__.load({
       'warning.retainAboveTarget': '最近内容保留量 {retain}% 必须低于目标 {target}%。',
       'warning.checkpointAboveTarget': '最近内容 {retain}% 加上 {budget}% 检查点预留后，必须仍落在目标 {target}% 内。',
       'warning.shadowAboveGap': '最小整理比例 {shadow}% 不能大于触发点与目标的差值 {gap}%。',
+      'warning.triggerAboveAdmission': '触发点 {trigger}% 太大：扣除输出预留和 5% 安全余量后没有可用预算。',
+      'warning.factorBudget': '这组比例在 Host 侧无法得到可行的预算。',
+      'exportFailed': '导出设置失败：{reason}',
       'importPoliciesError': '导入失败："modelPolicies" 必须是有效的路由策略数组，比例因子必须完整成组且预算关系一致。',
+    }
+
+    // The Host decides a factor combination on concrete token budgets, not on
+    // percentages: src/compaction/policy.js `checkpointBudgetTokens` adds token
+    // floors (summary 128, memory 384) and a capped framing overhead, and
+    // src/runtime/config.js `contextWindowFeasibility`/`factorProblem` reject a
+    // combination only when it fails both the common 32768-token reference
+    // window and a large-window horizon. Mirroring only the percentage shares
+    // let the form pre-check pass a combination the Host refused, with no
+    // warning anywhere. These constants and helpers mirror the Host arithmetic
+    // so the pre-check and the Host agree.
+    const REFERENCE_CONTEXT_WINDOW = 32768
+    const FEASIBILITY_HORIZON = 4_194_304
+    const SAFETY_RATIO = 0.05
+    const CHECKPOINT_OVERHEAD_CAP = 256
+
+    /** Mirror of the Host's `checkpointBudgetTokens` reserve. */
+    function checkpointReserveTokens(targetTokens, memoryEnabled) {
+      const target = Number.isFinite(targetTokens) && targetTokens > 0 ? Math.floor(targetTokens) : 0
+      const summaryTokens = Math.max(128, Math.floor(target * 0.08))
+      const memoryTokens = Math.max(384, Math.floor(target * 0.03))
+      const overheadTokens = Math.min(CHECKPOINT_OVERHEAD_CAP, Math.floor(target * 0.02))
+      return summaryTokens + (memoryEnabled === true ? memoryTokens : 0) + overheadTokens
+    }
+
+    /**
+     * Mirror of `contextWindowFeasibility` for one window: the same issue codes
+     * in the same order, including the token-granularity floors.
+     */
+    function windowIssues(factors, contextWindow, memoryEnabled) {
+      const pct = percent => Math.floor(contextWindow * percent / 100)
+      const trigger = pct(factors.triggerPercent)
+      const target = pct(factors.targetPercent)
+      const retain = pct(factors.retainPercent)
+      const shadow = pct(factors.minShadowPercent)
+      const admission = contextWindow - Math.floor(contextWindow * SAFETY_RATIO)
+      const reserve = checkpointReserveTokens(target, memoryEnabled)
+      const issues = []
+      if (admission <= 0) issues.push('admission-exhausted')
+      else if (trigger <= target || target <= retain) issues.push('factor-order')
+      else if (trigger > admission) issues.push('trigger-admission')
+      if (issues.length === 0 && shadow > trigger - target) issues.push('min-shadow')
+      if (issues.length === 0 && retain + reserve > target) issues.push('checkpoint-budget')
+      return { issues, target, retain, reserve }
+    }
+
+    /**
+     * Mirror of the Host's static `factorProblem`: a combination is impossible
+     * only when it fails both windows, so one that merely needs a bigger model
+     * stays saveable. Returns undefined exactly when the Host accepts.
+     */
+    function factorBudgetProblem(factors, memoryEnabled) {
+      if (factors.targetPercent >= factors.triggerPercent) return { code: 'target-above-trigger' }
+      if (factors.retainPercent >= factors.targetPercent) return { code: 'retain-above-target' }
+      if (factors.minShadowPercent > factors.triggerPercent - factors.targetPercent) {
+        return { code: 'shadow-above-gap' }
+      }
+      const reference = windowIssues(factors, REFERENCE_CONTEXT_WINDOW, memoryEnabled)
+      if (reference.issues.length === 0) return undefined
+      const horizon = windowIssues(factors, FEASIBILITY_HORIZON, memoryEnabled)
+      if (horizon.issues.length === 0) return undefined
+      const codes = new Set([...reference.issues, ...horizon.issues])
+      if (codes.has('checkpoint-budget')) {
+        return {
+          code: 'checkpoint-above-target',
+          reserve: reference.reserve,
+          target: reference.target,
+          retain: reference.retain,
+        }
+      }
+      if (codes.has('min-shadow')) return { code: 'shadow-above-gap' }
+      if (codes.has('trigger-admission') || codes.has('admission-exhausted')) {
+        return { code: 'trigger-above-admission' }
+      }
+      return { code: 'factor-order' }
     }
 
     /** Settings combinations worth surfacing before a write reaches the engine. */
@@ -194,12 +275,34 @@ window.__ModuleLoader__.load({
       }
       if (retain >= target && target > 0) {
         warnings.push(t('warning.retainAboveTarget', { retain, target }))
-      } else if (target > 0) {
-        const budget = Math.ceil(target * (0.08 + (value.memoryEnabled === false ? 0 : 0.03)))
-        if (retain + budget > target) warnings.push(t('warning.checkpointAboveTarget', { retain, target, budget }))
       }
       if (shadow > 0 && trigger > target && shadow > trigger - target) {
         warnings.push(t('warning.shadowAboveGap', { shadow, gap: trigger - target }))
+      }
+      // The concrete token budget only decides combinations the percentage
+      // checks above leave open. Report the Host's own reason instead of
+      // silently allowing a write the Host will refuse.
+      if (warnings.length > 0) return warnings
+      if (!(trigger > 0 && target > 0 && retain > 0 && shadow > 0)) return warnings
+      const problem = factorBudgetProblem(
+        { triggerPercent: trigger, targetPercent: target, retainPercent: retain, minShadowPercent: shadow },
+        value.memoryEnabled !== false,
+      )
+      if (problem === undefined) return warnings
+      if (problem.code === 'checkpoint-above-target') {
+        warnings.push(t('warning.checkpointAboveTarget', {
+          retain,
+          target,
+          // The reserve as a share of the reference window keeps the
+          // percentage-shaped message while the decision stays token-exact.
+          budget: Math.ceil(problem.reserve * 100 / REFERENCE_CONTEXT_WINDOW),
+        }))
+      } else if (problem.code === 'trigger-above-admission') {
+        warnings.push(t('warning.triggerAboveAdmission', { trigger }))
+      } else if (problem.code === 'shadow-above-gap') {
+        warnings.push(t('warning.shadowAboveGap', { shadow, gap: trigger - target }))
+      } else {
+        warnings.push(t('warning.factorBudget'))
       }
       return warnings
     }
@@ -219,11 +322,14 @@ window.__ModuleLoader__.load({
         seen.add(route)
         if (factors.some(key => policy[key] !== undefined)) {
           if (!factors.every(key => Number.isSafeInteger(policy[key]) && policy[key] >= 1 && policy[key] <= 100)) return false
-          if (policy.targetPercent >= policy.triggerPercent
-            || policy.retainPercent >= policy.targetPercent
-            || policy.minShadowPercent > policy.triggerPercent - policy.targetPercent
-            || policy.retainPercent + Math.ceil(policy.targetPercent * (0.08 + (memoryEnabled ? 0.03 : 0)))
-              > policy.targetPercent) return false
+          // The Host validates one policy exactly like the top-level factors
+          // (`resolveTarget` -> `factorProblem`), including the token floors.
+          if (factorBudgetProblem({
+            triggerPercent: policy.triggerPercent,
+            targetPercent: policy.targetPercent,
+            retainPercent: policy.retainPercent,
+            minShadowPercent: policy.minShadowPercent,
+          }, memoryEnabled === true) !== undefined) return false
         }
       }
       return true
@@ -271,8 +377,14 @@ window.__ModuleLoader__.load({
 
     /**
      * Overlay writes the Host already accepted but whose snapshot publication
-     * has not arrived yet. Entries are dropped as soon as the snapshot value
-     * reflects them, so the snapshot stays authoritative.
+     * has not arrived yet.
+     *
+     * Each entry keeps the accepted value and the snapshot value observed when
+     * it was created. An entry is dropped as soon as the snapshot reflects the
+     * accepted value, and also when the snapshot moves to a third value: another
+     * tab, profile or writer won, so overlaying the old value would show, export
+     * and relation-check a value the Host no longer has. The snapshot stays
+     * authoritative.
      */
     function pendingValueMatches(current, entry) {
       if (Object.is(current, entry)) return true
@@ -284,14 +396,30 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Normalize one pending entry; a bare value carries no observation. */
+    function pendingEntryOf(entry) {
+      if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+        && Object.prototype.hasOwnProperty.call(entry, 'value')
+        && Object.prototype.hasOwnProperty.call(entry, 'observed')) {
+        return entry
+      }
+      return { value: entry, observed: undefined }
+    }
+
     function reconcilePending(snapshotValue, pending) {
       const remaining = {}
       let value = snapshotValue
-      for (const [key, entry] of Object.entries(pending)) {
-        if (pendingValueMatches(snapshotValue?.[key], entry)) continue
+      for (const [key, raw] of Object.entries(pending)) {
+        const entry = pendingEntryOf(raw)
+        const current = snapshotValue?.[key]
+        // Published: the snapshot now carries the value we accepted.
+        if (pendingValueMatches(current, entry.value)) continue
+        // Superseded: the snapshot moved away from both the value we accepted
+        // and the value we observed before writing, so someone else won.
+        if (entry.observed !== undefined && !pendingValueMatches(current, entry.observed)) continue
         remaining[key] = entry
         if (value === snapshotValue) value = { ...snapshotValue }
-        value[key] = entry
+        value[key] = entry.value
       }
       return { value, pending: remaining }
     }
@@ -586,11 +714,20 @@ window.__ModuleLoader__.load({
         pendingRef.current = reconciled.pending
         return { value: reconciled.value, base: liveBase }
       }
-      const rememberPending = (actions, base) => {
+      // The published snapshot value for one field, i.e. the value a new
+      // pending overlay would mask until its own publication arrives.
+      const observedValue = (field) => {
+        const published = form.getSnapshot()?.value ?? value
+        return published?.[field]
+      }
+      const rememberPending = (actions, base, observed) => {
         for (const action of actions) {
-          pendingRef.current[action.field] = action.op === 'unset'
-            ? (base?.[action.field] ?? SCHEMA_DEFAULTS[action.field])
-            : action.value
+          pendingRef.current[action.field] = {
+            value: action.op === 'unset'
+              ? (base?.[action.field] ?? SCHEMA_DEFAULTS[action.field])
+              : action.value,
+            observed: observed[action.field],
+          }
         }
       }
       const write = (field, next, label) => {
@@ -605,13 +742,14 @@ window.__ModuleLoader__.load({
           }
           const hadPrevious = Object.prototype.hasOwnProperty.call(pendingRef.current, field)
           const previous = pendingRef.current[field]
+          const observed = observedValue(field)
           try {
             const accepted = await form.set(field, next)
             if (!accepted) {
               setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
               return false
             }
-            pendingRef.current[field] = next
+            pendingRef.current[field] = { value: next, observed }
             return true
           } catch (error) {
             if (hadPrevious) pendingRef.current[field] = previous
@@ -634,13 +772,14 @@ window.__ModuleLoader__.load({
           }
           const hadPrevious = Object.prototype.hasOwnProperty.call(pendingRef.current, field)
           const previous = pendingRef.current[field]
+          const observed = observedValue(field)
           try {
             const accepted = await form.unset(field)
             if (!accepted) {
               setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
               return false
             }
-            pendingRef.current[field] = restored
+            pendingRef.current[field] = { value: restored, observed }
             return true
           } catch (error) {
             if (hadPrevious) pendingRef.current[field] = previous
@@ -698,16 +837,20 @@ window.__ModuleLoader__.load({
             const previous = {}
             for (const action of actions) {
               previous[action.field] = Object.prototype.hasOwnProperty.call(pendingRef.current, action.field)
-                ? { value: pendingRef.current[action.field] }
+                ? pendingRef.current[action.field]
                 : undefined
             }
             const rollbackPending = () => {
               for (const action of actions) {
                 const entry = previous[action.field]
                 if (entry === undefined) delete pendingRef.current[action.field]
-                else pendingRef.current[action.field] = entry.value
+                else pendingRef.current[action.field] = entry
               }
             }
+            // Observed before the Host accepts the batch: the published values
+            // this overlay would mask until the batch publication arrives.
+            const observed = {}
+            for (const action of actions) observed[action.field] = observedValue(action.field)
             try {
               const operations = actions.map(action => action.op === 'unset'
                 ? { op: 'unset', path: [action.field] }
@@ -718,7 +861,7 @@ window.__ModuleLoader__.load({
                 setImportMessage({ kind: 'error', text: batchFailureMessage(actions, t('rejected'), t) })
                 return false
               }
-              rememberPending(actions, live.base)
+              rememberPending(actions, live.base, observed)
               setImportMessage({ kind: 'success', text: successText })
               return true
             } catch (error) {
@@ -739,7 +882,11 @@ window.__ModuleLoader__.load({
 
       const applyImportText = async (text) => {
         setWriteError(undefined)
-        const parsed = parseSettingsDocument(text, liveForm().value.memoryEnabled !== false)
+        // Read the effective state only after every queued write settled: an
+        // in-flight blur commit can still change `memoryEnabled`, and the
+        // import's policy validation depends on it.
+        const memoryEnabled = await queueRef.current(async () => liveForm().value.memoryEnabled !== false)
+        const parsed = parseSettingsDocument(text, memoryEnabled)
         if (!parsed.ok) {
           setImportMessage({ kind: 'error', text: importErrorMessage(parsed.error) })
           return false
@@ -764,11 +911,21 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const exportSettings = () => {
+      const exportSettings = async () => {
         setWriteError(undefined)
         // Export is a local read of the effective values and never writes the
-        // Host, so it stays available for a read-only snapshot.
-        const text = JSON.stringify(serializeSettingsDocument(liveForm().value), null, 2)
+        // Host, so it stays available for a read-only snapshot. Drain the queue
+        // first: a blur-triggered write may still be awaiting the Host, and the
+        // exported JSON must carry the value the input already shows.
+        let text
+        try {
+          text = await queueRef.current(async () => (
+            JSON.stringify(serializeSettingsDocument(liveForm().value), null, 2)
+          ))
+        } catch (error) {
+          setImportMessage({ kind: 'error', text: t('exportFailed', { reason: reasonOf(error) }) })
+          return
+        }
         const filename = `curator-runtime-${new Date().toISOString().slice(0, 10)}.json`
         setImportText(text)
         const downloaded = downloadJson(text, filename)

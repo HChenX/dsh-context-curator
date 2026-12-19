@@ -81,10 +81,25 @@ export function listStoredSessions(config) {
       // One parse per file: the shared document reader both validates the
       // document and exposes the embedded owner id, so listing must not
       // JSON.parse the same bytes a second time just to discover it.
-      const result = readJournalFile(file, fallbackId, { allowMismatchedSession: true })
+      const result = readJournalFile(file, fallbackId, {
+        allowMismatchedSession: true,
+        // The filename is only a digest, never the real session id. Listing is
+        // a read-only view: it must not migrate an anonymous legacy payload
+        // under that digest, because the writeback would persist it as
+        // payload.sessionId and make the real session a permanent
+        // session-mismatch. A legacy payload that names its own id is still
+        // migrated normally by the shared reader.
+        adoptFallbackSession: false,
+      })
       if (result.status === 'missing') continue
       const parsed = result.payload
       const embedded = typeof parsed?.sessionId === 'string' ? parsed.sessionId : null
+      // An anonymous legacy payload has no owner the listing can name. It is
+      // still readable, so report it with an unknown owner rather than
+      // inventing the filename digest as a session id.
+      const ownerKnown = result.status === 'legacy'
+        ? result.sessionIdKnown === true
+        : embedded !== null
       // The filename is the digest of the owning session id. A document that
       // names a different owner has been misplaced or copied here; never list
       // it as the session its filename would suggest.
@@ -105,13 +120,14 @@ export function listStoredSessions(config) {
         continue
       }
       sessions.push({
-        sessionId: String(parsed.sessionId ?? ''),
+        sessionId: ownerKnown ? embedded : null,
         file,
         updatedAt: parsed.updatedAt,
         active: parsed.entries.filter(item => item.status === 'active').length,
         archived: parsed.entries.filter(item => item.status === 'archived').length,
         forgotten: Number(parsed.retention?.forgotten ?? 0),
         schemaVersion: result.document?.schemaVersion ?? 2,
+        ...(ownerKnown ? {} : { ownerUnknown: true }),
       })
     } catch (error) {
       // Preserve the real failure code. Only an actual integrity/schema

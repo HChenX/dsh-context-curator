@@ -38,6 +38,47 @@ const RETRY_DELAYS_MS = [1_500, 5_000, 15_000]
 const INITIAL_BIND_DELAY_MS = 50
 const NATIVE_MODULES = new Set([BASIC_ENGINE, PRUNER_ENGINE, IMAGE_ENGINE])
 
+/**
+ * Host callbacks (`loader.await`, the in-flight takeover pass during teardown)
+ * are cooperative: one that never settles would keep `_binding` true, leave
+ * `bindPromise` pending forever and make the fiber unload unreleasable. Every
+ * such await is bounded by this deadline, mirroring mode-binding's
+ * withHostDeadline. A callback that settles after the deadline is detached so
+ * its late rejection cannot surface as an unhandled rejection once the
+ * operation already failed.
+ */
+const HOST_TIMEOUT_MS = 5_000
+
+function hostTimeout(operation, timeoutMs) {
+  return new TakeoverError(
+    'CURATOR_TAKEOVER_UPDATE_FAILED',
+    'host-timeout',
+    `context-curator: the host did not settle ${operation} within ${timeoutMs}ms`,
+    { operation, timeoutMs },
+  )
+}
+
+async function withHostDeadline(run, options = {}) {
+  const operation = typeof options.operation === 'string' ? options.operation : 'host operation'
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : HOST_TIMEOUT_MS
+  let timer
+  const task = Promise.resolve().then(run)
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(hostTimeout(operation, timeoutMs)), timeoutMs)
+    timer.unref?.()
+  })
+  try {
+    return await Promise.race([task, deadline])
+  } catch (error) {
+    task.catch(() => undefined)
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function errorMessage(error, fallback = 'unknown error') {
   const text = error instanceof Error ? error.message : String(error)
   return text.length > 600 ? `${text.slice(0, 600)}…` : text
@@ -94,6 +135,8 @@ export class CuratorRuntime extends Service {
     this.retryTimer = undefined
     this.reconcileTimer = undefined
     this.disposed = false
+    // Bounded host awaits; tests lower this instead of waiting 5s per timeout.
+    this.hostTimeoutMs = HOST_TIMEOUT_MS
     this._binding = false
     this._restoring = false
     this._ownUpdateIds = new Map()
@@ -144,7 +187,14 @@ export class CuratorRuntime extends Service {
     })
     this.ctx.on?.('loader/entry-init', entry => {
       if (this.disposed) return
-      if (entry?.options?.name !== PRESET_ENGINE) return
+      // The host emits this from the Entry constructor, before `update()`
+      // writes `entry.options` (lib/index.js:690 vs :749) and `init()` never
+      // re-emits it. Filtering on the construct-time name therefore never
+      // matches a newly created row, and a new preset declaration would keep
+      // its native compaction active while health still reported complete.
+      // A row cannot be identified here, so never reject the event on shape:
+      // noteLoaderEvent still suppresses our own writes for entries that do
+      // carry options, and scheduling coalesces a burst of constructions.
       this.noteLoaderEvent(entry)
     })
   }
@@ -259,6 +309,7 @@ export class CuratorRuntime extends Service {
       const result = await disarmLoadedPresets(loader, (event, fields) => this.report(event, fields), {
         bindings: this.modeBindings,
         skip,
+        hostTimeoutMs: this.hostTimeoutMs,
         onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
         onUpdateEnd: id => this.endOwnUpdate(id),
       })
@@ -612,7 +663,7 @@ export class CuratorRuntime extends Service {
    */
   async waitForLoaderStartup(loader) {
     if (typeof loader.getTasks !== 'function') {
-      await loader.await?.()
+      await this.awaitHostLoader(loader)
       return
     }
     const deadline = Date.now() + 1_000
@@ -639,7 +690,7 @@ export class CuratorRuntime extends Service {
           break
         }
       }
-      await loader.await?.()
+      await this.awaitHostLoader(loader)
       if (!waiting) {
         quiet += 1
         if (quiet >= 2) break
@@ -648,7 +699,34 @@ export class CuratorRuntime extends Service {
       }
       await new Promise(resolve => setTimeout(resolve, 5))
     }
-    await loader.await?.()
+    await this.awaitHostLoader(loader)
+  }
+
+  /**
+   * Bounded await of the host loader. A cooperative host that never settles
+   * must not pin `_binding` (or a teardown) forever; the timeout is surfaced
+   * through the ordinary takeover-retry path, never swallowed.
+   */
+  async awaitHostLoader(loader = this.modeLoader) {
+    if (loader === undefined || loader === null || typeof loader.await !== 'function') return
+    await withHostDeadline(() => loader.await(), {
+      operation: 'loader.await',
+      timeoutMs: this.hostTimeoutMs,
+    })
+  }
+
+  /**
+   * Bounded release of a host fiber. A cordis disposer is cooperative too: one
+   * that never settles would keep a residual handle (and, during teardown, the
+   * whole unload) pinned forever. The timeout surfaces through the caller's
+   * existing "release failed, keep the handle" path instead of being swallowed.
+   */
+  async disposeHostFiber(fiber, operation = 'fiber dispose') {
+    if (fiber === undefined || fiber === null || typeof fiber.dispose !== 'function') return
+    await withHostDeadline(() => fiber.dispose(), {
+      operation,
+      timeoutMs: this.hostTimeoutMs,
+    })
   }
 
   /**
@@ -661,7 +739,7 @@ export class CuratorRuntime extends Service {
       if (this.rootEngineFiber !== undefined) {
         const fiber = this.rootEngineFiber
         try {
-          await fiber.dispose?.()
+          await this.disposeHostFiber(fiber, 'root fiber dispose')
         } catch (error) {
           this.report('root-engine-dispose-failed', { error: errorMessage(error) })
           // A failed release leaves a live handle. Keep both the handle and
@@ -723,7 +801,10 @@ export class CuratorRuntime extends Service {
     const fiber = this.ctx.plugin(CuratorEngine, {})
     this.rootEngineFiber = fiber
     try {
-      await fiber
+      await withHostDeadline(() => fiber, {
+        operation: 'root fiber activation',
+        timeoutMs: this.hostTimeoutMs,
+      })
       this.rootEngineActive = true
       this.refreshCapabilities()
     } catch (error) {
@@ -731,7 +812,7 @@ export class CuratorRuntime extends Service {
       this.refreshCapabilities()
       let disposeError
       try {
-        await fiber?.dispose?.()
+        await this.disposeHostFiber(fiber, 'root fiber dispose')
       } catch (failure) {
         disposeError = failure
       }
@@ -770,7 +851,7 @@ export class CuratorRuntime extends Service {
         { cause: errorMessage(error) },
       )
     }
-    await this.modeLoader?.await?.()
+    await this.awaitHostLoader(this.modeLoader)
     this.refreshCapabilities()
     return true
   }
@@ -991,6 +1072,7 @@ export class CuratorRuntime extends Service {
           snapshot: () => this.compositionSnapshot(),
           verify: (plan, before) => this.verifyPresetRevision(plan, before),
           baselines: this.modeBindings,
+          hostTimeoutMs: this.hostTimeoutMs,
           onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
           onUpdateEnd: id => this.endOwnUpdate(id),
         })
@@ -1322,10 +1404,21 @@ export class CuratorRuntime extends Service {
     this.retryTimer = undefined
     this.clearTimer(this.reconcileTimer)
     this.reconcileTimer = undefined
+    let bindTimeout = false
     try {
-      await this.bindPromise
-    } catch {
+      await withHostDeadline(() => this.bindPromise, {
+        operation: 'in-flight takeover pass',
+        timeoutMs: this.hostTimeoutMs,
+      })
+    } catch (error) {
       // A failed bind has already rolled back, or reports its leftovers below.
+      // A pass pinned by a host that never settles must not make teardown — and
+      // with it the fiber unload — unreleasable; the deadline is reported
+      // instead of hidden, and the pass still owns its own bounded awaits.
+      if (error?.reason === 'host-timeout') {
+        bindTimeout = true
+        this.reportWarning('teardown-bind-timeout', { error: errorMessage(error) })
+      }
     }
     this._restoring = true
     this._presetBaselineDigests = this.capturePresetDigests(this.modeLoader)
@@ -1342,6 +1435,7 @@ export class CuratorRuntime extends Service {
             this.modeBindings,
             (event, fields) => this.report(event, fields),
             {
+              hostTimeoutMs: this.hostTimeoutMs,
               onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
               onUpdateEnd: id => this.endOwnUpdate(id),
             },
@@ -1406,7 +1500,7 @@ export class CuratorRuntime extends Service {
         if (this.rootEngineFiber !== undefined) {
           const fiber = this.rootEngineFiber
           try {
-            await fiber.dispose?.()
+            await this.disposeHostFiber(fiber, 'root fiber dispose')
             if (this.rootEngineFiber === fiber) {
               this.rootEngineFiber = undefined
               this.rootEngineActive = false
@@ -1479,6 +1573,7 @@ export class CuratorRuntime extends Service {
         ok: false,
         rollback,
         unreleased,
+        ...(bindTimeout ? { bindTimeout: true } : {}),
         ...(restoreError !== null ? { restoreError: errorMessage(restoreError) } : {}),
         ...(rootFailed ? {
           rootEngineError: errorMessage(rootDisposeError),
@@ -1498,7 +1593,12 @@ export class CuratorRuntime extends Service {
       error.teardownResult = this.teardownResult
       throw error
     }
-    this.teardownResult = { ok: true, rollback, unreleased }
+    this.teardownResult = {
+      ok: true,
+      rollback,
+      unreleased,
+      ...(bindTimeout ? { bindTimeout: true } : {}),
+    }
     this.health.clear()
     return this.teardownResult
   }

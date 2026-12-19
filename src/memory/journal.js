@@ -61,6 +61,16 @@ function digest(value) {
 }
 
 /**
+ * A journal entry may legally omit `revision` (older v2 payloads did), and a
+ * historical bug could have stored a non-integer there. Every arithmetic update
+ * therefore starts from a real integer: `NaN` must never reach the write path,
+ * where it would fail validation and make the whole journal unwritable.
+ */
+function revisionOf(value) {
+  return Number.isSafeInteger(value) ? value : 1
+}
+
+/**
  * Accept an externally held lease only when it is still the live owner of this
  * exact config/session lock. Anything else (released, replaced, another
  * session, another state directory, malformed) is treated as absent so the
@@ -112,7 +122,7 @@ function upsert(entries, item) {
     origin: previous.origin === 'user' ? 'user' : (item.origin ?? previous.origin),
     authority: previous.authority === 'user' ? 'user' : (item.authority ?? previous.authority),
     protected: previous.pinned === true ? true : item.protected,
-    revision: previous.revision + (changed ? 1 : 0),
+    revision: revisionOf(previous.revision) + (changed ? 1 : 0),
     updatedAt: changed ? new Date().toISOString() : previous.updatedAt,
   }
   return true
@@ -123,7 +133,7 @@ function archiveMissing(entries, kind, keep) {
     if (existing.kind === kind && existing.status === 'active' && !keep.has(existing.id)
       && existing.pinned !== true) {
       existing.status = 'archived'
-      existing.revision += 1
+      existing.revision = revisionOf(existing.revision) + 1
       existing.updatedAt = new Date().toISOString()
     }
   }
@@ -263,9 +273,27 @@ export function ingestJournal(previous, ctx, agent, limits = {}) {
   const maxArchived = limits.maxArchived ?? 2_000
   const session = agent.session
   const sessionSeq = Number(session.seq)
-  const cursor = Number.isSafeInteger(journal.cursor) && journal.cursor >= 0 && journal.cursor <= sessionSeq
+  const storedCursor = Number.isSafeInteger(journal.cursor) && journal.cursor >= 0
     ? journal.cursor
-    : 0
+    : null
+  // A cursor past the live log describes events that no longer exist (the log
+  // was truncated or replaced). Replaying from zero must rebuild todo snapshots
+  // as well: keeping todoSnapshotSeq would make every stored snapshot compare
+  // `<= applied` and leave todos frozen forever.
+  const cursorRolledBack = storedCursor !== null && storedCursor > sessionSeq
+  const cursor = storedCursor === null || cursorRolledBack ? 0 : storedCursor
+  if (cursorRolledBack) {
+    delete journal.todoSnapshotSeq
+    // Occurrence bookkeeping that pointed past the live log cannot describe any
+    // event this replay will observe; drop only that part so the replay
+    // re-establishes occurrence ranges from the snapshots it actually sees.
+    for (const existing of journal.entries) {
+      if (existing.kind !== 'todo') continue
+      if (Number.isSafeInteger(existing.lastSeenSeq) && existing.lastSeenSeq > sessionSeq) {
+        delete existing.lastSeenSeq
+      }
+    }
+  }
   const facts = collectSpanFacts(session, cursor, sessionSeq - 1, journal.pendingCalls)
   journal.pendingCalls = facts.pendingCalls
   journal.cursor = sessionSeq
@@ -296,9 +324,10 @@ export function ingestJournal(previous, ctx, agent, limits = {}) {
     if (op.op === 'resolve') {
       for (const existing of journal.entries) {
         if (existing.kind === 'error' && existing.status === 'active'
-          && existing.key === op.key && existing.pinned !== true) {
+          && (existing.key === op.key || (typeof op.legacyKey === 'string' && existing.key === op.legacyKey))
+          && existing.pinned !== true) {
           existing.status = 'archived'
-          existing.revision += 1
+          existing.revision = revisionOf(existing.revision) + 1
           existing.updatedAt = new Date().toISOString()
         }
       }

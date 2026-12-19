@@ -8,6 +8,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { applyFactOperation } from './facts.js'
@@ -320,12 +321,72 @@ export function migrateTombstoneV1(parsed, sessionId = 'session', options = {}) 
 }
 
 /**
+ * Peek a state file for a raw legacy payload (a plain object without any
+ * envelope marker). Undefined means "not a legacy payload" (or unreadable /
+ * unparsable): the shared reader then reports the real condition itself.
+ */
+function peekLegacyRawPayload(file) {
+  let text
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return undefined
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return parsed
+  if (parsed.format !== undefined || parsed.kind !== undefined || parsed.schemaVersion !== undefined) {
+    return undefined
+  }
+  return parsed
+}
+
+/**
  * Read and validate one journal document through the shared migration path.
  * The returned status distinguishes a missing file from an already canonical
- * or freshly migrated envelope.
+ * or freshly migrated envelope. With `adoptFallbackSession: false` an anonymous
+ * legacy payload is returned as an unmodified read-only preview (status
+ * `legacy`) instead of being rewritten under the caller-supplied id.
  */
 export function readJournalFile(file, sessionId = 'session', options = {}) {
   const expectedSessionId = options.allowMismatchedSession === true ? undefined : String(sessionId)
+  // A caller that only knows a filename digest (the operator listing) must not
+  // adopt that digest as the owner of an anonymous legacy payload: migration
+  // would write it into payload.sessionId and every later read by the real
+  // session id would fail as a permanent session-mismatch. Such a caller gets
+  // a read-only preview of the unchanged bytes instead; a legacy payload that
+  // names its own session id is still migrated normally, which is safe.
+  if (options.adoptFallbackSession === false) {
+    const legacy = peekLegacyRawPayload(file)
+    const anonymous = legacy !== undefined
+      && !(legacy !== null && typeof legacy === 'object'
+        && typeof legacy.sessionId === 'string' && legacy.sessionId.trim().length > 0)
+    if (anonymous) {
+      let preview
+      try {
+        preview = migrateJournalV1(legacy, String(sessionId), { expectedSessionId, file })
+      } catch (error) {
+        if (error instanceof StateStoreError) throw error
+        throw new StateStoreError(
+          'STATE_CORRUPT',
+          'migration-invalid',
+          `context-curator: legacy memory journal at ${path.basename(file)} cannot be read`,
+          { file, cause: error },
+        )
+      }
+      const payload = validateJournalPayload(preview.payload, file, expectedSessionId)
+      return {
+        status: 'legacy',
+        payload,
+        file,
+        sessionIdKnown: false,
+      }
+    }
+  }
   const result = readStateDocument(file, {
     kind: 'memory-journal',
     migrate: parsed => migrateJournalV1(parsed, String(sessionId), { expectedSessionId, file }),
@@ -417,6 +478,17 @@ export function writeJournal(config, session, journal) {
   payload.version = JOURNAL_VERSION
   if (payload.sessionId === undefined) payload.sessionId = sessionId
   if (!Number.isSafeInteger(payload.generation) || payload.generation < 0) payload.generation = 0
+  // A v2 payload may legally omit an entry revision (older writers did), and a
+  // historical arithmetic bug could have produced a non-integer before this
+  // write. Normalize here so one legacy entry can never make the whole journal
+  // fail validation and become permanently unreadable/unwritable.
+  if (Array.isArray(payload.entries)) {
+    for (const item of payload.entries) {
+      if (item !== null && typeof item === 'object' && !Number.isSafeInteger(item.revision)) {
+        item.revision = 1
+      }
+    }
+  }
   validateJournalPayload(payload, file, sessionId)
   writeStateDocument(file, payload, { kind: 'memory-journal' })
 }

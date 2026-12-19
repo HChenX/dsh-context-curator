@@ -13,8 +13,10 @@ import {
   renderRecall,
   refreshJournal,
   workingSet,
+  writeJournal,
 } from '../src/memory/journal.js'
 import { acquireSessionLease, isSessionLeaseHeld } from '../src/runtime/lease.js'
+import { makeStateEnvelope } from '../src/runtime/state-store.js'
 
 class FactsSession {
   constructor() {
@@ -222,7 +224,7 @@ test('a tool call and its result can be paired across two journal refreshes', as
   })
   const failed = await refreshJournal(ctx, { stateDir }, { session })
   assert.equal(failed.entries.find(item => item.kind === 'error').status, 'active')
-  assert.equal(failed.entries.find(item => item.kind === 'error').key, `read\u0000${args}`)
+  assert.match(failed.entries.find(item => item.kind === 'error').key, /^read\u0000[0-9a-f]{20}$/)
   assert.deepEqual(failed.pendingCalls, {})
   session.events.push(
     { seq: 2, type: 'tool/call', data: { callId: 'c2', name: 'read', arguments: args } },
@@ -455,4 +457,208 @@ test('a non-string host session id is normalized before it can be persisted', as
   // holds the numeric id never mistakes the stored journal for corrupt state.
   assert.equal(readJournal({ stateDir }, { id: 4242 }).sessionId, '4242')
   assert.equal(readJournal({ stateDir }, { id: '4242' }).entries.length, 1)
+})
+
+test('a v2 journal whose entries lack a revision is written back with safe integer revisions', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-revision-'))
+  const config = { stateDir }
+  const session = new FactsSession()
+  session.id = 'revision-legacy'
+  session.addUser('Always keep the no-revision directive.')
+  session.addTodoSnapshot([{ content: 'Finish the revision audit', status: 'pending' }], 'todo-1')
+  const args = JSON.stringify({ file_path: 'revision.js' })
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/call',
+    data: { callId: 'r1', name: 'read', arguments: args },
+  })
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/result',
+    data: { message: { toolCallId: 'r1', isError: true, content: [{ type: 'text', text: 'revision failure' }] } },
+  })
+  const first = await refreshJournal(ctx, config, { session })
+  assert.ok(first.entries.every(item => Number.isSafeInteger(item.revision)))
+
+  // A successful identical call later in the log resolves the earlier failure
+  // while the same replay replays the todo snapshot. The fixture is a legal v2
+  // payload (envelope + integrity) whose entries predate revision tracking.
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/call',
+    data: { callId: 'r2', name: 'read', arguments: args },
+  })
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/result',
+    data: { message: { toolCallId: 'r2', isError: false, content: [{ type: 'text', text: 'ok' }] } },
+  })
+  const payload = structuredClone(first)
+  payload.cursor = 0
+  // Replay the todo snapshot from the start as well, exactly as a journal that
+  // predates occurrence tracking would.
+  delete payload.todoSnapshotSeq
+  for (const item of payload.entries) delete item.revision
+  payload.entries.push({
+    id: 'T-stale-no-revision',
+    kind: 'todo',
+    text: '[open] stale todo without a revision',
+    status: 'active',
+    origin: 'tool',
+    authority: 'observed',
+    pinned: false,
+    protected: true,
+    sourceSeq: 0,
+    todoContent: 'stale todo without a revision',
+    occurrenceSeq: 0,
+    lastSeenSeq: 0,
+  })
+  const file = journalFile(config, { id: session.id })
+  writeFileSync(file, `${JSON.stringify(makeStateEnvelope('memory-journal', payload))}\n`, 'utf8')
+
+  const next = await refreshJournal(ctx, config, { session })
+  for (const item of next.entries) {
+    assert.ok(Number.isSafeInteger(item.revision), `${item.id} must be written with a safe integer revision`)
+  }
+  const archived = next.entries.find(item => item.id === 'T-stale-no-revision')
+  assert.equal(archived.status, 'archived')
+  assert.ok(Number.isSafeInteger(archived.revision))
+  const error = next.entries.find(item => item.kind === 'error')
+  assert.equal(error.status, 'archived')
+  assert.ok(Number.isSafeInteger(error.revision))
+  // The written document validates, so the session keeps refreshing instead of
+  // failing every checkpoint with STATE_CORRUPT.
+  assert.equal(readJournal(config, session).entries.every(item => Number.isSafeInteger(item.revision)), true)
+  assert.equal((await refreshJournal(ctx, config, { session })).cursor, session.seq)
+})
+
+test('oversized pending-call arguments are persisted as a bounded digest marker that still resolves exactly', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-pending-bounded-'))
+  const config = { stateDir }
+  const session = new FactsSession()
+  session.id = 'pending-bounded'
+  const hugeArgs = JSON.stringify({ file_path: 'huge.txt', content: 'x'.repeat(200_000) })
+  const otherArgs = JSON.stringify({ file_path: 'huge.txt', content: 'y'.repeat(200_000) })
+  session.events.push({
+    seq: 0,
+    type: 'tool/call',
+    data: { callId: 'big-1', name: 'write', arguments: hugeArgs },
+  })
+  const waiting = await refreshJournal(ctx, config, { session })
+  const marker = waiting.pendingCalls['big-1'].args
+  assert.equal(marker.__truncated, true)
+  assert.equal(Number.isSafeInteger(marker.bytes), true)
+  assert.ok(marker.bytes > 200_000)
+  assert.match(marker.digest, /^[0-9a-f]{20}$/)
+  const file = journalFile(config, { id: session.id })
+  assert.ok(readFileSync(file, 'utf8').length < 8_000, 'the journal must not grow with the argument payload')
+
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/result',
+    data: { message: { toolCallId: 'big-1', isError: true, content: [{ type: 'text', text: 'disk full' }] } },
+  })
+  const failed = await refreshJournal(ctx, config, { session })
+  assert.deepEqual(failed.pendingCalls, {})
+  const error = failed.entries.find(item => item.kind === 'error')
+  assert.ok(error)
+  assert.equal(error.key, `write\u0000${marker.digest}`)
+  // A truncated call cannot contribute a file fact it never really saw.
+  assert.equal(failed.entries.some(item => item.kind === 'file'), false)
+  assert.ok(readFileSync(file, 'utf8').length < 20_000)
+
+  // Different arguments never resolve that failure.
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/call',
+    data: { callId: 'big-2', name: 'write', arguments: otherArgs },
+  })
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/result',
+    data: { message: { toolCallId: 'big-2', isError: false, content: [{ type: 'text', text: 'ok' }] } },
+  })
+  const unrelated = await refreshJournal(ctx, config, { session })
+  assert.equal(unrelated.entries.find(item => item.id === error.id).status, 'active')
+
+  // The identical call still resolves it across a refresh boundary, because the
+  // persisted marker carries the digest of the original arguments.
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/call',
+    data: { callId: 'big-3', name: 'write', arguments: hugeArgs },
+  })
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/result',
+    data: { message: { toolCallId: 'big-3', isError: false, content: [{ type: 'text', text: 'ok' }] } },
+  })
+  const resolved = await refreshJournal(ctx, config, { session })
+  assert.equal(resolved.entries.find(item => item.id === error.id).status, 'archived')
+})
+
+test('a cursor past the end of the live log replays todo snapshots instead of freezing them', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-todo-cursor-rollback-'))
+  const config = { stateDir }
+  const session = new FactsSession()
+  session.id = 'todo-cursor-rollback'
+  const task = { content: 'Rebuild the todo after the log was replaced', status: 'pending' }
+  session.addTodoSnapshot([task], 'todo-1')
+  const first = await refreshJournal(ctx, config, { session })
+  assert.ok(first.entries.some(item => item.kind === 'todo'))
+
+  // The journal was recorded against a longer, since-replaced session log: the
+  // cursor and the todo watermark both point past the live events, and the todo
+  // record itself is gone with the replaced log.
+  const stale = structuredClone(first)
+  stale.cursor = session.seq + 100
+  stale.todoSnapshotSeq = session.seq + 50
+  stale.entries = stale.entries.filter(item => item.kind !== 'todo')
+  writeJournal(config, session, stale)
+
+  const replayed = await refreshJournal(ctx, config, { session })
+  assert.equal(replayed.cursor, session.seq)
+  const todos = replayed.entries.filter(item => item.kind === 'todo' && item.status === 'active')
+  assert.equal(todos.length, 1, 'the replayed snapshot must be ingested again')
+  assert.match(todos[0].text, /Rebuild the todo after the log was replaced/)
+  assert.equal(replayed.todoSnapshotSeq, 1)
+})
+
+test('an error recorded before digested keys still resolves when the same call succeeds', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-journal-legacy-key-'))
+  const config = { stateDir }
+  const session = new FactsSession()
+  session.id = 'legacy-error-key'
+  const args = JSON.stringify({ file_path: 'legacy-key.js' })
+  session.events.push({
+    seq: 0,
+    type: 'tool/call',
+    data: { callId: 'k1', name: 'read', arguments: args },
+  })
+  session.events.push({
+    seq: 1,
+    type: 'tool/result',
+    data: { message: { toolCallId: 'k1', isError: true, content: [{ type: 'text', text: 'legacy key failure' }] } },
+  })
+  const first = await refreshJournal(ctx, config, { session })
+  const error = first.entries.find(item => item.kind === 'error')
+
+  // A journal written before keys were digested stored the raw canonical
+  // arguments as the error key. Such an entry must still be resolvable.
+  const legacy = structuredClone(first)
+  legacy.entries.find(item => item.id === error.id).key = `read\u0000${JSON.stringify({ file_path: 'legacy-key.js' })}`
+  writeJournal(config, session, legacy)
+
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/call',
+    data: { callId: 'k2', name: 'read', arguments: args },
+  })
+  session.events.push({
+    seq: session.events.length,
+    type: 'tool/result',
+    data: { message: { toolCallId: 'k2', isError: false, content: [{ type: 'text', text: 'ok' }] } },
+  })
+  const resolved = await refreshJournal(ctx, config, { session })
+  assert.equal(resolved.entries.find(item => item.id === error.id).status, 'archived')
 })

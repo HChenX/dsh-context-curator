@@ -19,6 +19,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import * as nodeFs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 export const STATE_FORMAT = 'dsh-context-curator/state'
@@ -51,6 +52,13 @@ const DEFAULT_LOCK_MAX_WAIT_MS = 60_000
  */
 const DEFAULT_INVALID_LOCK_GRACE_MS = 1_000
 const INVALID_LOCK_MIN_ROUNDS = 3
+/**
+ * A contender record older than this cannot belong to a correct writer: the
+ * gate is held for milliseconds and every waiter gives up after a minute. It
+ * exists to break the one deadlock the PID check cannot see — a crashed writer
+ * whose PID was reused by an unrelated process looks alive forever.
+ */
+const DEFAULT_LOCK_STALE_MS = 30 * 60_000
 /**
  * Transient sharing/scanning errors from antivirus or the search indexer. A
  * short retry distinguishes them from a genuinely unreadable document.
@@ -317,6 +325,27 @@ export function writeDurableText(file, text, options = {}) {
 
 const LOCK_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
+let cachedHostname
+
+/** Cheap, non-spawning host marker: enough to tell "another machine" from "here". */
+function localHostname() {
+  if (cachedHostname === undefined) {
+    try {
+      cachedHostname = os.hostname()
+    } catch {
+      cachedHostname = ''
+    }
+  }
+  return cachedHostname
+}
+
+/**
+ * Tri-state liveness for a contender PID: true when the process exists, false
+ * when it provably does not, null when the probe could not answer. Only an
+ * explicit `false` may reclaim a lock record — an uninspectable probe must not
+ * turn a possibly live writer into a dead one, exactly as the lease layer
+ * treats unknown ownership.
+ */
 function processIsAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false
   if (pid === process.pid) return true
@@ -324,7 +353,9 @@ function processIsAlive(pid) {
     process.kill(pid, 0)
     return true
   } catch (error) {
-    return error?.code === 'EPERM'
+    if (error?.code === 'EPERM') return true
+    if (error?.code === 'ESRCH') return false
+    return null
   }
 }
 
@@ -416,6 +447,26 @@ function removeDeadContender(item, io, hooks, record) {
   try { io.rmSync(item.path, { force: true }) } catch { /* dead record may be removed later */ }
 }
 
+/**
+ * Isolate a contender record that outlived every possible legitimate hold. A
+ * crashed writer whose PID was reused by an unrelated process can never be
+ * reclaimed by the liveness check, which would make this document permanently
+ * unwritable; moving the record aside heals it. The displaced owner fails
+ * closed at its next `assertLockHeld`.
+ */
+function quarantineStaleLockRecord(item, io, hooks, record, ageMs) {
+  const target = `${item.path}.stale-${Date.now()}-${randomUUID().slice(0, 8)}.bak`
+  hooks?.beforeStaleContenderQuarantined?.({ path: item.path, token: item.token, target, record, ageMs })
+  try {
+    io.renameSync(item.path, target)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return true
+    return false
+  }
+  hooks?.afterStaleContenderQuarantined?.({ path: item.path, token: item.token, target, ageMs })
+  return true
+}
+
 /** Stable identity of an unparsable record: its exact bytes, or the read error. */
 function invalidRecordSignature(entry) {
   return entry.raw !== undefined ? `raw:${entry.raw}` : `code:${entry.code ?? 'unknown'}`
@@ -433,14 +484,19 @@ function invalidRecordSignature(entry) {
 function quarantineInvalidLockRecord(item, io, hooks, expectedSignature, entry) {
   let current
   let rereadFailed = false
+  let rereadError
   try {
     current = io.readFileSync(item.path, 'utf8')
   } catch (error) {
     if (error?.code === 'ENOENT') return true
     rereadFailed = true
+    rereadError = error
   }
   if (rereadFailed) {
-    if (expectedSignature !== `code:${entry.code ?? 'unknown'}`) return false
+    // Compare with the failure observed by *this* re-read, not by the original
+    // one: a record that now fails differently is being touched by its owner
+    // and must be left alone for another grace period.
+    if (expectedSignature !== `code:${rereadError?.code ?? 'unknown'}`) return false
   } else if (`raw:${current}` !== expectedSignature) {
     return false
   }
@@ -482,6 +538,9 @@ function acquireFileLock(file, io, hooks = {}, limits = {}) {
   const maxWaitMs = Number.isSafeInteger(limits.maxWaitMs) && limits.maxWaitMs > 0
     ? Math.max(limits.maxWaitMs, timeoutMs)
     : Math.max(DEFAULT_LOCK_MAX_WAIT_MS, timeoutMs)
+  const staleMs = Number.isSafeInteger(limits.staleMs) && limits.staleMs >= 0
+    ? limits.staleMs
+    : DEFAULT_LOCK_STALE_MS
   const quarantineRetryMs = 50
   try {
     ensureDirectory(file, io)
@@ -490,10 +549,17 @@ function acquireFileLock(file, io, hooks = {}, limits = {}) {
   }
   const token = randomUUID()
   const ownerPath = `${file}.lock.${token}`
-  const baseRecord = { pid: process.pid, token, createdAt: new Date().toISOString() }
+  const baseRecord = {
+    pid: process.pid,
+    hostname: localHostname(),
+    token,
+    createdAt: new Date().toISOString(),
+  }
   const deadlineStart = Date.now()
   // token -> stable observation of an unparsable record that blocks this write.
   const invalidTracking = new Map()
+  // token -> stable observation of a record that outlived any legitimate hold.
+  const staleTracking = new Map()
   // The wait is bounded by a stall clock: it restarts only while other writers
   // demonstrably change state, and the absolute cap above still bounds it.
   let lastProgressAt = deadlineStart
@@ -519,13 +585,16 @@ function acquireFileLock(file, io, hooks = {}, limits = {}) {
     for (;;) {
       hooks?.beforeContentionCheck?.({ file, path: ownerPath, token, ticket, waits })
       let blocked = false
+      const blockers = []
       const observedInvalid = new Set()
+      const observedTokens = new Set()
       const observed = []
       for (const item of listLockContenders(file, io)) {
         if (item.path === ownerPath) continue
         const entry = readLockRecord(item.path, io, item.token)
         if (entry.kind === 'missing') continue
         observed.push(`${item.token}:${entry.kind}:${entry.record?.ticket ?? ''}`)
+        observedTokens.add(item.token)
         if (entry.kind === 'released') {
           try { io.rmSync(item.path, { force: true }) } catch { /* released marker may be removed later */ }
           continue
@@ -557,21 +626,57 @@ function acquireFileLock(file, io, hooks = {}, limits = {}) {
           blocked = true
           continue
         }
-        if (!processIsAlive(entry.record.pid)) {
+        if (typeof entry.record.hostname === 'string' && entry.record.hostname.length > 0
+          && entry.record.hostname !== localHostname()) {
+          // Another machine shares this state directory: its PID means nothing
+          // here, so the record is never reclaimed automatically.
+          blocked = true
+          blockers.push(`${item.path} (another host: ${entry.record.hostname})`)
+          continue
+        }
+        const alive = processIsAlive(entry.record.pid)
+        if (alive === false) {
           removeDeadContender(item, io, hooks, entry.record)
           continue
         }
+        const createdAt = Date.parse(entry.record.createdAt)
+        const checkedAt = Date.now()
+        if (Number.isFinite(createdAt) && staleMs > 0 && checkedAt - createdAt >= staleMs) {
+          // The liveness probe cannot see a reused PID; age is the remaining
+          // evidence. A gate held for this long is not a live writer.
+          const prior = staleTracking.get(item.token)
+          const state = prior !== undefined && prior.path === item.path
+            ? prior
+            : { path: item.path, rounds: 0, lastAttemptAt: 0 }
+          state.rounds += 1
+          staleTracking.set(item.token, state)
+          if (state.rounds >= invalidMinRounds && checkedAt - state.lastAttemptAt >= quarantineRetryMs) {
+            state.lastAttemptAt = checkedAt
+            if (quarantineStaleLockRecord(item, io, hooks, entry.record, checkedAt - createdAt)) {
+              staleTracking.delete(item.token)
+              observedTokens.delete(item.token)
+              continue
+            }
+          }
+        }
+        // `null` means the liveness probe could not answer; such a record is
+        // treated exactly like a live blocker, never reclaimed.
         if (entry.kind === 'choosing') {
           blocked = true
+          blockers.push(`${item.path}${alive === null ? ' (liveness unknown)' : ''}`)
           continue
         }
         if (entry.record.ticket < ticket
           || (entry.record.ticket === ticket && entry.record.token < token)) {
           blocked = true
+          blockers.push(`${item.path}${alive === null ? ' (liveness unknown)' : ''}`)
         }
       }
       for (const tracked of [...invalidTracking.keys()]) {
         if (!observedInvalid.has(tracked)) invalidTracking.delete(tracked)
+      }
+      for (const tracked of [...staleTracking.keys()]) {
+        if (!observedTokens.has(tracked)) staleTracking.delete(tracked)
       }
       const contenderSignature = observed.sort().join('|')
       if (contenderSignature !== previousContenderSignature) {
@@ -602,7 +707,8 @@ function acquireFileLock(file, io, hooks = {}, limits = {}) {
           file,
           'STATE_BUSY',
           'lock-timeout',
-          `timed out after ${now - deadlineStart}ms without progress waiting for another writer to release the state lock`,
+          `timed out after ${now - deadlineStart}ms without progress waiting for another writer to release the state lock`
+            + (blockers.length === 0 ? '' : `; blocked by ${blockers.join(', ')}`),
         )
       }
       hooks?.beforeLockWait?.({ file, path: ownerPath, token, ticket, waits })
@@ -840,6 +946,7 @@ function lockLimitsOf(options = {}) {
     maxWaitMs: options.lockMaxWaitMs,
     invalidGraceMs: options.invalidLockGraceMs,
     invalidMinRounds: options.invalidLockMinRounds,
+    staleMs: options.lockStaleMs,
   }
 }
 
@@ -1027,6 +1134,18 @@ export function writeStateDocument(file, payload, options) {
       }
       // existing.parsed is a verified current-version same-kind envelope:
       // a normal atomic replacement of our own document.
+    }
+    // A caller-owned invariant about the *current* document (for example a
+    // payload version that lives inside the payload rather than the envelope)
+    // must be checked here: only now is the reading taken under the write lock
+    // that this publication holds, so no other writer can slip in between the
+    // check and the rename.
+    if (typeof options.assertReplaceable === 'function') {
+      options.assertReplaceable({
+        file,
+        existing: existing !== undefined && !existing.missing ? existing.parsed : undefined,
+        text: observedText,
+      })
     }
     writeDurableText(file, writtenText, {
       io,

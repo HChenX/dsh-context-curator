@@ -484,9 +484,59 @@ test('a repeated candidate keeps the generation stable and skips the journal wri
 
   const duplicate = await mutateJournal(config, session, { op: 'candidate', text: 'Maybe the legacy endpoint can be removed.' })
   assert.equal(duplicate.record.reason, 'duplicate candidate')
+  assert.equal(duplicate.record.persisted, false, 'a duplicate summary must not be reported as a stored audit record')
+  assert.equal(duplicate.record.id, null, 'a duplicate summary must not consume an audit id')
   assert.equal(duplicate.journal.generation, generation, 'a duplicate must not bump the generation')
+  assert.equal(duplicate.journal.audit.length, first.journal.audit.length)
   assert.equal(duplicate.journal.entries.filter(item => item.kind === 'candidate').length, 1)
   assert.equal(readFileSync(file, 'utf8'), bytes, 'a no-op candidate must not rewrite the journal')
+})
+
+test('a repeated forget or pin is a durable no-op with no persisted audit record', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-facts-noop-'))
+  const config = { stateDir }
+  const session = new FactsSession('facts-noop')
+  session.addUser('Always keep the no-op pin constraint.')
+  session.addUser('Always keep the no-op forget constraint.')
+  const journal = await refreshJournal(ctx, config, { session })
+  const file = journalFile(config, { id: session.id })
+  const pinTarget = journal.entries.find(item => item.text.includes('no-op pin'))
+  const forgetTarget = journal.entries.find(item => item.text.includes('no-op forget'))
+
+  const pinned = await mutateJournal(config, session, { op: 'pin', id: pinTarget.id })
+  const pinGeneration = pinned.journal.generation
+  const pinAudit = pinned.journal.audit.length
+  const pinBytes = readFileSync(file, 'utf8')
+  const pinAgain = await mutateJournal(config, session, { op: 'pin', id: pinTarget.id })
+  assert.equal(pinAgain.record.reason, 'already pinned')
+  assert.equal(pinAgain.record.persisted, false)
+  assert.equal(pinAgain.journal.generation, pinGeneration, 'a repeated pin must not bump the generation')
+  assert.equal(pinAgain.journal.audit.length, pinAudit)
+  assert.equal(readFileSync(file, 'utf8'), pinBytes, 'a repeated pin must not rewrite the journal')
+  const directPin = applyFactOperation(pinned.journal, { op: 'pin', id: pinTarget.id })
+  assert.equal(directPin.changed, false)
+  assert.equal(directPin.journal.generation, pinGeneration)
+
+  const unpinned = await mutateJournal(config, session, { op: 'unpin', id: pinTarget.id })
+  assert.equal(unpinned.journal.entries.find(item => item.id === pinTarget.id).pinned, false)
+  const unpinnedBytes = readFileSync(file, 'utf8')
+  const unpinAgain = await mutateJournal(config, session, { op: 'unpin', id: pinTarget.id })
+  assert.equal(unpinAgain.record.reason, 'already unpinned')
+  assert.equal(unpinAgain.journal.generation, unpinned.journal.generation)
+  assert.equal(readFileSync(file, 'utf8'), unpinnedBytes)
+
+  const forgotten = await mutateJournal(config, session, { op: 'forget', id: forgetTarget.id })
+  const forgetGeneration = forgotten.journal.generation
+  const forgetBytes = readFileSync(file, 'utf8')
+  const forgetAgain = await mutateJournal(config, session, { op: 'forget', id: forgetTarget.id })
+  assert.equal(forgetAgain.record.reason, 'already deleted')
+  assert.equal(forgetAgain.record.persisted, false)
+  assert.equal(forgetAgain.journal.generation, forgetGeneration, 'a repeated forget must not bump the generation')
+  assert.equal(readFileSync(file, 'utf8'), forgetBytes, 'a repeated forget must not rewrite the journal')
+  const directForget = applyFactOperation(forgotten.journal, { op: 'forget', id: forgetTarget.id })
+  assert.equal(directForget.changed, false)
+  assert.equal(directForget.journal.generation, forgetGeneration)
+  assert.equal(directForget.journal.audit.length, forgotten.journal.audit.length)
 })
 
 test('audit ids stay monotonic across the audit cap instead of being reused after trimming', () => {

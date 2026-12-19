@@ -46,15 +46,35 @@ function emptyStaging() {
   return { notes: [], consumed: 0 }
 }
 
+/**
+ * Hash one JSON-representable part of the key. Values the encoder cannot
+ * represent (a BigInt, a circular reference) throw instead of serializing;
+ * they are reported to the caller as "no stable identity" rather than letting a
+ * bare TypeError abort the whole checkpoint.
+ */
+function hashJson(hash, value) {
+  try {
+    hash.update(JSON.stringify(value) + '\u0000')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The staging cache key, or null when the input cannot be represented in the
+ * key at all. Callers must then treat the attempt as a cache miss (compute
+ * notes, skip the staging cache) instead of failing the checkpoint.
+ */
 export function stagingKey(input = {}) {
   const hash = createHash('sha256')
   hash.update(`curator-stage-v${VERSION}\u0000${ALGORITHM}\u0000`)
   hash.update(String(input.sessionId ?? '') + '\u0000')
-  hash.update(JSON.stringify(input.target ?? null) + '\u0000')
-  hash.update(JSON.stringify(input.messages ?? null) + '\u0000')
-  hash.update(JSON.stringify(input.tools ?? null) + '\u0000')
+  if (!hashJson(hash, input.target ?? null)) return null
+  if (!hashJson(hash, input.messages ?? null)) return null
+  if (!hashJson(hash, input.tools ?? null)) return null
   hash.update(String(input.instruction ?? '') + '\u0000')
-  hash.update(JSON.stringify(input.budgets ?? null) + '\u0000')
+  if (!hashJson(hash, input.budgets ?? null)) return null
   // Every additional input participates as well. In particular the caller
   // passes the summary model's context window and the derived input/output
   // allowances that decide how messages are split into batches: a retry on a
@@ -65,7 +85,7 @@ export function stagingKey(input = {}) {
     if (BASE_KEY_FIELDS.has(key) || input[key] === undefined) continue
     extra[key] = input[key]
   }
-  hash.update(JSON.stringify(extra))
+  if (!hashJson(hash, extra)) return null
   return hash.digest('hex')
 }
 

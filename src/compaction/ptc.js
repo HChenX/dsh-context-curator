@@ -25,6 +25,35 @@ import { READ_ONLY_TOOLS } from '../runtime/config.js'
 const MAX_FILE_LEDGER = 200
 const MAX_COMMANDS = 200
 const MAX_ERRORS = 100
+/**
+ * Paired dispatch facts kept in the returned ledger. A single program can
+ * dispatch thousands of sub-calls and the ledger is consumed as bounded
+ * evidence, so only the newest facts are returned; the rest survive as
+ * `callsTotal` instead of growing the result with the scan.
+ */
+const MAX_CALLS = 200
+/** One shared default for the first-seen file list and the working ledger. */
+const DEFAULT_MAX_FILES = 20
+/**
+ * Successful results are never evidence: only their length is a fact. A failed
+ * dispatch keeps the clipped diagnostic the error section renders.
+ */
+const MAX_ERROR_TEXT = 220
+
+/** Clamp an optional count option to a non-negative integer. */
+function countOf(value, fallback) {
+  const number = Number(value ?? fallback)
+  if (!Number.isFinite(number)) return fallback
+  return Math.max(0, Math.trunc(number))
+}
+
+/**
+ * Keep the newest `limit` items. `slice(-0)` is `slice(0)` and would return the
+ * whole list, so an exhausted budget is handled explicitly.
+ */
+function newestOf(items, limit) {
+  return limit === 0 ? [] : items.slice(-limit)
+}
 
 /** Concatenate the text blocks of a content list. */
 function textOf(content) {
@@ -93,6 +122,59 @@ function eventAt(session, seq) {
 }
 
 /**
+ * Pair PTC dispatch start/settle events in a seq range.
+ *
+ * Starts and settles are paired by `subCallId`; a start without a settle is
+ * still returned for the focus card (the call is in flight), but it is never
+ * considered read-only for clearing. Result text is retained only for a failed
+ * dispatch, so a long successful program cannot pin its output in memory.
+ *
+ * @param session - live session.
+ * @param first - inclusive first seq.
+ * @param last - inclusive last seq.
+ * @returns Map<subCallId, fact>, in first-seen order.
+ */
+function pairCalls(session, first, last) {
+  const calls = new Map()
+  for (let seq = first; seq <= last; seq += 1) {
+    const event = eventAt(session, seq)
+    if (event?.type !== 'tool/ptc-dispatch-start' && event?.type !== 'tool/ptc-dispatch') continue
+    const data = event.data
+    if (data === null || typeof data !== 'object') continue
+    const subCallId = typeof data.subCallId === 'string' ? data.subCallId : null
+    if (subCallId === null) continue
+    const current = calls.get(subCallId) ?? {
+      subCallId,
+      parentCallId: data.parentCallId,
+      rootCallId: data.rootCallId,
+      name: typeof data.name === 'string' ? data.name : 'tool',
+      args: argsOf(data.arguments),
+      seq: Number(event.seq),
+      settled: false,
+      isError: false,
+      text: '',
+      textLength: 0,
+    }
+    if (data.parentCallId !== undefined) current.parentCallId = data.parentCallId
+    if (data.rootCallId !== undefined) current.rootCallId = data.rootCallId
+    if (typeof data.name === 'string') current.name = data.name
+    if (argsOf(data.arguments) !== null) current.args = data.arguments
+    if (event.type === 'tool/ptc-dispatch') {
+      current.settled = true
+      current.settleSeq = Number(event.seq)
+      current.isError = data.isError === true
+      const text = textOf(data.content)
+      current.textLength = text.length
+      // A success is a fact without content; a failure keeps only the bounded
+      // diagnostic that renderPtcEvidence() reports.
+      current.text = current.isError ? clip(text, MAX_ERROR_TEXT) : ''
+    }
+    calls.set(subCallId, current)
+  }
+  return calls
+}
+
+/**
  * Scan PTC dispatch events in a seq range.
  *
  * Starts and settles are paired by `subCallId`; a start without a settle is
@@ -112,6 +194,9 @@ function eventAt(session, seq) {
  *   kept together.
  * @param options.predicate - optional `(call) => boolean` applied to the
  *   paired facts for callers that need a custom exact selection.
+ * @param options.maxFiles - item cap for `files` and `fileLedger`, defaults 20.
+ * @param options.maxCalls - retained `calls` entries, defaults 200; the newest
+ *   are kept and `callsTotal` still reports how many facts matched.
  * @returns bounded dispatch facts, ordered oldest to newest.
  */
 export function collectPtcFacts(session, options = {}) {
@@ -120,38 +205,7 @@ export function collectPtcFacts(session, options = {}) {
   const callIds = idSetOf(options.callIds)
   const seqs = seqSetOf(options.seqs)
   const predicate = typeof options.predicate === 'function' ? options.predicate : null
-  const calls = new Map()
-  for (let seq = first; seq <= last; seq += 1) {
-    const event = eventAt(session, seq)
-    if (event?.type !== 'tool/ptc-dispatch-start' && event?.type !== 'tool/ptc-dispatch') continue
-    const data = event.data
-    if (data === null || typeof data !== 'object') continue
-    const subCallId = typeof data.subCallId === 'string' ? data.subCallId : null
-    if (subCallId === null) continue
-    const current = calls.get(subCallId) ?? {
-      subCallId,
-      parentCallId: data.parentCallId,
-      rootCallId: data.rootCallId,
-      name: typeof data.name === 'string' ? data.name : 'tool',
-      args: argsOf(data.arguments),
-      seq: Number(event.seq),
-      settled: false,
-      isError: false,
-      text: '',
-    }
-    if (data.parentCallId !== undefined) current.parentCallId = data.parentCallId
-    if (data.rootCallId !== undefined) current.rootCallId = data.rootCallId
-    if (typeof data.name === 'string') current.name = data.name
-    if (argsOf(data.arguments) !== null) current.args = data.arguments
-    if (event.type === 'tool/ptc-dispatch') {
-      current.settled = true
-      current.settleSeq = Number(event.seq)
-      current.isError = data.isError === true
-      current.text = textOf(data.content)
-    }
-    calls.set(subCallId, current)
-  }
-
+  const calls = pairCalls(session, first, last)
   let ordered = [...calls.values()].sort((left, right) => left.seq - right.seq)
   if (callIds !== null) {
     ordered = ordered.filter(call => (
@@ -216,10 +270,12 @@ export function collectPtcFacts(session, options = {}) {
     }
   }
 
+  const maxFiles = countOf(options.maxFiles, DEFAULT_MAX_FILES)
   return {
-    calls: ordered,
-    files: files.slice(0, Number(options.maxFiles ?? 20)),
-    fileLedger: [...fileLedger.values()].slice(-Number(options.maxFiles ?? 40)),
+    calls: newestOf(ordered, countOf(options.maxCalls, MAX_CALLS)),
+    callsTotal: ordered.length,
+    files: files.slice(0, maxFiles),
+    fileLedger: newestOf([...fileLedger.values()], maxFiles),
     commands: [...new Set(commands)].slice(-20),
     errors: errors.slice(-10),
     todos,
@@ -235,7 +291,7 @@ export function collectPtcFacts(session, options = {}) {
  *   - there is at least one nested call (a pure computation is not clearable).
  *
  * @param session - live session.
- * @returns Map<parentCallId, { code: string|null, readOnly: boolean, subCalls: object[] }>.
+ * @returns Map<parentCallId, { code: string|null, readOnly: boolean, subCallCount: number }>.
  */
 export function collectPtcRuns(session) {
   const runCalls = new Map()
@@ -248,25 +304,29 @@ export function collectPtcRuns(session) {
       callId: event.data.callId,
       code: typeof args?.code === 'string' ? args.code : null,
       seq: Number(event.seq),
-      subCalls: [],
+      subCallCount: 0,
+      allSettled: true,
+      allReadOnly: true,
     })
   }
   if (runCalls.size === 0) return runCalls
 
-  for (const fact of collectPtcFacts(session).calls) {
+  // Clearing eligibility must see every nested call, so this reads the raw
+  // pairing instead of the bounded `calls` ledger. Only per-run aggregates are
+  // kept, so a program that dispatched thousands of sub-calls still costs O(1)
+  // memory per run.
+  const allowed = new Set(READ_ONLY_TOOLS)
+  for (const fact of pairCalls(session, 0, Number(session?.seq ?? 0) - 1).values()) {
     const parent = typeof fact.parentCallId === 'string' ? fact.parentCallId : undefined
     const entry = parent === undefined ? undefined : runCalls.get(parent)
     if (entry === undefined) continue
-    entry.subCalls.push(fact)
+    entry.subCallCount += 1
+    if (fact.settled !== true) entry.allSettled = false
+    if (fact.isError === true || !allowed.has(fact.name)) entry.allReadOnly = false
   }
 
-  const allowed = new Set(READ_ONLY_TOOLS)
   for (const entry of runCalls.values()) {
-    const settled = entry.subCalls.length > 0
-      && entry.subCalls.every(call => call.settled)
-    const readOnly = settled
-      && entry.subCalls.every(call => !call.isError && allowed.has(call.name))
-    entry.readOnly = readOnly
+    entry.readOnly = entry.subCallCount > 0 && entry.allSettled && entry.allReadOnly
   }
   return runCalls
 }

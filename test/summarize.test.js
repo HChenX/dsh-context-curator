@@ -1,13 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { resolveConfig } from '../src/runtime/config.js'
 import { summarizeCurator } from '../src/compaction/summarize.js'
 import { extractLedgerFromMessages } from '../src/memory/memory.js'
-import { readOmission } from '../src/compaction/omissions.js'
+import { readOmission, saveOmission } from '../src/compaction/omissions.js'
 import { registerRecallTool } from '../src/memory/recall-tool.js'
 import {
   loadStagingNotes,
@@ -1589,4 +1589,212 @@ test('omissions without room for a manifest fail explicitly instead of committin
   }, { session, options: {} }, undefined, {
     summaryTokens: 512, memoryTokens: 0, evidenceTokens: 0, target: 2_000,
   }), error => error.code === 'SUMMARY_OMISSION_MANIFEST_UNFIT')
+})
+
+test('a resumed run recovers the omission pointers a clipped merged note could not keep', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-pointer-recovery-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const messages = Array.from({ length: 20 }, (_, index) => ({
+    role: 'user',
+    content: [{ type: 'text', text: `Section ${index}: ${'detail '.repeat(100)}` }],
+  }))
+  const messageSeqs = messages.map((_, index) => index + 1)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const budgets = { summaryTokens: 5_000, memoryTokens: 0, evidenceTokens: 0, target: 4_000 }
+  const instructionOf = call => call.messages.at(-1)?.content?.[0]?.text ?? ''
+
+  // First attempt: every batch is summarized, then the checkpoint fails. The
+  // staged notes stay cached, which is what a resumed run reuses.
+  const firstCalls = []
+  const firstCtx = ctxWithScript(options => {
+    const instruction = instructionOf(options)
+    if (/Condense part \d+ of \d+/.test(instruction)) return 'short staged note'
+    if (/Merge these partial notes/.test(instruction)) return 'short merged note'
+    return new Error('route unavailable')
+  }, firstCalls, 3_000)
+  await assert.rejects(
+    summarizeCurator(firstCtx, config, { messages, messageSeqs }, { session, options: {} }, undefined, budgets),
+    /route unavailable/,
+  )
+
+  const stagingDir = path.join(root, 'staging')
+  const [stagingFile] = readdirSync(stagingDir).filter(entry => entry.endsWith('.json'))
+  const stagingPath = path.join(stagingDir, stagingFile)
+  const cachedPayload = JSON.parse(readFileSync(stagingPath, 'utf8')).payload
+  const stageKeyValue = cachedPayload.key
+  assert.ok(stageKeyValue)
+
+  // Twelve records from an earlier reduction round...
+  const markerIds = []
+  for (let index = 0; index < 12; index += 1) {
+    markerIds.push(saveOmission(config, session.id, {
+      kind: 'derived-note-clipped',
+      stageKey: stageKeyValue,
+      sourceSeq: index + 1,
+      sourceSeqs: [index + 1],
+      target: { provider: 'routed', model: 'main' },
+      reason: 'staged-reduction-budget',
+      originalText: `derived note ${index}`,
+      originalTokens: 120,
+      retainedTokens: 30,
+    }).id)
+  }
+  // ...merged by one round whose note keeps every marker, then clipped: the
+  // retained pointer line only lists the first eight of them.
+  const mergedNote = `merged derived note\n${markerIds.map(id => `recallId=${id}`).join(' ')}\n`
+    + 'cumulative detail '.repeat(40)
+  const clippedId = saveOmission(config, session.id, {
+    kind: 'derived-note-clipped',
+    stageKey: stageKeyValue,
+    sourceSeq: null,
+    sourceSeqs: Array.from({ length: 12 }, (_, index) => index + 1),
+    target: { provider: 'routed', model: 'main' },
+    reason: 'staged-reduction-budget',
+    originalText: mergedNote,
+    originalTokens: 200,
+    retainedTokens: 60,
+  }).id
+  const boundedNote = 'clipped derived head\n'
+    + `[derived note clipped; recallId=${clippedId}]\n`
+    + `[retained omission pointers (first 8 of 12): ${markerIds.slice(0, 8).map(id => `recallId=${id}`).join(' ')}]`
+  assert.equal(boundedNote.includes(markerIds[11]), false, 'the bounded note lost the later markers')
+  writeStateDocument(stagingPath, {
+    ...cachedPayload,
+    notes: [boundedNote],
+    sources: [[...messageSeqs]],
+  }, { kind: 'staging-notes' })
+
+  const retryCalls = []
+  const retryCtx = ctxWithScript(options => {
+    const instruction = instructionOf(options)
+    if (/Condense part \d+ of \d+/.test(instruction)) return 'the resumed run must reuse the cache'
+    if (/Merge these partial notes/.test(instruction)) return 'short merged note'
+    return 'short consolidated checkpoint'
+  }, retryCalls, 3_000)
+  const result = await summarizeCurator(retryCtx, config, { messages, messageSeqs }, { session, options: {} }, undefined, budgets)
+  assert.equal(result.meta.usedHierarchy, true)
+  assert.equal(retryCalls.filter(call => /Condense part \d+ of \d+/.test(instructionOf(call))).length, 0,
+    'a resumed run must not re-summarize consumed batches')
+  assert.match(result.summary.map(block => block.text).join('\n'), /short consolidated checkpoint/)
+  const committed = new Set(result.meta.omissions.map(item => item.id))
+  for (const id of markerIds) {
+    assert.ok(committed.has(id), `the resumed call must recover omission ${id} from the clipped original`)
+  }
+  assert.ok(committed.has(clippedId))
+
+  // The invariant is about the visible manifest, not only about meta: every
+  // recovered record must stay reachable from the committed checkpoint.
+  let definition
+  const recallCtx = {
+    tokenMeter: retryCtx.tokenMeter,
+    tools: { register(value) { definition = value; return () => {} } },
+  }
+  registerRecallTool(recallCtx, () => config)
+  const collectIds = text => [...text.matchAll(/- omissionId=(o-[a-f0-9]{20})/g)].map(match => match[1])
+  const nextLink = text => [...text.matchAll(/\[next manifest page: context_recall omissionId=(o-[a-f0-9]{20})\]/g)].at(-1)?.[1]
+  const visible = result.summary.map(block => block.text).join('\n')
+  const listed = new Set(collectIds(visible))
+  let next = nextLink(visible)
+  let pagesRead = 1
+  while (next !== undefined) {
+    const reply = await definition.execute({ omissionId: next }, { agent: { session } })
+    pagesRead += 1
+    assert.ok(pagesRead <= 100, 'following manifest pages must terminate')
+    for (const id of collectIds(reply.text)) listed.add(id)
+    next = nextLink(reply.text)
+  }
+  for (const id of markerIds) {
+    assert.ok(listed.has(id), `omission ${id} must stay recallable from the committed manifest`)
+  }
+})
+
+test('an extreme tight budget keeps a tool call and its result in one staged piece', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-tight-pair-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const calls = []
+  const instructionOf = call => call.messages.at(-1)?.content?.[0]?.text ?? ''
+  const ctx = ctxWithScript(options => {
+    const instruction = instructionOf(options)
+    if (/Condense part \d+ of \d+/.test(instruction)) return 'short staged note'
+    if (/Merge these partial notes/.test(instruction)) return 'short merged note'
+    return 'short consolidated checkpoint'
+  }, calls, 1_200)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const callId = 'call_single_pair_01'
+  const assistant = { role: 'assistant', id: 'msg-single-pair' }
+  for (let index = 0; index < 16; index += 1) {
+    assistant[`field_${index}`] = `FIELD_${index}_${'v'.repeat(140)}`
+  }
+  const parameters = {}
+  for (let index = 0; index < 20; index += 1) {
+    parameters[`param_${index}`] = `PARAMETER_${index}_${'p'.repeat(300)}`
+  }
+  const assistantContent = [{
+    type: 'tool-call',
+    id: callId,
+    name: 'write',
+    arguments: JSON.stringify(parameters),
+  }]
+  for (let index = 0; index < 16; index += 1) {
+    assistantContent[0][`blocker_${index}`] = `BLOCKER_${index}_${'b'.repeat(140)}`
+  }
+  for (let index = 0; index < 14; index += 1) {
+    assistantContent.push({ type: 'text', text: `BLOCK_${index}_HEAD ${'block detail '.repeat(400)}BLOCK_${index}_TAIL` })
+  }
+  const resultContent = []
+  for (let index = 0; index < 20; index += 1) {
+    resultContent.push({ type: 'text', text: `RESULT_${index}_HEAD ${'result detail '.repeat(400)}RESULT_${index}_TAIL` })
+  }
+  const messages = [
+    { ...assistant, content: assistantContent },
+    { role: 'tool', toolCallId: callId, content: resultContent },
+  ]
+  const result = await summarizeCurator(ctx, config, {
+    messages,
+    messageSeqs: [11, 12],
+  }, { session, options: {} }, undefined, {
+    summaryTokens: 150, memoryTokens: 0, evidenceTokens: 0, target: 1_000,
+  })
+  assert.equal(result.meta.usedHierarchy, true)
+  const clip = result.meta.omissions.find(item => item.kind === 'source-messages-clipped')
+  assert.ok(clip, 'the unit must be clipped to reach the tight-budget split')
+  assert.deepEqual(clip.sourceSeqs, [11, 12])
+  const chunkCalls = calls.filter(call => /Condense part \d+ of \d+/.test(instructionOf(call)))
+  assert.equal(chunkCalls.length, 1, 'one tight piece per call/result pair, not one request per block')
+  const stagingDir = path.join(root, 'staging')
+  const [stagingFile] = readdirSync(stagingDir).filter(entry => entry.endsWith('.json'))
+  const payload = JSON.parse(readFileSync(path.join(stagingDir, stagingFile), 'utf8')).payload
+  assert.deepEqual(payload.sources, [[11, 12]], 'the call and its result share one staged batch')
+})
+
+test('a transcript the JSON encoder cannot represent skips the staging cache instead of failing', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-unserializable-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const calls = []
+  const instructionOf = call => call.messages.at(-1)?.content?.[0]?.text ?? ''
+  const ctx = ctxWithScript(options => {
+    const instruction = instructionOf(options)
+    if (/Condense part \d+ of \d+/.test(instruction)) return 'short staged note'
+    if (/Merge these partial notes/.test(instruction)) return 'short merged note'
+    return 'short consolidated checkpoint'
+  }, calls, 3_000)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const messages = Array.from({ length: 20 }, (_, index) => ({
+    role: 'user',
+    content: [{ type: 'text', text: `Section ${index}: ${'important detail '.repeat(20)}` }],
+    ...(index === 3 ? { retainedHandle: 42n } : {}),
+  }))
+  const result = await summarizeCurator(ctx, config, {
+    messages,
+    messageSeqs: messages.map((_, index) => index + 1),
+  }, { session, options: {} })
+  assert.equal(result.meta.usedHierarchy, true)
+  assert.equal(result.meta.stageKey, null, 'an unrepresentable transcript has no staging identity')
+  assert.match(result.summary.map(block => block.text).join('\n'), /short consolidated checkpoint/)
+  assert.ok(calls.length >= 2)
+  assert.equal(existsSync(path.join(root, 'staging')), false, 'the staging cache is skipped, not written')
+  assert.deepEqual(result.meta.omissions, [])
 })

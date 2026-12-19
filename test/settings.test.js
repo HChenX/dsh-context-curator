@@ -141,3 +141,34 @@ test('Host settings reject mistyped, nested-only and unknown fields instead of s
   assert.equal(accepted.value.stateDir.get(), 'relative-state')
   assert.equal(accepted.value.summaryLanguage.get(), 'zh')
 })
+
+test('an explicit null is rejected for every flat setting instead of being reset to its default', () => {
+  const cases = [
+    ['triggerPercent', /triggerPercent must be an integer in 1\.\.100, got null/],
+    ['targetPercent', /targetPercent must be an integer in 1\.\.100, got null/],
+    ['retainPercent', /retainPercent must be an integer in 1\.\.100, got null/],
+    ['minShadowPercent', /minShadowPercent must be an integer in 1\.\.100, got null/],
+    ['clearEnabled', /clearEnabled must be a boolean/],
+    ['memoryEnabled', /memoryEnabled must be a boolean/],
+    ['focusEnabled', /focusEnabled must be a boolean/],
+    ['summaryLanguage', /summaryLanguage must be auto, zh or en/],
+    ['stateDir', /stateDir must be a string/],
+    ['modelPolicies', /modelPolicies must be an array/],
+  ]
+  for (const [key, pattern] of cases) {
+    assert.throws(() => Config({ [key]: null }), pattern, `${key}: Config() must reject an explicit null`)
+    const result = Config['~standard'].validate({ [key]: null })
+    assert.equal('issues' in result, true, `${key}: host validation must report an issue instead of defaulting`)
+    assert.match(result.issues[0].message, pattern)
+    // resolveConfig/mergeSettings reject the same input; the schema guard must
+    // never be more permissive than the runtime validator.
+    assert.throws(() => mergeSettings(DEFAULTS, { [key]: null }), /must be|must not/i,
+      `${key}: mergeSettings agrees that null is invalid`)
+  }
+  // Only an explicit null is an error: an unset field still uses its default.
+  const empty = Config['~standard'].validate({})
+  assert.equal('issues' in empty, false)
+  assert.equal(Config.simplify(Config({ triggerPercent: undefined }))?.triggerPercent, undefined)
+  assert.equal(Config({}).triggerPercent.get(), DEFAULTS.triggerPercent)
+  assert.equal(Config({ triggerPercent: undefined }).triggerPercent.get(), DEFAULTS.triggerPercent)
+})

@@ -22,7 +22,6 @@ export const FOCUS_OPTIONS = Object.freeze({
   includeRecentFiles: true,
   includeLastInstruction: true,
   includeResume: true,
-  includePtcDispatch: true,
 })
 
 /** Weak per-session projections: no ended session is retained by the plugin. */

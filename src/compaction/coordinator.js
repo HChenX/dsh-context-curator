@@ -33,6 +33,12 @@ const DEFAULT_TRANSACTION_STORE = Object.freeze({
   begin: beginTransaction,
   update: updateTransaction,
 })
+// A lease release is cleanup, never the task's result. Mirror the lease
+// module's contract: a bounded number of attempts, with the retry carrying a
+// shorter gate wait so a contended gate cannot keep a finished compaction open.
+const LEASE_RELEASE_ATTEMPTS = 2
+const LEASE_RELEASE_RETRY_GATE_WAIT_MS = 1_000
+const LEASE_RELEASE_RETRY_DELAY_MS = 25
 
 const CHECKPOINT_PREAMBLE =
   'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. '
@@ -107,11 +113,95 @@ export async function confirmFlush(flush, timeoutMs = DEFAULT_FLUSH_TIMEOUT_MS) 
   }
 }
 
+/**
+ * Wrap a secondary flush failure so it never erases the failure that caused
+ * the rollback. The flush failure stays the top-level error (it owns the
+ * durability meaning and its code), the original failure is attached through
+ * the cause chain and both texts remain in the message.
+ */
+function secondaryFlushFailure(original, flushError) {
+  const originalText = errorText(original)
+  if (flushError === null || (typeof flushError !== 'object' && typeof flushError !== 'function')) {
+    return new Error(
+      `context-curator: the session durability barrier failed after: ${originalText}; `
+      + `the flush itself failed with: ${String(flushError)}`,
+      { cause: original },
+    )
+  }
+  if (flushError.cause === undefined) {
+    try {
+      flushError.cause = original
+    } catch {
+      // A frozen flush error keeps its own shape; the message below still
+      // names the original failure.
+    }
+  } else {
+    try {
+      if (flushError.originalFailure === undefined) flushError.originalFailure = original
+    } catch {
+      // Same as above: diagnostics never replace the durability failure.
+    }
+  }
+  try {
+    const flushText = flushError instanceof Error ? flushError.message : String(flushError)
+    if (!flushText.includes(originalText)) {
+      flushError.message = `${flushText}; original failure: ${originalText}`
+    }
+  } catch {
+    // A read-only error keeps its message; the cause chain still carries both.
+  }
+  return flushError
+}
+
+function sleep(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds))
+}
+
+/**
+ * Release the lease one task took, without ever letting cleanup replace or
+ * mask the task outcome. A final failure is reported to the serializer owner
+ * and returned so the caller can attach it as a diagnostic.
+ */
+async function releaseTaskLease(lease, session, options) {
+  if (lease === null || lease === undefined) return null
+  let failure = null
+  for (let attempt = 0; attempt < LEASE_RELEASE_ATTEMPTS; attempt += 1) {
+    try {
+      await lease.release?.(attempt === 0 ? {} : { gateWaitMs: LEASE_RELEASE_RETRY_GATE_WAIT_MS })
+      return null
+    } catch (error) {
+      failure = error
+      // A handle that reports itself released is done, whatever the rejection.
+      if (lease.released === true) return null
+      if (attempt === LEASE_RELEASE_ATTEMPTS - 1) break
+      await sleep(LEASE_RELEASE_RETRY_DELAY_MS)
+    }
+  }
+  try {
+    options?.onReleaseError?.(session, failure, lease)
+  } catch {
+    // Reporting a cleanup failure must never change the task's outcome.
+  }
+  return failure
+}
+
+function attachLeaseReleaseFailure(target, failure) {
+  if (failure === null || failure === undefined) return target
+  if (target === null || (typeof target !== 'object' && typeof target !== 'function')) return target
+  try {
+    target.leaseReleaseError = failure
+  } catch {
+    // A frozen value/error keeps its identity; the failure was reported.
+  }
+  return target
+}
+
 /** Run one task at a time per session, including across automatic and manual entry points. */
 export class SessionSerializer {
-  constructor(acquire) {
+  constructor(acquire, options = {}) {
     this.queues = new WeakMap()
     this.acquire = typeof acquire === 'function' ? acquire : null
+    this.options = options ?? {}
   }
 
   run(session, task) {
@@ -119,20 +209,20 @@ export class SessionSerializer {
     const next = previous.catch(() => {}).then(async () => {
       const lease = this.acquire === null ? null : await this.acquire(session)
       let failed = false
+      let value
+      let taskError
       try {
-        return await task()
+        value = await task()
       } catch (error) {
         failed = true
-        throw error
-      } finally {
-        try {
-          await lease?.release?.()
-        } catch (error) {
-          // A cleanup failure on an otherwise successful task must not be
-          // hidden. When the task itself failed, preserve its original cause.
-          if (!failed) throw error
-        }
+        taskError = error
       }
+      // The lease contract is explicit: releasing is cleanup and its failure
+      // never replaces the value or error the task produced. It is retried a
+      // bounded number of times and finally attached as diagnostics.
+      const releaseFailure = await releaseTaskLease(lease, session, this.options)
+      if (!failed) return attachLeaseReleaseFailure(value, releaseFailure)
+      throw attachLeaseReleaseFailure(taskError, releaseFailure)
     })
     this.queues.set(session, next)
     return next
@@ -930,11 +1020,15 @@ export async function recoverSavedTransaction(options) {
     throw recoveryRequired(`transaction state ${JSON.stringify(txn.state)} is not recoverable automatically`)
   }
   // DSH closes an interrupted turn with a synthetic turn/end when it reopens a
-  // crashed log. A pending automatic summary that never reached the log can no
-  // longer be committed inside its original turn; close the orphaned start and
-  // leave a retryable failure instead of wedging every later compaction.
+  // crashed log. A pending automatic checkpoint that can no longer be completed
+  // inside its original turn is downgraded to a retryable failure instead of
+  // wedging every later compaction. `compactRangeDurable` writes summary,
+  // replacement and closing marker as one append batch, so a crash can leave
+  // the legal prefix "summary landed, replacement missing"; that prefix is
+  // validated against the sidecar (or left for an operator) and closed with an
+  // error marker, because the surface was never replaced.
   if (txn.kind === 'automatic' && !log.duplicate && log.start !== undefined
-    && log.summary === undefined && log.replacement === undefined) {
+    && log.replacement === undefined) {
     const entry = inspectEntryState(session)
     const turn = log.start.data?.turn
     const stale = typeof turn === 'number'
@@ -942,15 +1036,31 @@ export async function recoverSavedTransaction(options) {
         || (entry.latestSeed !== undefined && entry.latestSeed > log.start.seq))
     if (stale) {
       validateStartAgainstSidecar(log, txn)
-      if (log.end !== undefined && log.end.data?.error === undefined) {
-        throw recoveryRequired('a successful compaction end exists without its replacement event')
-      }
       const lifecycle = {
         compactionId: txn.txnId,
         ...(log.start.data?.sourceCommandId === undefined
           ? {}
           : { sourceCommandId: log.start.data.sourceCommandId }),
         turn: turn ?? null,
+      }
+      // A summary that landed without its replacement may only be closed when
+      // it is byte-for-byte the validated summary this transaction froze. Any
+      // other summary is contradictory evidence that needs an operator.
+      if (log.summary !== undefined) {
+        if (txn.summaryResult === undefined) {
+          throw recoveryRequired('the residual summary event has no persisted summary result to validate it')
+        }
+        validateSummaryResult(txn.summaryResult)
+        const summaryPreconditions = validateSidecarPreconditions(session, txn)
+        const expectedSummary = summaryPayload(
+          session, txn.txnId, lifecycle, txn.summaryResult, summaryPreconditions, summaryPreconditions,
+        )
+        if (!isDeepStrictEqual(log.summary.data, expectedSummary)) {
+          throw recoveryRequired('the residual summary event contradicts the persisted summary sidecar')
+        }
+      }
+      if (log.end !== undefined && log.end.data?.error === undefined) {
+        throw recoveryRequired('a successful compaction end exists without its replacement event')
       }
       if (log.end === undefined) {
         session.append('compaction/end', {
@@ -962,7 +1072,12 @@ export async function recoverSavedTransaction(options) {
       // flush allows the sidecar to become terminal and retryable.
       await confirmFlush(flush, flushTimeoutMs)
       const closedLog = inspectLogTransaction(session, txn.txnId)
-      if (closedLog.duplicate || closedLog.summary !== undefined || closedLog.replacement !== undefined
+      // The replacement must still be absent. A summary may only survive when
+      // it is exactly the validated summary that was already in the log.
+      const summaryMatches = log.summary === undefined
+        ? closedLog.summary === undefined
+        : closedLog.summary !== undefined && isDeepStrictEqual(closedLog.summary.data, log.summary.data)
+      if (closedLog.duplicate || !summaryMatches || closedLog.replacement !== undefined
         || closedLog.end === undefined || closedLog.end.data?.error === undefined) {
         throw recoveryRequired('the stale automatic transaction could not be closed cleanly for retry')
       }
@@ -975,6 +1090,18 @@ export async function recoverSavedTransaction(options) {
           failedAt: new Date().toISOString(),
           closeFlushedAt: new Date().toISOString(),
           recoveredAt: new Date().toISOString(),
+          // A validated summary may legally stay in the append-only log because
+          // the surface was never replaced. Record that decision so a later
+          // prepareSession can tell this downgrade apart from contradictory
+          // summary/replacement evidence in a failed transaction.
+          ...(closedLog.summary === undefined
+            ? {}
+            : {
+              residualSummary: {
+                kind: 'uncommitted',
+                summarySeq: Number(closedLog.summary.seq),
+              },
+            }),
         }, { allowUnpublishedRollback: true })
         pruneWarnings = collectPruneWarnings(config, txn.sessionId)
       }
@@ -1457,7 +1584,7 @@ export async function compactRangeDurable(options) {
           await confirmFlush(flush, flushTimeoutMs)
           hostFlushed = true
         } catch (flushError) {
-          throw flushError
+          throw secondaryFlushFailure(error, flushError)
         }
       }
       throw error
@@ -1562,7 +1689,7 @@ export async function compactRangeDurable(options) {
               await confirmFlush(flush, flushTimeoutMs)
               hostFlushed = true
             } catch (flushError) {
-              throw flushError
+              throw secondaryFlushFailure(error, flushError)
             }
           }
           try {

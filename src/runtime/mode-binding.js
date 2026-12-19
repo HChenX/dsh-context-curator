@@ -565,7 +565,14 @@ export function planLoadedPresets(loader, baselines = new Map()) {
 export async function disarmLoadedPresets(loader, report = () => {}, options = {}) {
   const result = { bindings: new Map(), disarmed: [], skipped: [], failed: [], uninspectable: false }
   if (loader === undefined || loader === null || typeof loader.update !== 'function'
-    || !isRecord(loader.store)) return result
+    || !isRecord(loader.store)) {
+    // A loader without the shape needed to enumerate is indistinguishable from
+    // one that failed to enumerate: neither can prove fail-closed. Reporting it
+    // keeps callers from reading the empty result as "nothing to disarm".
+    result.uninspectable = true
+    report('mode-disarm-failed', { reason: 'loader-unavailable' })
+    return result
+  }
   const existing = options.bindings instanceof Map ? options.bindings : new Map()
   const skip = options.skip instanceof Set ? options.skip : new Set(options.skip ?? [])
   let entries
@@ -817,9 +824,13 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
       })
       continue
     }
-    const before = options.snapshot === undefined ? undefined : options.snapshot(plan)
+    // The snapshot hook runs inside the all-or-nothing region: earlier plans in
+    // this pass may already be written, so a throwing hook must still converge
+    // through the rollback path below instead of escaping with nothing reported.
+    let before
     let updateAttempted = false
     try {
+      before = options.snapshot === undefined ? undefined : options.snapshot(plan)
       const live = findEntry(loader, plan.entryId)?.options?.config
       if (fingerprint(live) !== plan.liveDigest) {
         const conflict = new Error(
@@ -845,7 +856,12 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         // entry during that window must remain visible as dirtiness/conflict.
         options.onUpdateEnd?.(plan.entryId)
         ownUpdateActive = false
-        if (options.verify !== undefined) await options.verify(plan, before)
+        if (options.verify !== undefined) {
+          await withHostDeadline(() => options.verify(plan, before), {
+            operation: 'options.verify',
+            timeoutMs: options.hostTimeoutMs,
+          })
+        }
         const verifiedEntry = findEntry(loader, plan.entryId)
         if (fingerprint(verifiedEntry?.options?.config) !== plan.appliedDigest) {
           const conflict = new Error(
@@ -906,6 +922,11 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
       }
       const leftovers = new Map()
       for (const id of [...rollback.failed, ...rollback.skipped]) {
+        // Only a declaration this call actually wrote is ownership. A preflight
+        // original that was skipped or whose disarm failed still holds its
+        // original content, so there is nothing for teardown to restore and no
+        // ownership to hand back — claiming it would make the runtime believe it
+        // owns a declaration it never wrote.
         const saved = bindings.get(id)
         if (saved !== undefined) leftovers.set(id, saved)
       }
@@ -958,7 +979,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
       if (externallyModified.length > 0) wrapped.externallyModified = externallyModified
       report('mode-bind-failed', {
         entry: plan.entryId,
-        disarmed: failClosed,
+        failClosed,
         error: cause,
       })
       throw wrapped
@@ -1114,7 +1135,19 @@ export function probeRootOwnership(loader, options = {}) {
   }
   let entries
   if (typeof loader.entries === 'function') {
-    entries = [...loader.entries()]
+    try {
+      entries = [...loader.entries()]
+    } catch (error) {
+      // Enumeration is the only step that can fail on a loader that is
+      // otherwise shaped correctly; report it as unusable inspection instead of
+      // letting a raw loader error escape as an unclassified takeover failure.
+      return {
+        ...result,
+        code: 'CURATOR_TAKEOVER_UNSUPPORTED',
+        reason: 'entries-unavailable',
+        message: `context-curator: cannot enumerate loader entries: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
   } else {
     entries = Object.values(loader.store)
     result.source = 'store'
@@ -1211,6 +1244,10 @@ export function probeRootOwnership(loader, options = {}) {
 export async function restoreLoadedPresets(loader, originals, report = () => {}, options = {}) {
   const result = { restored: [], skipped: [], failed: [] }
   if (originals === undefined || originals === null) return result
+  // Nothing to restore is a clean no-op, not a loader failure: the loader check
+  // below exists to report work this call cannot do.
+  if (!(originals instanceof Map)) return result
+  if (originals.size === 0) return result
   if (!isRecord(loader?.store) || typeof loader.update !== 'function') {
     // Restore cannot run without a usable loader. Report it so callers do not
     // read the empty result as "nothing to restore"; their ownership coverage

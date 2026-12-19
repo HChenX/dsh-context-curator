@@ -7,6 +7,7 @@
  * the next checkpoint. Protected items are never silently truncated.
  */
 
+import { createHash } from 'node:crypto'
 import { parseArgs } from '../compaction/evidence.js'
 
 export const LEDGER_OPEN = '<context-ledger>'
@@ -81,18 +82,59 @@ function targetOf(name, args) {
   return ''
 }
 
+function digest(value) {
+  return createHash('sha256').update(String(value)).digest('hex').slice(0, 20)
+}
+
+function canonicalArgs(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalArgs).join(',')}]`
+  if (value !== null && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalArgs(value[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'null'
+}
+
+/**
+ * A bounded stand-in for persisted pending-call arguments. The full arguments
+ * are deliberately not stored: one failed `write`/`edit` call carrying a whole
+ * file would otherwise keep that payload in the journal forever and be cloned
+ * and rewritten on every checkpoint. The digest keeps the exact call identity,
+ * so a later success with identical arguments still resolves the failure.
+ */
+function isTruncatedArgs(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && value.__truncated === true && typeof value.digest === 'string'
+}
+
+const PENDING_ARGS_CHARS = 2_048
+
+function pendingArgs(args) {
+  if (args === null || args === undefined || isTruncatedArgs(args)) return args
+  let text
+  try {
+    text = JSON.stringify(args)
+  } catch {
+    // A value that cannot be serialized is not stored in a bounded form; the
+    // journal write will reject it exactly as before.
+    return args
+  }
+  if (typeof text !== 'string' || text.length <= PENDING_ARGS_CHARS) return args
+  return {
+    __truncated: true,
+    bytes: Buffer.byteLength(text, 'utf8'),
+    digest: digest(canonicalArgs(args)),
+  }
+}
+
 function errorKey(name, args) {
   // Use the complete normalised arguments. A successful read at another
   // offset, or a grep with the same pattern on another path, cannot resolve an
-  // unrelated failure just because one display target happens to match.
-  const canonical = value => {
-    if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
-    if (value !== null && typeof value === 'object') {
-      return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
-    }
-    return JSON.stringify(value) ?? 'null'
-  }
-  return `${name}\u0000${canonical(args)}`
+  // unrelated failure just because one display target happens to match. The
+  // arguments are represented by a digest so the key stays bounded; a truncated
+  // pending call carries the digest of its original arguments, so matching
+  // remains exact across refreshes.
+  const identity = isTruncatedArgs(args) ? String(args.digest) : digest(canonicalArgs(args))
+  return `${name}\u0000${identity}`
 }
 
 function fileItem(seq, path, op) {
@@ -179,7 +221,15 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
     // The tool reported success even when its result carries images or files.
     // Resolution depends on the original call identity and isError, not on
     // whether the returned content happens to be plain text.
-    result.errorOps.push({ op: 'resolve', key })
+    result.errorOps.push({
+      op: 'resolve',
+      key,
+      // Journals written before error keys were digested stored the raw
+      // canonical arguments as the key. Keep resolving those older entries;
+      // a truncated pending call cannot reproduce the old form, but its key is
+      // already the digested one.
+      legacyKey: isTruncatedArgs(args) ? undefined : `${name}\u0000${canonicalArgs(args)}`,
+    })
     if (args !== null && typeof args.file_path === 'string'
       && (name === 'read' || name === 'edit' || name === 'write')) {
       result.files.push(fileItem(seq, args.file_path, name))
@@ -254,7 +304,10 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
       pending.delete(callId)
     }
   }
-  result.pendingCalls = Object.fromEntries(pending)
+  result.pendingCalls = Object.fromEntries([...pending].map(([callId, call]) => [
+    callId,
+    { ...call, args: pendingArgs(call.args) },
+  ]))
   return result
 }
 

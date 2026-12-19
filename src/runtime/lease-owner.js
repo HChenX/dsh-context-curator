@@ -556,6 +556,21 @@ export function compareStartEvidence(owner, evidence) {
   }
   const recordedStart = owner.procStart
   const currentStart = evidence.ms
+  // Milliseconds are only comparable when both sides were measured the same
+  // way. A value derived in-process from `process.uptime()` (published when no
+  // OS probe exists, e.g. Windows/macOS) is apples to apples only against our
+  // own in-process value; a peer's OS reading drifts from it over a long
+  // running host, so a difference proves nothing about process identity.
+  // Treating mixed sources as comparable would let a live owner be declared
+  // dead and stolen, so a source mismatch is 'unknown' — the PID liveness check
+  // above still reclaims the record once its process is really gone.
+  const recordedSource = typeof owner.startSource === 'string' && owner.startSource.length > 0
+    ? owner.startSource
+    : 'unknown'
+  const currentSource = typeof evidence.source === 'string' && evidence.source.length > 0
+    ? evidence.source
+    : 'os'
+  if (recordedSource !== currentSource) return null
   if (!Number.isFinite(recordedStart) || !Number.isFinite(currentStart)) return null
   return Math.abs(recordedStart - currentStart) <= START_TOLERANCE_MS ? 'alive' : 'dead'
 }

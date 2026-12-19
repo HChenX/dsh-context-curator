@@ -490,7 +490,8 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     // lease (a second acquisition would have failed with MEMORY_IN_USE and the
     // checkpoint above would not exist), and the reuse entry is cleaned up when
     // the task releases the lock.
-    assert.equal(engine.memoryLeases.size, 0, 'the released compaction lease leaves no table entry behind')
+    assert.equal(engine.memoryLeases.get(session), undefined,
+      'the released compaction lease leaves no table entry behind')
   assert.equal(flushes.length, 2, 'the opening intent is flushed before summarization and the commit after it')
     const health = engine.sessionHealth.get(session.id)
     assert.equal(health.phase, 'idle')
@@ -764,4 +765,124 @@ test('direct engine rows unwrap real Config refs and keep mixed nested/flat over
 
   engine.initialConfig = { memory: { enabled: false }, bogusKey: true }
   assert.throws(() => engine.effective(), /unknown config key/)
+})
+
+test('a failed model-switch repair arms backoff and the next turn short-circuits it', async () => {
+  const ctx = new Context()
+  ctx.provide('logger', { info() {}, warn() {} })
+  ctx.provide('llm', {
+    async resolveModelInfo() { return { context: { contextWindow: 1_000 }, defaultMaxTokens: 0 } },
+  })
+  ctx.provide('tokenMeter', {
+    measure(session) {
+      return {
+        totalTokens: session.totalTokens,
+        nodes: session.surface.nodes.map(seq => ({
+          seq, tokens: session.totalTokens, heuristicTokens: session.totalTokens,
+        })),
+      }
+    },
+    estimateMessage() { return 10 },
+  })
+  ctx.provide('sessions', { async flush() {} })
+  ctx.provide('systemPrompt', { context() { return () => {} } })
+  ctx.provide('tools', { register() { return () => {} } })
+  const engine = new CuratorEngine(ctx, {
+    stateDir: mkdtempSync(path.join(os.tmpdir(), 'curator-engine-switch-backoff-')),
+    triggerPercent: 60,
+    targetPercent: 20,
+    retainPercent: 5,
+    minShadowPercent: 8,
+    memory: { enabled: false },
+    focus: { enabled: false },
+  })
+  await engine[Service.init]()
+  try {
+    const session = {
+      id: 'engine-switch-backoff',
+      totalTokens: 980,
+      events: [{ seq: 0, type: 'system/message', data: {} }],
+      surface: { nodes: [0], replaceGeneration: 0 },
+      eventAt(seq) { return this.events[Number(seq)] },
+      requestHeader() { return { config: { provider: 'p', model: 'm', maxTokens: 0 }, tools: [] } },
+      toolHistory() { return [] },
+      deriveEventMessage() { return null },
+    }
+    const agent = { session, options: {} }
+    let pressureCalls = 0
+    engine.pressure = async () => {
+      pressureCalls += 1
+      throw new Error('summary route cannot fit this destination')
+    }
+    let downstreamCalls = 0
+    const next = () => {
+      downstreamCalls += 1
+      return Promise.resolve({ kind: 'enter', messages: [] })
+    }
+    await assert.rejects(ctx.waterfall('agent/pre-step', {
+      agent,
+      messages: [],
+      signal,
+      modelSelection: { provider: 'other', model: 'other' },
+    }, next), error => error.code === 'MODEL_SWITCH_COMPACTION_FAILED'
+      && error.cause?.message === 'summary route cannot fit this destination')
+    assert.equal(pressureCalls, 1)
+    const backoff = engine.failureBackoff.get(session)
+    assert.ok(backoff.until > Date.now(), 'the unsafe switch failure remains visible as backoff')
+    assert.equal(backoff.outsideAdmission, true)
+
+    // The destination cannot become safe without a successful rewrite, so a
+    // repeated attempt inside the window would only pay for the same failing
+    // full summarization again.
+    await assert.rejects(ctx.waterfall('agent/pre-step', {
+      agent,
+      messages: [],
+      signal,
+      modelSelection: { provider: 'other', model: 'other' },
+    }, next), error => error.code === 'MODEL_SWITCH_COMPACTION_FAILED'
+      && error.cause?.code === 'CURATION_BACKOFF')
+    assert.equal(pressureCalls, 1, 'the backoff window short-circuits the repeated repair')
+    assert.equal(downstreamCalls, 0, 'an unsafe destination never reaches downstream pre-step hooks')
+  } finally {
+    await engine.cleanup()
+  }
+})
+
+test('the memory lease table keys by Session identity so shared ids cannot swap handles', async () => {
+  const engine = Object.create(CuratorEngine.prototype)
+  const leases = new Map()
+  const releases = []
+  const serializer = new SessionSerializer(async session => {
+    const lease = {
+      released: false,
+      async release() {
+        releases.push(session.name)
+        lease.released = true
+      },
+    }
+    leases.set(session, lease)
+    return engine.trackMemoryLease(session, lease)
+  })
+  // Two distinct Session instances that happen to share an id.
+  const first = { id: 'shared-id', name: 'first' }
+  const second = { id: 'shared-id', name: 'second' }
+  const observed = await Promise.all([
+    serializer.run(first, async () => {
+      // Yield so the other session acquires and publishes its handle while this
+      // task is still inside its own critical section.
+      await new Promise(resolve => setTimeout(resolve, 30))
+      return engine.memoryLeases.get(first)
+    }),
+    serializer.run(second, async () => {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      return engine.memoryLeases.get(second)
+    }),
+  ])
+  assert.equal(observed[0], leases.get(first), 'the first session keeps its own lease handle')
+  assert.equal(observed[1], leases.get(second), 'the second session keeps its own lease handle')
+  assert.notEqual(observed[0], observed[1])
+  assert.deepEqual([...releases].sort(), ['first', 'second'],
+    'both leases were released by their own task')
+  assert.equal(engine.memoryLeases.get(first), undefined)
+  assert.equal(engine.memoryLeases.get(second), undefined)
 })

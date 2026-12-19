@@ -26,6 +26,7 @@ import {
 } from '../src/compaction/staging.js'
 import { writeStateDocument } from '../src/runtime/state-store.js'
 import { extractLedgerFromMessages } from '../src/memory/memory.js'
+import { readOmission } from '../src/compaction/omissions.js'
 
 class SummarySession {
   constructor(events = []) {
@@ -914,3 +915,122 @@ function lastText(message) {
   if (!Array.isArray(message?.content)) return ''
   return message.content.map(block => (block?.type === 'text' ? block.text : '')).join('')
 }
+
+test('A02 a manifest reserve that consumes the output allocation fails typed before the final request', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-a02-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const calls = []
+  // A provider truncates any request whose cap it cannot answer within. Before
+  // the floor existed the final checkpoint was sent with a single-digit cap and
+  // the failure reached the engine as an unclassified MAX_TOKENS.
+  const ctx = ctxWith([options => {
+    if (options.maxTokens <= 8) {
+      const truncated = new Error('output truncated at maxTokens')
+      truncated.code = 'MAX_TOKENS'
+      return truncated
+    }
+    if (/Condense part \d+ of \d+/.test(lastInstruction(options))) return 'short staged note'
+    return 'short consolidated checkpoint'
+  }], calls, 3_000)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const originalText = `ORIGINAL_NEEDLE ${'important detail '.repeat(2_500)}END_NEEDLE`
+  await assert.rejects(summarizeCurator(ctx, config, {
+    messages: [{ role: 'user', content: [{ type: 'text', text: originalText }] }],
+    messageSeqs: [17],
+  }, { session, options: {} }, undefined, {
+    summaryTokens: 100, memoryTokens: 0, evidenceTokens: 0, target: 1_000,
+  }), error => {
+    assert.equal(error.code, 'SUMMARY_OMISSION_MANIFEST_UNFIT')
+    assert.match(error.message, /omission manifest reserve/)
+    assert.match(error.message, /output allocation/)
+    return true
+  })
+  assert.equal(calls.some(call => /Write concise English engineering prose/.test(lastInstruction(call))), false,
+    'the final checkpoint is never requested with a cap the manifest reserve has consumed')
+  for (const call of calls) {
+    assert.ok(call.maxTokens > 8, `no request may be sent with an unanswerable cap (got ${call.maxTokens})`)
+  }
+})
+
+test('A03 the lossless omission original keeps every message and block field', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-a03-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const calls = []
+  const ctx = ctxWith(['short staged note', 'short consolidated checkpoint'], calls, 3_000)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const message = { role: 'user' }
+  for (let index = 0; index < 20; index += 1) {
+    message[`field_${index}`] = `FIELD_VALUE_${index}_${'v'.repeat(40)}`
+  }
+  const block = { type: 'text', text: `HEAD_NEEDLE ${'payload '.repeat(4_000)} TAIL_NEEDLE` }
+  for (let index = 0; index < 20; index += 1) {
+    block[`block_field_${index}`] = `BLOCK_VALUE_${index}_${'b'.repeat(40)}`
+  }
+  message.content = [block]
+  const result = await summarizeCurator(ctx, config, {
+    messages: [message],
+    messageSeqs: [42],
+  }, { session, options: {} })
+  assert.equal(result.meta.usedHierarchy, true)
+  const record = result.meta.omissions.find(item => item.kind === 'source-messages-clipped')
+  assert.ok(record)
+  const stored = readOmission(config, session.id, record.id)
+  assert.equal(stored.status, 'ok')
+  const original = stored.omission.originalText
+  for (let index = 0; index < 20; index += 1) {
+    assert.ok(original.includes(`field_${index}: `), `the lossless original must keep message field_${index}`)
+    assert.ok(original.includes(`block_field_${index}: `), `the lossless original must keep block field block_field_${index}`)
+  }
+  assert.equal(original.includes('more message fields omitted'), false,
+    'a lossless original must not point at itself for fields it still carries')
+  assert.equal(original.includes('more block fields omitted'), false)
+  const staged = calls.slice(0, -1).flatMap(call => call.messages.map(lastText)).join('\n')
+  assert.match(staged, /more message fields omitted from preview/,
+    'the bounded model-visible preview still truncates the message field list')
+  assert.match(staged, /more block fields omitted from preview/,
+    'the bounded model-visible preview still truncates the block field list')
+})
+
+test('A04 staged batch fill stays valid for batch numbers far above 99', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-a04-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const calls = []
+  const ctx = ctxWith([options => {
+    const instruction = lastInstruction(options)
+    if (/Condense part \d+ of \d+/.test(instruction)) return 'short staged note'
+    if (/Merge these partial notes/.test(instruction)) return 'short merged note'
+    return 'short consolidated checkpoint'
+  }], calls, 2_000)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const messageCount = 101
+  const messages = Array.from({ length: messageCount }, (_, index) => ({
+    role: 'user',
+    content: [{ type: 'text', text: `Section ${index}: ${'detail '.repeat(700)}` }],
+  }))
+  const result = await summarizeCurator(ctx, config, {
+    messages,
+    messageSeqs: messages.map((_, index) => index + 1),
+  }, { session, options: {} }, undefined, {
+    summaryTokens: 200, memoryTokens: 0, evidenceTokens: 0, target: 1_000,
+  })
+  const chunkCalls = calls.filter(call => /Condense part \d+ of \d+/.test(lastInstruction(call)))
+  const totals = chunkCalls.map(call => Number(lastInstruction(call).match(/part \d+ of (\d+)/)[1]))
+  assert.equal(Math.max(...totals), messageCount, 'every message must be staged')
+  assert.ok(Math.max(...totals) > 99, 'the fixture must number batches above 99')
+  const outputCeiling = Math.max(1, Math.min(200, Math.floor(2_000 * 0.25)))
+  const inputBudget = 2_000 - outputCeiling - 256
+  for (const call of chunkCalls) {
+    const part = Number(lastInstruction(call).match(/part (\d+) of/)[1])
+    const total = Number(lastInstruction(call).match(/part \d+ of (\d+)/)[1])
+    const promptTokens = ctx.tokenMeter.estimateMessage(call.messages.at(-1))
+    const stagedTokens = call.messages.slice(0, -1)
+      .reduce((sum, message) => sum + ctx.tokenMeter.estimateMessage(message), 0)
+    assert.ok(promptTokens + stagedTokens <= inputBudget,
+      `part ${part} of ${total} needs ${promptTokens + stagedTokens} tokens, above the `
+      + `${inputBudget}-token staged input budget`)
+  }
+  assert.match(result.summary.map(block => block.text).join('\n'), /short consolidated checkpoint/)
+})

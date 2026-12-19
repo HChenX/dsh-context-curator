@@ -3,7 +3,9 @@
  * source audit: recall read-error redaction (F2), exact-id + offset (F3),
  * omission code-point pagination (F7), NumberField rollback (F1), atomic batch
  * failure text (F2), read-only export (F5/F6), quick-edit relation pre-checks
- * (R2) and the snapshot/subscription gap (R3).
+ * (R2), the snapshot/subscription gap (R3), stale pending overlays written by
+ * another tab (R4), the concrete Host budget rule behind those pre-checks (R5)
+ * and queue-drained export (R6).
  *
  * The client half is exercised with a tiny React hook runtime; no browser or
  * DOM is required. The real browser contract still lives in
@@ -21,7 +23,7 @@ import {
 import os from 'node:os'
 import path from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { resolveConfig } from '../src/runtime/config.js'
+import { factorProblem, resolveConfig } from '../src/runtime/config.js'
 import { refreshJournal } from '../src/memory/journal.js'
 import { emptyJournal, journalFile, journalTombstone, writeJournal } from '../src/memory/store.js'
 import { omissionFile, saveOmission } from '../src/compaction/omissions.js'
@@ -691,6 +693,12 @@ function statuses(view) {
   return findNodes(view.root.tree, node => node.props?.role === 'status' || node.props?.role === 'alert').map(textContent)
 }
 
+/** Parsed `values` of the most recent export shown in the import box. */
+function exportedValues(view) {
+  const [textarea] = findNodes(view.root.tree, node => node.type === 'textarea')
+  return JSON.parse(textarea.props.value).values
+}
+
 function createFakeForm(options = {}) {
   const base = { ...DEFAULTS, ...(options.base ?? {}) }
   let value = { ...base, ...(options.value ?? {}) }
@@ -862,6 +870,72 @@ test('settings import/export helpers keep the versioned envelope and validation 
   assert.ok(warnings({ ...valid, memoryEnabled: false, retainPercent: 23 }, key => key).includes('warning.checkpointAboveTarget'))
 })
 
+test('the client budget pre-check mirrors the Host static factor rule for every window it models', () => {
+  const { warnings } = createClientPlugin().settingsTransfer
+  const identity = key => key
+  const combos = [
+    [20, 12, 4, 8], [60, 24, 6, 8], [10, 9, 8, 1], [20, 13, 12, 1],
+    [15, 14, 13, 1], [30, 10, 9, 5], [40, 30, 29, 1], [25, 20, 19, 1],
+    [50, 40, 39, 1], [12, 11, 10, 1], [99, 50, 10, 10], [100, 50, 10, 10],
+  ]
+  for (const [triggerPercent, targetPercent, retainPercent, minShadowPercent] of combos) {
+    for (const memoryEnabled of [true, false]) {
+      const value = { triggerPercent, targetPercent, retainPercent, minShadowPercent, memoryEnabled }
+      const clientWarns = warnings(value, identity).length > 0
+      const hostRejects = factorProblem({ ...value, memory: { enabled: memoryEnabled } }) !== undefined
+      assert.equal(clientWarns, hostRejects,
+        `${JSON.stringify(value)} must be judged exactly like the Host`)
+    }
+  }
+})
+
+test('the client pre-check reports the concrete Host budget problem instead of silently allowing it', () => {
+  const { warnings } = createClientPlugin().settingsTransfer
+  const identity = key => key
+  // Both the 32768 reference window and the large-window horizon fail, so the
+  // Host rejects this combination outright.
+  const rejected = { triggerPercent: 20, targetPercent: 13, retainPercent: 12, minShadowPercent: 1, memoryEnabled: true }
+  assert.match(factorProblem({ ...rejected, memory: { enabled: true } }), /checkpoint budget/)
+  assert.deepEqual(warnings(rejected, identity), ['warning.checkpointAboveTarget'])
+  // The audit's example (10/9/8/1 with memory) fails only the 32768 reference
+  // window. The Host's static rule deliberately accepts a combination that fits
+  // a large window, so a client warning here would block a Host-accepted write.
+  const referenceOnly = { triggerPercent: 10, targetPercent: 9, retainPercent: 8, minShadowPercent: 1, memoryEnabled: true }
+  assert.equal(factorProblem({ ...referenceOnly, memory: { enabled: true } }), undefined)
+  assert.deepEqual(warnings(referenceOnly, identity), [])
+  // A trigger above the admission envelope fails every window and must warn.
+  const admission = { triggerPercent: 100, targetPercent: 50, retainPercent: 10, minShadowPercent: 10, memoryEnabled: true }
+  assert.notEqual(factorProblem({ ...admission, memory: { enabled: true } }), undefined)
+  assert.deepEqual(warnings(admission, identity), ['warning.triggerAboveAdmission'])
+})
+
+test('model-policy import validation reuses the same concrete budget rule', () => {
+  const { validModelPolicies } = createClientPlugin().settingsTransfer
+  const route = {
+    provider: 'test-route', model: 'test-model',
+    triggerPercent: 20, targetPercent: 12, retainPercent: 4, minShadowPercent: 8,
+  }
+  assert.equal(validModelPolicies([route], true), true)
+  // The Host rejects this route for every window.
+  assert.equal(validModelPolicies([{ ...route, targetPercent: 13, retainPercent: 12, minShadowPercent: 1 }], true), false)
+  // A route that only needs a large window stays importable, like the Host.
+ assert.equal(validModelPolicies([{ ...route, triggerPercent: 10, targetPercent: 9, retainPercent: 8, minShadowPercent: 1 }], true), true)
+})
+
+test('the form shows the concrete budget warning, and stays quiet for a Host-accepted combination', async () => {
+  const view = await mountSettings({
+    value: { triggerPercent: 20, targetPercent: 13, retainPercent: 12, minShadowPercent: 1 },
+  })
+  assert.match(textContent(view.root.tree),
+    /Recent work 12% plus the 3% checkpoint reserve must fit inside target 13%\./)
+  // The audit's example fails only the 32768 reference window. The Host accepts
+  // it because a large window fits, so the form must not block that value.
+  const referenceOnly = await mountSettings({
+    value: { triggerPercent: 10, targetPercent: 9, retainPercent: 8, minShadowPercent: 1 },
+  })
+  assert.doesNotMatch(textContent(referenceOnly.root.tree), /Recent work 8% plus the \d+% checkpoint reserve/)
+})
+
 test('batch failure messages locate one field and describe multi-field atomic batches', async () => {
   const { batchFailureMessage } = createClientPlugin().settingsTransfer
   const dictionaries = {}
@@ -889,18 +963,29 @@ test('batch failure messages locate one field and describe multi-field atomic ba
 test('pending accepted writes overlay the snapshot until the snapshot reflects them', async () => {
   const { reconcilePending } = createClientPlugin().settingsTransfer
   const snapshot = { triggerPercent: 20, targetPercent: 12, memoryEnabled: true }
-  const first = reconcilePending(snapshot, { triggerPercent: 60 })
+  const entry = { value: 60, observed: 20 }
+  const first = reconcilePending(snapshot, { triggerPercent: entry })
   assert.equal(first.value.triggerPercent, 60)
   assert.equal(first.value.targetPercent, 12)
-  assert.deepEqual(first.pending, { triggerPercent: 60 })
+  assert.deepEqual(first.pending, { triggerPercent: entry })
   assert.equal(snapshot.triggerPercent, 20, 'the snapshot object is never mutated')
+  // The snapshot still publishes the value we observed before writing.
+  const publishing = reconcilePending(snapshot, { triggerPercent: entry })
+  assert.deepEqual(publishing.pending, { triggerPercent: entry })
+  assert.equal(publishing.value.triggerPercent, 60)
   const second = reconcilePending({ ...snapshot, triggerPercent: 60 }, first.pending)
   assert.equal(second.value.triggerPercent, 60)
   assert.deepEqual(second.pending, {})
+  // Another writer won: the snapshot moved to a value we never wrote, so the
+  // stale overlay must not mask it.
+  const superseded = reconcilePending({ ...snapshot, triggerPercent: 30 }, { triggerPercent: entry })
+  assert.deepEqual(superseded.pending, {})
+  assert.equal(superseded.value.triggerPercent, 30)
   const policies = [{ provider: 'p', model: 'm', triggerPercent: 60, targetPercent: 20, retainPercent: 5, minShadowPercent: 8 }]
-  const withPolicies = reconcilePending({ memoryEnabled: true, modelPolicies: [] }, { modelPolicies: policies })
+  const policyEntry = { value: policies, observed: [] }
+  const withPolicies = reconcilePending({ memoryEnabled: true, modelPolicies: [] }, { modelPolicies: policyEntry })
   assert.deepEqual(withPolicies.value.modelPolicies, policies)
-  assert.deepEqual(withPolicies.pending.modelPolicies, policies)
+  assert.deepEqual(withPolicies.pending.modelPolicies, policyEntry)
   const reconciled = reconcilePending({ memoryEnabled: true, modelPolicies: structuredClone(policies) }, withPolicies.pending)
   assert.deepEqual(reconciled.pending, {})
 })
@@ -1035,6 +1120,28 @@ test('a read-only snapshot still exports locally while every write control stays
   assert.equal(exported.values.targetPercent, 24)
 })
 
+test('export drains the write queue so a just-blurred value reaches the JSON', async () => {
+  const view = await mountSettings()
+  let release
+  view.fake.gateOn(new Promise(resolve => { release = resolve }))
+  nodeById(view, 'curator-field-triggerPercent').props.onChange({ target: { value: '60' } })
+  await settle()
+  // The blur commit is still awaiting the Host while export is clicked.
+  const commit = nodeById(view, 'curator-field-triggerPercent').props.onBlur()
+  await settle()
+  const exported = buttonByLabel(view, 'Export JSON').props.onClick()
+  await settle()
+  assert.equal(view.form.getSnapshot().value.triggerPercent, 20, 'the write has not been accepted yet')
+  release()
+  await commit
+  await exported
+  await settle()
+  assert.equal(view.form.getSnapshot().value.triggerPercent, 60)
+  assert.equal(exportedValues(view).triggerPercent, 60,
+    'export must wait for queued writes instead of reading the pre-write snapshot')
+  assert.match(statuses(view).join(' '), /Settings exported as JSON\.|JSON is in the import box/)
+})
+
 // ---------------------------------------------------------------------------
 // Rapid edits (R2) and the snapshot/subscription gap (R3)
 // ---------------------------------------------------------------------------
@@ -1068,6 +1175,38 @@ test('rapid consecutive edits pre-check against accepted pending values, not the
   assert.equal(view.form.getSnapshot().value.targetPercent, 18)
   assert.equal(nodeById(view, 'curator-field-triggerPercent').props.value, '60')
   assert.equal(nodeById(view, 'curator-field-targetPercent').props.value, '18')
+})
+
+test('a pending overlay is dropped when another writer publishes a different value', async () => {
+  const view = await mountSettings({
+    behavior: { lag: true },
+    value: { triggerPercent: 20, targetPercent: 12, retainPercent: 4, minShadowPercent: 8 },
+  })
+  // 1. Our write is accepted but its snapshot publication is held back.
+  await editNumber(view, 'curator-field-triggerPercent', '60')
+  assert.equal(view.form.getSnapshot().value.triggerPercent, 20)
+  assert.equal(nodeById(view, 'curator-field-triggerPercent').props.value, '60')
+  // 2. While the publication is pending, export reads the accepted overlay.
+  await buttonByLabel(view, 'Export JSON').props.onClick()
+  await settle()
+  assert.equal(exportedValues(view).triggerPercent, 60)
+
+  // 3. Another tab/profile wins: the Host publishes 30 for the same field.
+  view.fake.silentPatch({ triggerPercent: 30 })
+  view.fake.emit()
+  await settle()
+  assert.equal(nodeById(view, 'curator-field-triggerPercent').props.value, '30')
+  await buttonByLabel(view, 'Export JSON').props.onClick()
+  await settle()
+  assert.equal(exportedValues(view).triggerPercent, 30,
+    'a stale overlay must not mask the value the Host now has')
+
+  // 4. Relation pre-checks must also use the published 30: target 25 leaves a
+  //    5% gap, below the 8% minimum span. Against the stale 60 it looked legal.
+  const before = view.form.calls.length
+  await editNumber(view, 'curator-field-targetPercent', '25')
+  assert.equal(view.form.calls.length, before, 'the pre-check must use the published 30, not the stale 60')
+  assert.match(alerts(view).join(' '), /Smallest span 8% must not exceed the trigger-to-target gap 5%\./)
 })
 
 test('a Host-rejected first edit is not overlaid as accepted for the next pre-check', async () => {

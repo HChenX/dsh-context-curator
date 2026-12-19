@@ -38,16 +38,39 @@ function plainParsed(parsed) {
 }
 
 /**
- * Schemastery treats an explicit null for an array field as "missing" and
- * substitutes the default. For modelPolicies that would silently turn a wrong
- * value into [], so the raw candidate is checked before parsing.
+ * What each flat field must be when it is explicitly present. Schemastery
+ * treats an explicit null as "missing" and substitutes the default for every
+ * field, while resolveConfig/mergeSettings reject the same input outright
+ * (`triggerPercent must be an integer in 1..100, got null`, ...). The raw
+ * candidate is therefore checked before parsing so a wrong value is never
+ * silently replaced by a default. An unset (`undefined`) field is not
+ * configured and still falls back to its default.
  */
-function rawModelPoliciesProblem(value) {
+const RAW_NULL_PROBLEMS = Object.freeze({
+  triggerPercent: 'must be an integer in 1..100, got null',
+  targetPercent: 'must be an integer in 1..100, got null',
+  retainPercent: 'must be an integer in 1..100, got null',
+  minShadowPercent: 'must be an integer in 1..100, got null',
+  clearEnabled: 'must be a boolean',
+  memoryEnabled: 'must be a boolean',
+  focusEnabled: 'must be a boolean',
+  summaryLanguage: 'must be auto, zh or en',
+  stateDir: 'must be a string',
+})
+
+/** Raw-candidate guard shared by Config() and Config['~standard'].validate(). */
+function rawCandidateProblem(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
-  if (!Object.prototype.hasOwnProperty.call(value, 'modelPolicies')) return undefined
-  if (value.modelPolicies === undefined) return undefined
-  if (!Array.isArray(value.modelPolicies)) {
+  if (Object.prototype.hasOwnProperty.call(value, 'modelPolicies')
+    && value.modelPolicies !== undefined && !Array.isArray(value.modelPolicies)) {
+    // A non-array (including null) is never "no policies"; [] is the explicit
+    // empty value.
     return 'context-curator: modelPolicies must be an array'
+  }
+  for (const [key, expected] of Object.entries(RAW_NULL_PROBLEMS)) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue
+    if (value[key] !== null) continue
+    return `context-curator: ${key} ${expected}`
   }
   return undefined
 }
@@ -64,9 +87,9 @@ const standardSchema = (() => {
     version: standard.version,
     vendor: standard.vendor,
     validate(value) {
-      const policyProblem = rawModelPoliciesProblem(value)
-      if (policyProblem !== undefined) {
-        return { issues: [{ path: [], message: policyProblem }] }
+      const rawProblem = rawCandidateProblem(value)
+      if (rawProblem !== undefined) {
+        return { issues: [{ path: [], message: rawProblem }] }
       }
       const result = standard.validate(value)
       if ('issues' in result) return result
@@ -101,8 +124,8 @@ export const Config = new Proxy(baseConfig, {
     return Reflect.get(target, property, receiver)
   },
   apply(target, thisArg, args) {
-    const policyProblem = rawModelPoliciesProblem(args[0])
-    if (policyProblem !== undefined) throw new Error(policyProblem)
+    const rawProblem = rawCandidateProblem(args[0])
+    if (rawProblem !== undefined) throw new Error(rawProblem)
     const parsed = Reflect.apply(target, thisArg, args)
     return validateCrossFields(parsed)
   },

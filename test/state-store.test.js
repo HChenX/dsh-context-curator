@@ -185,6 +185,26 @@ test('envelope metadata can never override header keys or desynchronize the chec
     'a document with metadata is never isolated as corrupt')
 })
 
+test('a caller invariant checked under the write lock refuses a replacement without writing', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-envelope-guard-'))
+  const file = path.join(root, 'doc.json')
+  writeStateDocument(file, { version: 2, value: 'newer' }, { kind: 'test-doc' })
+  const before = readFileSync(file, 'utf8')
+  // A payload-owned invariant (like the focus projection version) is only
+  // atomic when it is re-checked against the bytes this publication is about to
+  // replace, which is exactly what the lock-protected hook provides.
+  assert.throws(() => writeStateDocument(file, { version: 1, value: 'older' }, {
+    kind: 'test-doc',
+    assertReplaceable({ existing }) {
+      assert.equal(existing?.payload?.version, 2, 'the hook sees the document it would replace')
+      throw new Error('refusing to downgrade the payload version')
+    },
+  }), /refusing to downgrade the payload version/)
+  assert.equal(readFileSync(file, 'utf8'), before, 'the refused write published nothing')
+  assert.deepEqual(readdirSync(root).filter(name => name.includes('.lock')), [],
+    'the refused write released its lock')
+})
+
 // ---------------------------------------------------------------------------
 // Bounded lock waits and self-healing unreadable lock records
 // ---------------------------------------------------------------------------
@@ -209,6 +229,9 @@ test('a contended lock wait is bounded in the low seconds instead of freezing fo
   const started = Date.now()
   assert.throws(() => writeStateDocument(file, { n: 1 }, { kind: 'test-doc', lockTimeoutMs: 120 }), error => (
     error instanceof StateStoreError && error.code === 'STATE_BUSY' && error.reason === 'lock-timeout'
+    // The timeout names the exact record that is blocking: an operator who only
+    // learns "some document is locked" cannot clear it.
+    && error.message.includes(live.path)
   ))
   const elapsed = Date.now() - started
   assert.ok(elapsed >= 100, `the wait honored the deadline (${elapsed}ms)`)
@@ -227,6 +250,53 @@ test('reading a missing document is bounded by the same lock deadline', () => {
   const elapsed = Date.now() - started
   assert.ok(elapsed < 2_000, `a missing read never froze for 15s (${elapsed}ms)`)
   assert.equal(existsSync(live.path), true)
+})
+
+test('a lock record from another host is never reclaimed by this one', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-foreign-host-'))
+  const file = path.join(root, 'doc.json')
+  const token = randomUUID()
+  const foreign = `${file}.lock.${token}`
+  writeFileSync(foreign, `${JSON.stringify({
+    pid: process.pid,
+    hostname: 'another-machine',
+    token,
+    ticket: 999,
+    createdAt: new Date().toISOString(),
+  })}\n`, 'utf8')
+  assert.throws(() => writeStateDocument(file, { n: 1 }, { kind: 'test-doc', lockTimeoutMs: 120 }), error => (
+    error instanceof StateStoreError && error.code === 'STATE_BUSY'
+    && error.message.includes('another host')
+  ))
+  assert.equal(existsSync(foreign), true, 'a foreign record is evidence from an unknowable peer, not garbage')
+})
+
+test('a lock record older than any legitimate hold is isolated so the document heals', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-stale-'))
+  const file = path.join(root, 'doc.json')
+  const token = randomUUID()
+  const stale = `${file}.lock.${token}`
+  // A live PID is not proof of the owner: a crashed writer's PID can be reused
+  // by an unrelated process, which makes the record look alive forever.
+  writeFileSync(stale, `${JSON.stringify({
+    pid: process.pid,
+    hostname: os.hostname(),
+    token,
+    ticket: 0,
+    createdAt: new Date(Date.now() - 60 * 60_000).toISOString(),
+  })}\n`, 'utf8')
+  const quarantined = []
+  writeStateDocument(file, { n: 1 }, {
+    kind: 'test-doc',
+    lockTimeoutMs: 5_000,
+    lockStaleMs: 1_000,
+    lockHooks: { afterStaleContenderQuarantined: event => quarantined.push(event) },
+  })
+  assert.equal(quarantined.length, 1, 'the stale record was isolated exactly once')
+  assert.equal(existsSync(stale), false)
+  assert.deepEqual(readStateDocument(file, { kind: 'test-doc' }).payload, { n: 1 })
+  assert.equal(readdirSync(root).filter(name => name.includes('.stale-')).length, 1,
+    'the isolated record is kept as evidence')
 })
 
 test('an unparsable lock record is isolated by CAS rename so the document heals', () => {

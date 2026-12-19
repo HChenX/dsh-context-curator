@@ -30,12 +30,19 @@ export function textOf(content) {
   return text
 }
 
-/** Parse a tool-call argument string, returning null for malformed JSON. */
+/**
+ * Parse a tool-call argument string, returning null for malformed JSON.
+ *
+ * Tool-call arguments are always a JSON object. An array is valid JSON but not
+ * an argument object, so it is a parse failure as well: the named fields every
+ * caller reads (`file_path`, `command`, ...) must never be indexed off a
+ * positional list.
+ */
 export function parseArgs(raw) {
   if (typeof raw !== 'string' || raw.length === 0) return null
   try {
     const parsed = JSON.parse(raw)
-    return parsed !== null && typeof parsed === 'object' ? parsed : null
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
   } catch {
     return null
   }

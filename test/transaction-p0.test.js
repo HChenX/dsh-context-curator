@@ -842,6 +842,124 @@ test('recovery clearing staged notes after a confirmed commit', async () => {
   assert.equal(loadStagingNotes(config, session.id, key).notes.length, 0)
 })
 
+test('a non-finite route token total cannot bypass the checkpoint shrink guard', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-nonfinite-shrink-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session } = setup()
+  const end = session.surface.nodes[2]
+  const ctx = {
+    tokenMeter: {
+      measure() {
+        return {
+          totalTokens: Infinity,
+          nodes: session.surface.nodes.map(seq => ({
+            seq, tokens: seq === end ? Infinity : 1, heuristicTokens: 1,
+          })),
+        }
+      },
+      estimateMessage() {
+        return 5
+      },
+    },
+  }
+  await assert.rejects(() => compactRangeDurable({
+    ctx,
+    session,
+    agent: { session },
+    start: session.surface.nodes[1],
+    end,
+    summarize: async () => ({ ...summaryResult, summary: [{ type: 'text', text: 'ok' }] }),
+    signal: new AbortController().signal,
+    flush: async () => true,
+    flushStart: async () => {},
+    transactionConfig: config,
+  }), /summary is not smaller than the shadowed content/)
+  const [txn] = listTransactions(config, session.id)
+  assert.equal(txn.state, 'failed', 'an unmeasurable shadowed total must fail closed, not commit')
+})
+
+test('a failed terminal sidecar write keeps the original compaction error', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-failed-write-nested-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session, ctx } = setup()
+  const store = {
+    begin: (...args) => beginTransaction(...args),
+    update: (...args) => {
+      if (args[3].state === 'failed') throw new Error('sidecar directory is read-only')
+      return updateTransaction(...args)
+    },
+  }
+  const summaryError = new Error('provider unavailable')
+  let thrown
+  try {
+    await compactRangeDurable({
+      ctx,
+      session,
+      agent: { session },
+      start: session.surface.nodes[1],
+      end: session.surface.nodes[2],
+      summarize: async () => { throw summaryError },
+      signal: new AbortController().signal,
+      flush: async () => true,
+      flushStart: async () => {},
+      transactionConfig: config,
+      transactionStore: store,
+    })
+  } catch (error) {
+    thrown = error
+  }
+  assert.equal(thrown, summaryError, 'the secondary store failure must not replace the original error')
+  assert.equal(thrown.transactionStoreWarnings.length, 1)
+  assert.match(thrown.transactionStoreWarnings[0].message, /failed transaction state could not be recorded/)
+  // The close marker landed, so the record stays summary_started for recovery
+  // instead of being silently downgraded or lost.
+  const [txn] = listPendingTransactions(config, session.id)
+  assert.equal(txn.state, 'summary_started')
+  assert.equal(inspectLogTransaction(session, txn.txnId).end.data.error !== undefined, true)
+})
+
+test('an unreadable compaction log keeps the original failure and writes no terminal state', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-unreadable-log-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const { session, ctx } = setup()
+  let unreadable = false
+  const eventAt = session.eventAt.bind(session)
+  session.eventAt = seq => {
+    if (unreadable) throw new Error('log unreadable')
+    return eventAt(seq)
+  }
+  const summaryError = new Error('provider unavailable')
+  let thrown
+  try {
+    await compactRangeDurable({
+      ctx,
+      session,
+      agent: { session },
+      start: session.surface.nodes[1],
+      end: session.surface.nodes[2],
+      summarize: async () => {
+        unreadable = true
+        throw summaryError
+      },
+      signal: new AbortController().signal,
+      flush: async () => true,
+      flushStart: async () => {},
+      transactionConfig: config,
+    })
+  } catch (error) {
+    thrown = error
+  }
+  unreadable = false
+  assert.equal(thrown, summaryError, 'an unreadable log must not replace the original error')
+  assert.equal(thrown.transactionStoreWarnings.length, 1)
+  assert.match(thrown.transactionStoreWarnings[0].message, /could not be inspected/)
+  // Without proof of the log shape, appending a close marker or publishing a
+  // terminal sidecar could contradict a landed batch; recovery must reconcile.
+  const [txn] = listPendingTransactions(config, session.id)
+  assert.equal(txn.state, 'summary_started')
+  assert.equal(inspectLogTransaction(session, txn.txnId).end, undefined)
+})
+
 test('terminal retention prunes only old valid terminal records and isolates corrupt or newer evidence with warnings', () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'curator-p0-retention-'))
   const config = resolveConfig({ stateDir: root, memory: { enabled: false } })

@@ -68,6 +68,36 @@ function ctxWith(outputs, calls = [], window = 100_000) {
   }
 }
 
+/** Same fixture as ctxWith, but the response is chosen from the request. */
+function ctxWithScript(script, calls = [], window = 100_000) {
+  return {
+    calls,
+    get() {
+      return undefined
+    },
+    tokenMeter: {
+      estimateMessage(message) {
+        const text = Array.isArray(message.content)
+          ? message.content.map(block => block.text ?? '').join('')
+          : ''
+        return Math.ceil(text.length / 4) + 8
+      },
+    },
+    llm: {
+      async resolveModelInfo() {
+        return { context: { contextWindow: window }, defaultMaxTokens: 4096 }
+      },
+      async *stream(options) {
+        calls.push(options)
+        const output = script(options)
+        if (output instanceof Error) throw output
+        yield { type: 'text-delta', index: 0, text: output }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+}
+
 const userEvent = {
   type: 'user/message',
   seq: 0,
@@ -1147,6 +1177,147 @@ test('a tight staged budget keeps every tool call/result identity while the omis
     }
   }
   assert.equal(result.meta.omissions.every(item => readOmission(config, session.id, item.id).status === 'ok'), true)
+})
+
+test('a unit split across batches attributes only the pieces it actually renders', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-split-attribution-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const calls = []
+  const pairCount = 24
+  const padding = 'payload '.repeat(300)
+  const hugeNote = `derived note ${'cumulative detail '.repeat(700)}NOTE_END_MARKER`
+  const ctx = ctxWithScript(options => {
+    const instruction = options.messages.at(-1)?.content?.[0]?.text ?? ''
+    if (/Condense part \d+ of \d+/.test(instruction)) return hugeNote
+    if (/Merge these partial notes/.test(instruction)) return 'short merged note'
+    return 'short consolidated checkpoint'
+  }, calls, 1_600)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const callIds = Array.from({ length: pairCount }, (_, index) => `call_split_${String(index).padStart(2, '0')}`)
+  const messages = [
+    {
+      role: 'assistant',
+      id: 'msg-split-assistant',
+      content: callIds.map((id, index) => ({
+        type: 'tool-call',
+        id,
+        name: `tool_split_${index}`,
+        arguments: JSON.stringify({
+          file_path: `src/split/file_${index}.js`,
+          content: `WRITE_HEAD_${index} ${padding} WRITE_TAIL_${index}`,
+        }),
+      })),
+    },
+    ...callIds.map((id, index) => ({
+      role: 'tool',
+      toolCallId: id,
+      content: [{ type: 'text', text: `RESULT_HEAD_${index} ${padding} RESULT_TAIL_${index}` }],
+    })),
+  ]
+  const messageSeqs = [700, ...callIds.map((_, index) => 701 + index)]
+  const result = await summarizeCurator(ctx, config, { messages, messageSeqs }, { session, options: {} }, undefined, {
+    summaryTokens: 5_000,
+    memoryTokens: 0,
+    evidenceTokens: 0,
+    target: 4_000,
+  })
+
+  const chunkCalls = calls.filter(call => /Condense part \d+ of \d+/.test(call.messages.at(-1)?.content?.[0]?.text ?? ''))
+  assert.equal(chunkCalls.length, pairCount, 'one batch per clipped piece')
+
+  // Each piece is one tool call plus its result, so every derived clip may
+  // claim only the assistant event and its own result, never the whole unit.
+  const clips = result.meta.omissions.filter(item => item.kind === 'derived-note-clipped')
+  assert.equal(clips.length, pairCount)
+  const resultSeqs = []
+  for (const clip of clips) {
+    assert.equal(clip.sourceSeqs.length, 2, `clip ${clip.id} must claim one pair, got ${JSON.stringify(clip.sourceSeqs)}`)
+    assert.ok(clip.sourceSeqs.includes(700), 'the assistant event is shared by every piece')
+    const [other] = clip.sourceSeqs.filter(seq => seq !== 700)
+    resultSeqs.push(other)
+  }
+  assert.deepEqual([...resultSeqs].sort((left, right) => left - right),
+    callIds.map((_, index) => 701 + index), 'every result event is attributed exactly once')
+  for (let index = 0; index < pairCount; index += 1) {
+    const staged = chunkCalls[index].messages.map(message => message.content?.[0]?.text ?? '').join('\n')
+    assert.ok(staged.includes(`WRITE_HEAD_${index} `), `part ${index + 1} must carry its own tool call`)
+    const neighbour = index === 0 ? 1 : 0
+    assert.equal(staged.includes(`WRITE_HEAD_${neighbour} `), false,
+      `part ${index + 1} must not carry another pair's tool call`)
+  }
+
+  // Attribution is narrower; the recall record still covers the complete unit.
+  const originals = result.meta.omissions
+    .filter(item => item.kind === 'source-messages-clipped')
+    .map(item => readOmission(config, session.id, item.id))
+    .filter(stored => stored.status === 'ok')
+    .map(stored => stored.omission.originalText)
+    .join('\n')
+  assert.ok(originals.includes('WRITE_HEAD_0 '))
+  assert.ok(originals.includes(`RESULT_TAIL_${pairCount - 1}`))
+  assert.equal(result.meta.omissions.every(item => readOmission(config, session.id, item.id).status === 'ok'), true)
+})
+
+test('a resumed staged run keeps the omission manifest for notes clipped by the failed attempt', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-resume-manifest-'))
+  const config = resolveConfig({ memory: { enabled: false }, stateDir: root })
+  const hugeNote = `derived note ${'cumulative detail '.repeat(700)}NOTE_END_MARKER`
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    role: 'user',
+    content: [{ type: 'text', text: `Section ${index}: ${'detail '.repeat(100)}` }],
+  }))
+  const messageSeqs = messages.map((_, index) => index + 1)
+  const session = new SummarySession([userEvent])
+  session.config.maxTokens = 128
+  const budgets = { summaryTokens: 5_000, memoryTokens: 0, evidenceTokens: 0, target: 4_000 }
+
+  // The first attempt clips the oversized staged notes into recall records and
+  // then fails on the final call, so its notes survive only in the staging
+  // cache.
+  const firstCalls = []
+  const firstExit = ctxWithScript(options => {
+    const instruction = options.messages.at(-1)?.content?.[0]?.text ?? ''
+    if (/Condense part \d+ of \d+/.test(instruction)) return hugeNote
+    if (/Merge these partial notes/.test(instruction)) return 'short merged note'
+    return new Error('route unavailable')
+  }, firstCalls, 1_900)
+  await assert.rejects(
+    summarizeCurator(firstExit, config, { messages, messageSeqs }, { session, options: {} }, undefined, budgets),
+    /route unavailable/,
+  )
+  const stagingFiles = readdirSync(path.join(root, 'staging'))
+  assert.equal(stagingFiles.length, 1, 'the failed attempt must leave resumable notes')
+  const cachedText = readFileSync(path.join(root, 'staging', stagingFiles[0]), 'utf8')
+  // The merge model in this fixture ignores marker preservation instructions;
+  // the curator itself must keep the pointers it clipped into the note.
+  assert.match(cachedText, /recallId=o-[a-f0-9]{20}/)
+  assert.match(cachedText, /retained omission pointers/)
+
+  const retryCalls = []
+  const retry = ctxWithScript(options => {
+    const instruction = options.messages.at(-1)?.content?.[0]?.text ?? ''
+    if (/Condense part \d+ of \d+/.test(instruction)) return 'the resumed run must reuse the cache'
+    if (/Merge these partial notes/.test(instruction)) return 'short merged note'
+    return 'short consolidated checkpoint'
+  }, retryCalls, 1_900)
+  const result = await summarizeCurator(retry, config, { messages, messageSeqs }, { session, options: {} }, undefined, budgets)
+  assert.equal(retryCalls.filter(call => /Condense part \d+ of \d+/.test(call.messages.at(-1)?.content?.[0]?.text ?? '')).length,
+    0, 'a resumed run must not re-summarize consumed batches')
+
+  const recovered = result.meta.omissions.filter(item => item.kind === 'derived-note-clipped')
+  assert.ok(recovered.length >= 1, 'the resumed run must recover clips made by the failed attempt')
+  for (const item of recovered) {
+    assert.ok(item.sourceSeqs.length >= 1, `recovered clip ${item.id} must keep its provenance`)
+    assert.equal(readOmission(config, session.id, item.id).status, 'ok')
+  }
+  assert.ok(result.meta.manifest !== null, 'a recovered omission must still get a manifest')
+  assert.ok(result.meta.manifest.pageIds.length >= 1)
+  const visible = result.summary.map(block => block.text).join('\n')
+  assert.match(visible, /OMISSION MANIFEST/)
+  for (const item of result.meta.omissions) {
+    assert.ok(visible.includes(item.id), `the checkpoint must name omission ${item.id}`)
+  }
 })
 
 test('many clipped sources paginate the omission manifest within its reserved summary budget', async () => {

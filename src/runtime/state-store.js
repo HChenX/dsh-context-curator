@@ -24,6 +24,40 @@ import path from 'node:path'
 export const STATE_FORMAT = 'dsh-context-curator/state'
 export const STATE_SCHEMA_VERSION = 2
 
+/**
+ * Lock waits sleep with `Atomics.wait`, which blocks this process's thread (and
+ * therefore the host event loop) for the whole wait. A contended bakery lock
+ * normally resolves within a couple of rename windows, so the deadline stays in
+ * the low seconds: a genuinely stuck contender bounds the freeze instead of
+ * hanging the host for 15s.
+ */
+const DEFAULT_LOCK_TIMEOUT_MS = 10_000
+/**
+ * Absolute cap for one acquisition while other writers keep making provable
+ * progress (their records change or disappear). A busy fleet of real writers
+ * releases one ticket after another, so each wait must be attributed to
+ * observed progress rather than to a fixed short budget: four cooperating
+ * processes under load can legitimately need more than fifteen seconds to
+ * drain a queue. A contender that makes no progress at all still fails after
+ * `DEFAULT_LOCK_TIMEOUT_MS`, so a genuinely wedged holder is bounded, and the
+ * absolute cap below only exists to keep a pathological loop finite.
+ */
+const DEFAULT_LOCK_MAX_WAIT_MS = 60_000
+/**
+ * An unparsable contender record can never be proven dead, so it would block
+ * this document forever. After this grace period (and at least
+ * `INVALID_LOCK_MIN_ROUNDS` observations of identical bytes) the exact record is
+ * isolated under a `.invalid-*.bak` name, which is the self-healing channel.
+ */
+const DEFAULT_INVALID_LOCK_GRACE_MS = 1_000
+const INVALID_LOCK_MIN_ROUNDS = 3
+/**
+ * Transient sharing/scanning errors from antivirus or the search indexer. A
+ * short retry distinguishes them from a genuinely unreadable document.
+ */
+const TRANSIENT_READ_CODES = new Set(['EACCES', 'EBUSY', 'EPERM'])
+const READ_RETRY_ATTEMPTS = 3
+
 export class StateStoreError extends Error {
   constructor(code, reason, message, options = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause })
@@ -154,21 +188,70 @@ function normalizeJsonPayload(payload) {
   }
 }
 
+const ENVELOPE_HEADER_KEYS = new Set(['format', 'kind', 'schemaVersion', 'createdAt', 'payload', 'integrity'])
+
 export function makeStateEnvelope(kind, payload, extra = {}) {
   // Dates, custom toJSON objects, NaN, undefined properties and the like are
   // normalized to what the file will contain, so the checksum and the stored
   // payload always agree after JSON.stringify.
   const normalized = normalizeJsonPayload(payload)
+  // The final document exists before any checksum is computed. Metadata used to
+  // be spread into the envelope first while the checksum still used the formal
+  // `kind`/`schemaVersion` arguments, so metadata that overrode a header key
+  // published a document that failed its own integrity check on the next read
+  // (and was then isolated as corrupt). Header keys are now owned exclusively
+  // by this function and can never be overridden.
   const document = {
     format: STATE_FORMAT,
     kind,
     schemaVersion: STATE_SCHEMA_VERSION,
     createdAt: new Date().toISOString(),
-    ...extra,
     payload: normalized,
   }
-  document.integrity = stateChecksum(kind, document.schemaVersion, normalized)
+  if (extra !== undefined && extra !== null) {
+    if (!isRecord(extra)) {
+      throw new StateStoreError(
+        'STATE_WRITE_FAILED',
+        'invalid-meta',
+        'context-curator: state envelope metadata must be a plain object',
+      )
+    }
+    const reserved = Object.keys(extra).filter(key => ENVELOPE_HEADER_KEYS.has(key))
+    if (reserved.length > 0) {
+      throw new StateStoreError(
+        'STATE_WRITE_FAILED',
+        'reserved-meta-key',
+        `context-curator: state envelope metadata cannot override the header keys ${reserved.join(', ')}`,
+      )
+    }
+    for (const key of Object.keys(extra)) {
+      const value = extra[key]
+      const type = typeof value
+      if (value === undefined || type === 'function' || type === 'symbol') continue
+      document[key] = value
+    }
+  }
+  document.integrity = stateChecksum(document.kind, document.schemaVersion, document.payload)
   return document
+}
+
+/**
+ * Read exact text with a short retry for transient sharing/scanning errors.
+ * Antivirus and the search indexer briefly hold state files open on Windows;
+ * that is not a corrupt or missing document.
+ */
+function readTextWithRetry(file, io) {
+  let lastError
+  for (let attempt = 0; attempt < READ_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      return io.readFileSync(file, 'utf8')
+    } catch (error) {
+      lastError = error
+      if (!TRANSIENT_READ_CODES.has(error?.code) || attempt === READ_RETRY_ATTEMPTS - 1) break
+      pause(8 * 2 ** attempt)
+    }
+  }
+  throw lastError
 }
 
 function fsyncDirectory(directory, io) {
@@ -232,7 +315,6 @@ export function writeDurableText(file, text, options = {}) {
 // Cross-process per-file lock
 // ---------------------------------------------------------------------------
 
-const LOCK_TIMEOUT_MS = 15_000
 const LOCK_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 function processIsAlive(pid) {
@@ -276,16 +358,16 @@ function readLockRecord(filePath, io, expectedToken) {
     raw = io.readFileSync(filePath, 'utf8')
   } catch (error) {
     if (error?.code === 'ENOENT') return { kind: 'missing' }
-    return { kind: 'invalid' }
+    return { kind: 'invalid', reason: 'unreadable', code: error?.code, raw: undefined }
   }
   let parsed
   try {
     parsed = JSON.parse(raw)
   } catch {
-    return { kind: 'invalid' }
+    return { kind: 'invalid', reason: 'unparsable', raw }
   }
   if (!isRecord(parsed) || parsed.token !== expectedToken
-    || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) return { kind: 'invalid' }
+    || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) return { kind: 'invalid', reason: 'malformed', raw }
   if (parsed.released === true) return { kind: 'released', record: parsed }
   if (Number.isSafeInteger(parsed.ticket) && parsed.ticket >= 0) return { kind: 'ready', record: parsed }
   return { kind: 'choosing', record: parsed }
@@ -334,6 +416,46 @@ function removeDeadContender(item, io, hooks, record) {
   try { io.rmSync(item.path, { force: true }) } catch { /* dead record may be removed later */ }
 }
 
+/** Stable identity of an unparsable record: its exact bytes, or the read error. */
+function invalidRecordSignature(entry) {
+  return entry.raw !== undefined ? `raw:${entry.raw}` : `code:${entry.code ?? 'unknown'}`
+}
+
+/**
+ * Isolate exactly one unparsable contender record under a unique name so a
+ * wedged gate can heal. Compare-and-swap: the bytes (or the read failure)
+ * observed for the whole grace period are re-observed immediately before the
+ * rename, so a record another owner is rewriting right now is never moved. A
+ * live owner whose record was isolated fails closed at its next
+ * `assertLockHeld`, which is preferable to a state file that is permanently
+ * unwritable. Returns true when this path no longer blocks the caller.
+ */
+function quarantineInvalidLockRecord(item, io, hooks, expectedSignature, entry) {
+  let current
+  let rereadFailed = false
+  try {
+    current = io.readFileSync(item.path, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return true
+    rereadFailed = true
+  }
+  if (rereadFailed) {
+    if (expectedSignature !== `code:${entry.code ?? 'unknown'}`) return false
+  } else if (`raw:${current}` !== expectedSignature) {
+    return false
+  }
+  const target = `${item.path}.invalid-${Date.now()}-${randomUUID().slice(0, 8)}.bak`
+  hooks?.beforeInvalidContenderQuarantined?.({ path: item.path, token: item.token, target, record: entry.record, raw: current })
+  try {
+    io.renameSync(item.path, target)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return true
+    return false
+  }
+  hooks?.afterInvalidContenderQuarantined?.({ path: item.path, token: item.token, target })
+  return true
+}
+
 /**
  * Synchronous Lamport-bakery gate for one state file. Each writer publishes a
  * uniquely named contender (`<file>.lock.<uuid>`), takes a ticket above every
@@ -342,8 +464,25 @@ function removeDeadContender(item, io, hooks, record) {
  * caller's own unique record. Dead contenders are ignored and garbage-collected
  * by their unique token path, never by moving a shared lock path: a live lock
  * published after a dead observation has a different path and is untouched.
+ *
+ * `limits.timeoutMs`, `limits.invalidGraceMs` and `limits.invalidMinRounds`
+ * exist so tests can drive the bounded wait and the unreadable-record recovery
+ * quickly; production callers use the defaults.
  */
-function acquireFileLock(file, io, hooks = {}) {
+function acquireFileLock(file, io, hooks = {}, limits = {}) {
+  const timeoutMs = Number.isSafeInteger(limits.timeoutMs) && limits.timeoutMs > 0
+    ? limits.timeoutMs
+    : DEFAULT_LOCK_TIMEOUT_MS
+  const invalidGraceMs = Number.isSafeInteger(limits.invalidGraceMs) && limits.invalidGraceMs >= 0
+    ? limits.invalidGraceMs
+    : DEFAULT_INVALID_LOCK_GRACE_MS
+  const invalidMinRounds = Number.isSafeInteger(limits.invalidMinRounds) && limits.invalidMinRounds > 0
+    ? limits.invalidMinRounds
+    : INVALID_LOCK_MIN_ROUNDS
+  const maxWaitMs = Number.isSafeInteger(limits.maxWaitMs) && limits.maxWaitMs > 0
+    ? Math.max(limits.maxWaitMs, timeoutMs)
+    : Math.max(DEFAULT_LOCK_MAX_WAIT_MS, timeoutMs)
+  const quarantineRetryMs = 50
   try {
     ensureDirectory(file, io)
   } catch (error) {
@@ -353,6 +492,12 @@ function acquireFileLock(file, io, hooks = {}) {
   const ownerPath = `${file}.lock.${token}`
   const baseRecord = { pid: process.pid, token, createdAt: new Date().toISOString() }
   const deadlineStart = Date.now()
+  // token -> stable observation of an unparsable record that blocks this write.
+  const invalidTracking = new Map()
+  // The wait is bounded by a stall clock: it restarts only while other writers
+  // demonstrably change state, and the absolute cap above still bounds it.
+  let lastProgressAt = deadlineStart
+  let previousContenderSignature = ''
   let published = false
   let ticket
   try {
@@ -374,17 +519,41 @@ function acquireFileLock(file, io, hooks = {}) {
     for (;;) {
       hooks?.beforeContentionCheck?.({ file, path: ownerPath, token, ticket, waits })
       let blocked = false
+      const observedInvalid = new Set()
+      const observed = []
       for (const item of listLockContenders(file, io)) {
         if (item.path === ownerPath) continue
         const entry = readLockRecord(item.path, io, item.token)
         if (entry.kind === 'missing') continue
+        observed.push(`${item.token}:${entry.kind}:${entry.record?.ticket ?? ''}`)
         if (entry.kind === 'released') {
           try { io.rmSync(item.path, { force: true }) } catch { /* released marker may be removed later */ }
           continue
         }
         if (entry.kind === 'invalid') {
-          // An uninspectable record cannot be proven dead. Fail closed by
-          // waiting until the deadline rather than stealing anything.
+          // An uninspectable record cannot be proven dead, so it is never
+          // stolen and never treated as free. It also must not block this
+          // document forever: identical unreadable bytes for the grace period
+          // are isolated under a unique `.invalid-*.bak` name with a CAS
+          // re-read, which is the self-healing channel for a wedged gate.
+          const now = Date.now()
+          const signature = invalidRecordSignature(entry)
+          const prior = invalidTracking.get(item.token)
+          const state = prior !== undefined && prior.path === item.path && prior.signature === signature
+            ? prior
+            : { path: item.path, signature, since: now, rounds: 0, lastAttemptAt: 0 }
+          state.rounds += 1
+          invalidTracking.set(item.token, state)
+          observedInvalid.add(item.token)
+          const graceElapsed = state.rounds >= invalidMinRounds && now - state.since >= invalidGraceMs
+          if (graceElapsed && now - state.lastAttemptAt >= quarantineRetryMs) {
+            state.lastAttemptAt = now
+            if (quarantineInvalidLockRecord(item, io, hooks, state.signature, entry)) {
+              invalidTracking.delete(item.token)
+              observedInvalid.delete(item.token)
+              continue
+            }
+          }
           blocked = true
           continue
         }
@@ -401,6 +570,14 @@ function acquireFileLock(file, io, hooks = {}) {
           blocked = true
         }
       }
+      for (const tracked of [...invalidTracking.keys()]) {
+        if (!observedInvalid.has(tracked)) invalidTracking.delete(tracked)
+      }
+      const contenderSignature = observed.sort().join('|')
+      if (contenderSignature !== previousContenderSignature) {
+        previousContenderSignature = contenderSignature
+        lastProgressAt = Date.now()
+      }
       // The unique record is ours alone; if it vanished or changed, someone
       // corrupted the gate and we must not enter.
       const own = readLockRecord(ownerPath, io, token)
@@ -408,12 +585,24 @@ function acquireFileLock(file, io, hooks = {}) {
         throw errorFor(file, 'STATE_BUSY', 'lock-lost', 'state write lock record was lost before entering the critical section')
       }
       if (!blocked) return { target: file, path: ownerPath, token, ticket }
-      if (Date.now() - deadlineStart >= LOCK_TIMEOUT_MS) {
+      const now = Date.now()
+      if (now - lastProgressAt >= timeoutMs || now - deadlineStart >= maxWaitMs) {
+        const unreadable = [...invalidTracking.values()][0]
+        if (unreadable !== undefined) {
+          // Fail with the exact record and an action instead of a bare timeout:
+          // the state file stays writable as soon as that one file is cleared.
+          throw errorFor(
+            file,
+            'STATE_BUSY',
+            'lock-record-unreadable',
+            `state is blocked by an unreadable lock record at ${unreadable.path}; delete or move that file aside, then retry`,
+          )
+        }
         throw errorFor(
           file,
           'STATE_BUSY',
           'lock-timeout',
-          `timed out after ${LOCK_TIMEOUT_MS}ms waiting for another writer to release the state lock`,
+          `timed out after ${now - deadlineStart}ms without progress waiting for another writer to release the state lock`,
         )
       }
       hooks?.beforeLockWait?.({ file, path: ownerPath, token, ticket, waits })
@@ -484,10 +673,13 @@ function assertLockHeld(handle, io) {
 
 function readCurrentText(file, io) {
   try {
-    return io.readFileSync(file, 'utf8')
+    return readTextWithRetry(file, io)
   } catch (error) {
     if (error?.code === 'ENOENT') return undefined
-    throw error
+    // A transient sharing error that survived the retries is a typed read
+    // failure, so callers that branch on StateStoreError still see a conflict
+    // or corruption decision instead of an unrecognized raw fs error.
+    throw errorFor(file, 'STATE_READ_FAILED', 'read-failed', `cannot re-read the state document: ${errorMessage(error)}`, error)
   }
 }
 
@@ -571,14 +763,14 @@ function verifyEnvelope(parsed, kind, file) {
 function parseExisting(file, kind, io) {
   let text
   try {
-    text = io.readFileSync(file, 'utf8')
+    text = readTextWithRetry(file, io)
   } catch (error) {
     // A non-directory ancestor means the document path cannot exist on POSIX
     // (ENOTDIR); Windows reports the same situation as ENOENT. Normalize both
     // for read-only callers. Writers still fail closed when preparing the
     // path, so an unavailable state directory is never mistaken for writable.
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { missing: true, io }
-    throw error
+    throw errorFor(file, 'STATE_READ_FAILED', 'read-failed', `cannot read the state document: ${errorMessage(error)}`, error)
   }
   let parsed
   try {
@@ -639,6 +831,19 @@ function quarantineFailedReadback(file, kind, io) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Test-only bounds for one lock acquisition. Production callers leave every
+ * field undefined and get the defaults.
+ */
+function lockLimitsOf(options = {}) {
+  return {
+    timeoutMs: options.lockTimeoutMs,
+    maxWaitMs: options.lockMaxWaitMs,
+    invalidGraceMs: options.invalidLockGraceMs,
+    invalidMinRounds: options.invalidLockMinRounds,
+  }
+}
+
+/**
  * Read a state document. Returns status 'missing' for ENOENT or ENOTDIR. A legacy raw
  * payload is passed to `migrate`; after a durable byte backup it is rewritten
  * as the current envelope. Migration holds the per-file write lock and
@@ -658,7 +863,7 @@ export function readStateDocument(file, options) {
     let probeLock
     try {
       try {
-        probeLock = acquireFileLock(file, io, options.lockHooks)
+        probeLock = acquireFileLock(file, io, options.lockHooks, lockLimitsOf(options))
       } catch (error) {
         // The path cannot name a document (an ancestor is a file/absent, or
         // the directory is not writable so no probe lock can be created). A
@@ -684,7 +889,7 @@ export function readStateDocument(file, options) {
   }
   let lock
   try {
-    lock = acquireFileLock(file, io, options.lockHooks)
+    lock = acquireFileLock(file, io, options.lockHooks, lockLimitsOf(options))
     // Re-read under the lock: another process may have migrated, written a
     // newer envelope or removed the document after our lock-free peek.
     const current = parseExisting(file, kind, io)
@@ -789,7 +994,7 @@ export function writeStateDocument(file, payload, options) {
     throw errorFor(file, 'STATE_WRITE_FAILED', 'invalid-payload', `state payload cannot be written as JSON: ${errorMessage(error)}`, error)
   }
   const writtenText = `${JSON.stringify(envelope)}\n`
-  const lock = acquireFileLock(file, io, options.lockHooks)
+  const lock = acquireFileLock(file, io, options.lockHooks, lockLimitsOf(options))
   let backup
   try {
     let existing
@@ -849,6 +1054,12 @@ export function writeStateDocument(file, payload, options) {
   }
 }
 
-export function stateFileExists(file) {
-  return nodeFs.existsSync(file)
+/**
+ * Existence probe for the same document paths. It goes through the injectable
+ * `io` like every other filesystem access, so a caller (or a test) that
+ * supplies its own io controls this answer too.
+ */
+export function stateFileExists(file, options = {}) {
+  const io = ioOf(options.io)
+  return io.existsSync(file)
 }

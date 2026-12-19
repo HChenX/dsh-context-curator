@@ -309,8 +309,15 @@ export function isRetiredFact(item) {
 
 function appendAudit(journal, operation, options = {}) {
   if (!Array.isArray(journal.audit)) journal.audit = []
+  // The audit list is capped at MAX_AUDIT, so its length alone is not
+  // monotonic: after trimming, `audit.length + 1` would reissue ids that
+  // already exist. The dropped counter carries the trimmed prefix, so
+  // dropped + length + 1 stays unique for the journal's lifetime.
+  const dropped = Number.isSafeInteger(journal.auditDropped) && journal.auditDropped >= 0
+    ? journal.auditDropped
+    : 0
   const record = {
-    id: `A-${journal.audit.length + 1}-${digestFact(`${Date.now()}-${Math.random()}`)}`,
+    id: `A-${dropped + journal.audit.length + 1}-${digestFact(`${Date.now()}-${Math.random()}`)}`,
     at: new Date().toISOString(),
     actor: options.actor ?? 'user',
     op: operation.op,
@@ -321,7 +328,7 @@ function appendAudit(journal, operation, options = {}) {
   }
   journal.audit.push(record)
   if (journal.audit.length > MAX_AUDIT) {
-    journal.auditDropped = Number(journal.auditDropped ?? 0) + (journal.audit.length - MAX_AUDIT)
+    journal.auditDropped = dropped + (journal.audit.length - MAX_AUDIT)
     journal.audit = journal.audit.slice(-MAX_AUDIT)
   }
   journal.updatedAt = new Date().toISOString()
@@ -415,12 +422,12 @@ export function applyFactOperation(input, operation, options = {}) {
     throw Object.assign(new Error('context-curator: invalid memory operation'), { code: 'INVALID_FACT_OPERATION' })
   }
   const journal = structuredClone(input)
-  journal.generation = (Number.isSafeInteger(journal.generation) && journal.generation >= 0
-    ? journal.generation
-    : 0) + 1
   if (!Array.isArray(journal.audit)) journal.audit = []
   const actor = options.actor ?? 'operator'
   const now = new Date().toISOString()
+  const previousGeneration = Number.isSafeInteger(journal.generation) && journal.generation >= 0
+    ? journal.generation
+    : 0
 
   if (operation.op === 'candidate') {
     const text = typeof operation.text === 'string' ? operation.text.trim() : ''
@@ -429,7 +436,22 @@ export function applyFactOperation(input, operation, options = {}) {
     const existing = journal.entries.find(item => item.id === id)
     if (existing !== undefined) {
       if (existing.status === 'deleted') throw Object.assign(new Error('context-curator: a deleted candidate cannot be resurrected'), { code: 'FACT_RETIRED' })
-      return { journal, record: appendAudit(journal, { op: 'candidate', factId: id, before: summaryOf(existing), after: summaryOf(existing) }, { actor: 'model', reason: 'duplicate candidate' }) }
+      // Re-observing an identical candidate changes nothing durable. Keep the
+      // generation stable so it cannot invalidate an unrelated operator
+      // expectedGeneration, and report `changed: false` so the caller can skip
+      // rewriting the journal entirely.
+      const record = appendAudit(
+        journal,
+        {
+          op: 'candidate',
+          factId: id,
+          before: summaryOf(existing),
+          after: summaryOf(existing),
+          reason: 'duplicate candidate',
+        },
+        { actor: actor === 'model' ? 'model' : actor },
+      )
+      return { journal, record, changed: false }
     }
     const created = {
       id,
@@ -445,8 +467,15 @@ export function applyFactOperation(input, operation, options = {}) {
       updatedAt: now,
     }
     journal.entries.push(created)
-    return { journal, record: appendAudit(journal, { op: 'candidate', factId: id, after: summaryOf(created) }, { actor: actor === 'model' ? 'model' : actor }) }
+    journal.generation = previousGeneration + 1
+    return {
+      journal,
+      record: appendAudit(journal, { op: 'candidate', factId: id, after: summaryOf(created) }, { actor: actor === 'model' ? 'model' : actor }),
+      changed: true,
+    }
   }
+
+  journal.generation = previousGeneration + 1
 
   if (operation.op === 'promote') {
     const { entry } = requireEntry(journal, operation.id)

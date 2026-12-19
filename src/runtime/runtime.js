@@ -14,7 +14,6 @@ import { resolveConfig } from './config.js'
 import { Config, mergeSettings } from './settings.js'
 import { CuratorEngine } from '../compaction/engine.js'
 import {
-  NATIVE_BACKENDS,
   PRUNER_ENGINE,
   BASIC_ENGINE,
   IMAGE_ENGINE,
@@ -530,10 +529,9 @@ export class CuratorRuntime extends Service {
   enqueueBind() {
     if (this.disposed) return Promise.resolve(undefined)
     // Background reconciliation is fire-and-forget: mark rejections handled so
-    // Node does not report an unhandled rejection, but keep the raw promise as
-    // bindPromise so retryTakeover()/teardown() observe the original outcome.
+    // Node does not report an unhandled rejection. bindModes() owns the single
+    // in-flight promise identity, so this must not wrap or replace it.
     const run = this.bindModes()
-    this.bindPromise = run
     run.catch(() => undefined)
     return run
   }
@@ -848,7 +846,11 @@ export class CuratorRuntime extends Service {
 
   async bindModes() {
     if (this.disposed) return null
-    if (this.bindPromise !== undefined && this._binding === true) return this.bindPromise
+    // One bind pass at a time: a concurrent caller (retry, teardown, reconcile)
+    // awaits the same in-flight promise, and only the pass that published it
+    // clears the field in its own finally. The field therefore means exactly
+    // "a bind pass is running" and never leaks a settled promise.
+    if (this.bindPromise !== undefined) return this.bindPromise
     const run = this._bindModesOnce()
     this.bindPromise = run
     try {

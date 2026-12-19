@@ -34,12 +34,25 @@ import {
   PRUNER_ENGINE,
   bindLoadedPresetsDetailed,
   bindPresetConfig,
+  disarmLoadedPresets,
   disarmPresetConfig,
   fingerprint,
   planPresetConfig,
   probeRootOwnership,
   restoreLoadedPresets,
 } from '../src/runtime/mode-binding.js'
+import {
+  acquireSessionLease,
+  isSessionLeaseHeld,
+  withCuratorLease,
+} from '../src/runtime/lease.js'
+import {
+  __testing as leaseOwnerTesting,
+  buildLeaseOwner,
+  leaseEnvironment,
+  ownerState,
+  resolveProcessStart,
+} from '../src/runtime/lease-owner.js'
 
 const testDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.dirname(testDir)
@@ -616,6 +629,8 @@ test('B06 a pre-write conflict with active native compaction is reported as not 
   assert.equal(failure.details.residualInspection, true)
   assert.equal(failure.details.residualNative.some(item => item.entry === 'preset-second'
     && item.native.includes(BASIC_ENGINE) && item.native.includes(PRUNER_ENGINE) && item.native.includes(IMAGE_ENGINE)), true)
+  assert.deepEqual(failure.externallyModified, ['preset-second'],
+    'the declaration replaced before its write is reported as external, not left to the fail-closed sweep')
   assert.equal(failure.residualNative.length, 1)
   assert.match(failure.message, /native compaction is still active in preset-second/)
   const failedEvent = events.find(([event]) => event === 'mode-bind-failed')
@@ -675,6 +690,151 @@ test('B06 failClosed is true when rollback is incomplete only because the live d
   assert.equal(failure.details.residualInspection, true)
   assert.equal(disarmPresetConfig(first.options.config).changed, false)
   assert.equal(disarmPresetConfig(second.options.config).changed, false)
+})
+
+// ---------------------------------------------------------------------------
+// B13: bounded host callbacks and third-party protection during disarm
+// ---------------------------------------------------------------------------
+
+/** Fail the test instead of hanging the runner if a deadline is not enforced. */
+function withTestDeadline(promise, label, milliseconds = 2000) {
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not settle within ${milliseconds}ms`)), milliseconds)
+  })
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer))
+}
+
+test('B13 a declaration replaced before its write is reported as externally modified and never written', async () => {
+  const entry = presetEntry('preset-first')
+  const thirdParty = presetConfig('first')
+  thirdParty.plugins.push({ id: 'third-party-note', name: '@third-party/note' })
+  const loader = fakeLoader([entry])
+  let failure
+  await assert.rejects(() => bindLoadedPresetsDetailed(loader, () => {}, {
+    snapshot() {
+      entry.options.config = thirdParty
+    },
+  }), error => {
+    failure = error
+    return error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+      && error.reason === 'declaration-changed-during-takeover'
+  })
+  assert.equal(loader.updates.length, 0, 'third-party content is never overwritten')
+  assert.equal(entry.options.config, thirdParty)
+  assert.equal(failure.bindings.size, 0)
+  assert.deepEqual(failure.externallyModified, ['preset-first'],
+    'the caller must be able to skip this declaration in its fail-closed sweep')
+  assert.equal(failure.details.failClosed, false)
+})
+
+test('B13 an uninspectable loader is reported instead of a silent clean fail-closed pass', async () => {
+  const entry = presetEntry('preset-first')
+  const loader = {
+    store: { 'preset-first': entry },
+    entries() { throw new Error('enumeration exploded') },
+    async await() {},
+    async update() { throw new Error('must not be reached') },
+  }
+  const events = []
+  const result = await disarmLoadedPresets(loader, (event, fields) => events.push([event, fields]))
+  assert.equal(result.uninspectable, true)
+  assert.deepEqual(result.disarmed, [])
+  assert.deepEqual(result.skipped, [])
+  assert.deepEqual(result.failed, [])
+  assert.deepEqual(events, [['mode-disarm-failed', { reason: 'entries-unavailable', error: 'enumeration exploded' }]])
+})
+
+test('B13 a hung host update bounds the fail-closed disarm instead of hanging it', async () => {
+  const entry = presetEntry('preset-first')
+  const loader = fakeLoader([entry], { update() { return new Promise(() => {}) } })
+  const events = []
+  const result = await withTestDeadline(
+    disarmLoadedPresets(loader, (event, fields) => events.push([event, fields]), { hostTimeoutMs: 25 }),
+    'disarm with a hung loader.update',
+  )
+  assert.deepEqual(result.disarmed, [])
+  assert.deepEqual(result.failed, ['preset-first'])
+  assert.equal(result.uninspectable, false)
+  const failed = events.find(([event]) => event === 'mode-disarm-failed')
+  assert.match(failed[1].error, /did not settle loader\.update within 25ms/)
+})
+
+test('B13 a hung loader.await fails the bind with a structured host-timeout', async () => {
+  const entry = presetEntry('preset-first')
+  const loader = fakeLoader([entry])
+  loader.await = () => new Promise(() => {})
+  let failure
+  await assert.rejects(() => withTestDeadline(
+    bindLoadedPresetsDetailed(loader, () => {}, { hostTimeoutMs: 20 }),
+    'bind with a hung loader.await',
+  ), error => {
+    failure = error
+    return error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED' && error.reason === 'host-timeout'
+  })
+  assert.equal(failure.details.operation, 'loader.await')
+  assert.equal(failure.details.timeoutMs, 20)
+  assert.match(failure.message, /did not settle loader\.await within 20ms/)
+  assert.equal(loader.updates.length, 0)
+})
+
+test('B13 a hung Include tree flush is bounded and the installed declaration is still owned', async () => {
+  const entry = presetEntry('preset-first')
+  entry.parent = { tree: { flush: () => new Promise(() => {}) } }
+  const loader = fakeLoader([entry])
+  const events = []
+  const result = await withTestDeadline(
+    disarmLoadedPresets(loader, (event, fields) => events.push([event, fields]), { hostTimeoutMs: 20 }),
+    'disarm with a hung tree.flush',
+  )
+  assert.deepEqual(result.failed, [])
+  assert.deepEqual(result.disarmed, ['preset-first'],
+    'the postcondition digest is still checked after the bounded flush timeout')
+  assert.equal(events.some(([event]) => event === 'mode-disarmed'), true)
+})
+
+test('B13 restore without a usable loader reports it instead of returning silence', async () => {
+  const saved = new Map([['preset-first', {
+    original: presetConfig('first'),
+    originalDigest: 'original-digest',
+    applied: presetConfig('first'),
+    appliedDigest: 'applied-digest',
+  }]])
+  const events = []
+  const missingLoader = await restoreLoadedPresets(undefined, saved, (event, fields) => events.push([event, fields]))
+  assert.deepEqual(missingLoader, { restored: [], skipped: [], failed: [] })
+  assert.deepEqual(events, [['mode-restore-failed', { reason: 'loader-unavailable' }]])
+  events.length = 0
+  const partial = { store: { 'preset-first': presetEntry('preset-first') }, await: async () => {} }
+  const missingUpdate = await restoreLoadedPresets(partial, saved, (event, fields) => events.push([event, fields]))
+  assert.deepEqual(missingUpdate, { restored: [], skipped: [], failed: [] })
+  assert.deepEqual(events, [['mode-restore-failed', { reason: 'loader-unavailable' }]])
+  events.length = 0
+  await restoreLoadedPresets(undefined, undefined, (event, fields) => events.push([event, fields]))
+  assert.deepEqual(events, [], 'an empty ownership map is not a failure')
+})
+
+test('B13 an enumeration failure during failure handling keeps the structured disarm result', async () => {
+  const entry = presetEntry('preset-first')
+  let calls = 0
+  const loader = {
+    store: { 'preset-first': entry },
+    entries() {
+      calls += 1
+      if (calls === 1) return Object.values(loader.store)
+      throw new Error('enumeration exploded after the first read')
+    },
+    async await() {},
+    async update() { throw new Error('host rejected the disarm update') },
+  }
+  const events = []
+  const result = await disarmLoadedPresets(loader, (event, fields) => events.push([event, fields]))
+  assert.deepEqual(result.disarmed, [])
+  assert.deepEqual(result.failed, ['preset-first'])
+  assert.equal(result.uninspectable, false)
+  const failed = events.find(([event]) => event === 'mode-disarm-failed')
+  assert.equal(failed[1].error, 'host rejected the disarm update',
+    'the original host failure is reported, not the secondary enumeration error')
 })
 
 // ---------------------------------------------------------------------------
@@ -1085,4 +1245,265 @@ test('N1 equal-ticket contenders are ordered by token; a later smaller token pre
   assert.equal(events[0].ticket >= 1, true)
   assert.deepEqual(readStateDocument(file, { kind: 'test-doc' }).payload, { n: 1 })
   assert.deepEqual(lockArtifacts(root), [])
+})
+
+// L-series: the writer lease's release path and its process-start evidence.
+
+/** Lease artifacts that outlive a completed write (the epoch counter is durable). */
+function leaseArtifacts(root) {
+  const leases = path.join(root, 'leases')
+  if (!existsSync(leases)) return []
+  return readdirSync(leases).filter(name => !name.endsWith('.epoch')).sort()
+}
+
+function releaseFailure(reason) {
+  const error = new Error(`injected release failure (${reason})`)
+  error.code = 'COMPACTION_BUSY'
+  error.reason = reason
+  return error
+}
+
+test('L1 a failed lease release is retried once and never replaces the successful task result', async () => {
+  const root = tempRoot('l1-release-retry')
+  const config = { stateDir: root }
+  let attempts = 0
+  let reported = 0
+  const value = await withCuratorLease(config, 'l1-session', async () => 'task-result', {
+    onReleaseError() { reported += 1 },
+    hooks: {
+      async afterReleaseObserved() {
+        attempts += 1
+        if (attempts === 1) throw releaseFailure('gate-busy')
+      },
+    },
+  })
+  assert.equal(value, 'task-result', 'a release failure never replaces the task return value')
+  assert.equal(attempts, 2, 'the failed release is retried exactly once')
+  assert.equal(reported, 0, 'a release that succeeds on retry is not reported as a failure')
+  assert.deepEqual(leaseArtifacts(root), [], 'the retried release leaves no lease and no abandon marker behind')
+})
+
+test('L2 an exhausted release never masks the task error and still leaves the session reclaimable', async () => {
+  const root = tempRoot('l2-release-error')
+  const config = { stateDir: root }
+  const taskError = new Error('task exploded')
+  let attempts = 0
+  let reported = null
+  await assert.rejects(
+    withCuratorLease(config, 'l2-session', async () => { throw taskError }, {
+      onReleaseError(error) { reported = error },
+      hooks: {
+        async afterReleaseObserved() {
+          attempts += 1
+          throw releaseFailure('lease-release-contended')
+        },
+      },
+    }),
+    error => error === taskError && error.leaseReleaseError?.reason === 'lease-release-contended',
+  )
+  assert.equal(attempts, 2, 'the release retry is bounded')
+  assert.equal(reported?.reason, 'lease-release-contended', 'the exhausted release is reported, not silent')
+  assert.equal(leaseArtifacts(root).filter(name => name.endsWith('.abandon')).length, 1,
+    'the relinquished owner generation is marked abandoned')
+
+  // The reported bug: the session used to stay lease-busy (owner = our own live
+  // PID) until the process exited. The marker lets the next acquisition finish
+  // the interrupted release.
+  const value = await withCuratorLease(config, 'l2-session', async lease => {
+    assert.equal(lease.isHeld(), true)
+    return 'recovered'
+  })
+  assert.equal(value, 'recovered')
+  assert.deepEqual(leaseArtifacts(root), [], 'recovery and its release clear the marker and the lease')
+})
+
+test('L3 an exhausted release never turns a successful task into a failure', async () => {
+  const root = tempRoot('l3-release-value')
+  const config = { stateDir: root }
+  let reported = 0
+  const value = await withCuratorLease(config, 'l3-session', async () => 42, {
+    onReleaseError() { reported += 1 },
+    hooks: {
+      async afterReleaseObserved() { throw releaseFailure('gate-busy') },
+    },
+  })
+  assert.equal(value, 42, 'the task result is authoritative even when cleanup fails')
+  assert.equal(reported, 1)
+  assert.equal(leaseArtifacts(root).filter(name => name.endsWith('.abandon')).length, 1)
+  // The stale handle stays retryable, and a direct acquisition also recovers.
+  const lease = await acquireSessionLease(config, { id: 'l3-session' })
+  try {
+    assert.equal(isSessionLeaseHeld(config, 'l3-session', lease), true)
+  } finally {
+    await lease.release()
+  }
+  assert.deepEqual(leaseArtifacts(root), [])
+})
+
+test('L4 owner liveness compares raw starttime ticks and boot id, never the wall clock', () => {
+  const ticks = '1234567890'
+  const observed = { ms: 1_700_000_000_000, ticks, bootId: 'boot-a' }
+  const env = leaseEnvironment({
+    pid: process.pid,
+    procStart: null,
+    procStartTicks: ticks,
+    bootId: 'boot-a',
+    processStartEvidence: () => observed,
+  })
+  const owner = buildLeaseOwner('ticks-owner', env)
+  assert.equal(owner.procStartTicks, ticks, 'the raw starttime ticks are recorded')
+  assert.equal(owner.bootId, 'boot-a')
+  assert.equal(owner.startSource, 'os')
+  assert.equal(ownerState(owner, env), 'alive')
+
+  // A wall-clock step between publish and check must not kill a live owner.
+  const stepped = {
+    ...env,
+    processStartEvidence: () => ({ ...observed, ms: observed.ms + 86_400_000 }),
+    refreshProcessStartEvidence: () => ({ ...observed, ms: observed.ms + 86_400_000 }),
+  }
+  assert.equal(ownerState(owner, stepped), 'alive')
+
+  // A recycled PID (different ticks) is dead even with near-identical milliseconds.
+  const recycled = {
+    ...env,
+    processStartEvidence: () => ({ ms: observed.ms + 1_000, ticks: '999', bootId: 'boot-a' }),
+    refreshProcessStartEvidence: () => ({ ms: observed.ms + 1_000, ticks: '999', bootId: 'boot-a' }),
+  }
+  assert.equal(ownerState(owner, recycled), 'dead')
+
+  // The same ticks after a reboot belong to a different process generation.
+  const rebooted = {
+    ...env,
+    processStartEvidence: () => ({ ...observed, bootId: 'boot-b' }),
+    refreshProcessStartEvidence: () => ({ ...observed, bootId: 'boot-b' }),
+  }
+  assert.equal(ownerState(owner, rebooted), 'dead')
+
+  // A cached "dead" verdict is provisional: a fresh probe of a recycled PID
+  // must be able to prove the owner is still alive.
+  let freshCalls = 0
+  const stale = {
+    ...env,
+    processStartEvidence: () => ({ ...observed, ticks: '111' }),
+    refreshProcessStartEvidence: () => { freshCalls += 1; return observed },
+  }
+  assert.equal(ownerState(owner, stale), 'alive', 'only a fresh probe may condemn a live-looking owner')
+  assert.equal(freshCalls, 1)
+
+  // An explicit procStart override declares the whole generation: the real
+  // process's tick evidence is not attached to a fake owner.
+  const fake = buildLeaseOwner('fake-owner', env, { pid: 424242, procStart: 1 })
+  assert.equal(fake.procStartTicks, null)
+  assert.equal(fake.bootId, null)
+})
+
+test('L5 process-start probes are bounded by one up-front deadline, not per-attempt budgets', () => {
+  const originalNow = Date.now
+  let fakeNow = originalNow()
+  let calls = 0
+  Date.now = () => fakeNow
+  try {
+    const result = resolveProcessStart(process.pid, () => {
+      calls += 1
+      fakeNow += 5_000
+      return null
+    })
+    assert.equal(result, null)
+  } finally {
+    Date.now = originalNow
+  }
+  assert.equal(calls, 2, 'the retry loop stops as soon as the shared deadline is reached')
+  assert.ok(leaseOwnerTesting.PROBE_TIMEOUT_MS >= 2_000 && leaseOwnerTesting.PROBE_TIMEOUT_MS <= 5_000,
+    'one probe stays in the 2-5s range instead of tens of seconds')
+  assert.ok(leaseOwnerTesting.RESOLVE_BUDGET_MS >= leaseOwnerTesting.PROBE_BUDGET_MS,
+    'the retry deadline covers at least one complete probe')
+})
+
+/** A live lease-gate contender record, i.e. an in-flight holder of the gate. */
+function writeLeaseGateContender(leaseDirectory) {
+  const token = randomUUID()
+  const directory = `${leaseDirectory}.gate.${token}`
+  const env = leaseEnvironment()
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(path.join(directory, 'owner.json'), `${JSON.stringify({
+    version: 2,
+    token,
+    hostId: env.identity.hostId,
+    hostname: env.identity.hostname,
+    pid: env.identity.pid,
+    procStart: env.identity.procStart,
+    purpose: 'gate',
+  })}\n`)
+  writeFileSync(path.join(directory, 'ticket.json'), `${JSON.stringify({ ticket: 0, token })}\n`)
+  return directory
+}
+
+test('L6 a gate-timeout release marks the generation abandoned instead of locking the session', async () => {
+  const root = tempRoot('l6-gate-timeout')
+  const config = { stateDir: root }
+  const session = { id: 'l6-session' }
+  const lease = await acquireSessionLease(config, session)
+  // A live contender holds the gate with a lower ticket, so the release cannot
+  // enter it before its wait deadline.
+  const blocker = writeLeaseGateContender(lease.directory)
+  await assert.rejects(
+    lease.release({ gateWaitMs: 150 }),
+    error => error.code === 'COMPACTION_BUSY' && error.reason === 'gate-busy',
+  )
+  assert.equal(lease.released, false, 'a failed release stays retryable')
+  assert.equal(lease.releaseFailure?.reason, 'gate-busy')
+  assert.equal(leaseArtifacts(root).filter(name => name.endsWith('.abandon')).length, 1)
+
+  // The reported lock: the disk owner is this live process, so every later
+  // acquisition used to fail with lease-busy until the process exited.
+  rmSync(blocker, { recursive: true, force: true })
+  const recovered = await acquireSessionLease(config, session)
+  try {
+    assert.equal(isSessionLeaseHeld(config, session.id, recovered), true)
+    assert.notEqual(recovered.token, lease.token)
+  } finally {
+    await recovered.release()
+  }
+  assert.deepEqual(leaseArtifacts(root), [], 'the abandoned generation and its marker are gone')
+  // The stale handle never deletes the new owner's lease.
+  await lease.release()
+  assert.equal(existsSync(lease.directory), false)
+})
+
+test('L7 without a logger an exhausted release reports one process warning and stays silent otherwise', async () => {
+  const root = tempRoot('l7-warning')
+  const config = { stateDir: root }
+  const warnings = []
+  const originalEmitWarning = process.emitWarning
+  // Capture the fallback channel instead of letting it print to stderr, so the
+  // shared test output stays clean while the contract is still asserted.
+  process.emitWarning = (message, options) => {
+    warnings.push({ message: String(message), code: options?.code })
+  }
+  try {
+    const value = await withCuratorLease(config, 'l7-session', async () => 'ok', {
+      hooks: {
+        async afterReleaseObserved() { throw releaseFailure('gate-busy') },
+      },
+    })
+    assert.equal(value, 'ok', 'the missing logger must not change the task result')
+  } finally {
+    process.emitWarning = originalEmitWarning
+  }
+  assert.equal(warnings.length, 1, 'exactly one warning is reported for one exhausted release')
+  assert.equal(warnings[0].code, 'CURATOR_LEASE_RELEASE_FAILED')
+  assert.match(warnings[0].message, /could not release the session lease at /)
+
+  // With a logger, the same failure goes there and the process warning is not used.
+  const logged = []
+  const again = await withCuratorLease(config, 'l7-session', async () => 'ok-again', {
+    logger: { warn: line => logged.push(line) },
+    hooks: {
+      async afterReleaseObserved() { throw releaseFailure('gate-busy') },
+    },
+  })
+  assert.equal(again, 'ok-again')
+  assert.equal(logged.length, 1)
+  assert.match(logged[0], /could not release the session lease at /)
 })

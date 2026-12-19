@@ -9,7 +9,6 @@
 
 import { CompactionEngine, ManualCompactionError, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
-import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { Service } from '@deepseek-ai/cordis'
 import { resolveConfig, applyModelPolicy } from '../runtime/config.js'
 import { mergeSettings, Config } from '../runtime/settings.js'
@@ -114,6 +113,18 @@ function isMemoryDeletedFailure(error) {
   return errorCode(error, 'MEMORY_DELETED')
 }
 
+/**
+ * A cancelled turn is not a compaction failure. The signal is the primary
+ * evidence; the coded/abort shapes cover hosts that surface cancellation as a
+ * plain rejection after the signal object was replaced.
+ */
+function isCancellation(error, signal) {
+  if (signal?.aborted === true) return true
+  if (error === null || typeof error !== 'object') return false
+  if (error.name === 'AbortError') return true
+  return error.code === 'ABORT_ERR' || error.code === 'CURATION_CANCELLED'
+}
+
 /** Unwrap top-level schemastery refs from a directly composed engine row. */
 function unwrapConfigRefs(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw
@@ -172,12 +183,28 @@ export class CuratorEngine extends CompactionEngine {
     super(ctx)
     this.initialConfig = config
     this.defaults = resolveConfig({})
+    // The serializer holds the session lease for the whole compaction task,
+    // but acquires it directly and therefore bypasses withMemoryLease's
+    // async-local context. Keep the live handle addressable so the memory
+    // refresh inside summarizeRegion reuses the very same lock instead of
+    // self-deadlocking on a second acquisition. The entry is removed by the
+    // release that closes this task (success or failure), so the map only ever
+    // tracks compactions whose lease is currently held.
+    this.memoryLeases = new Map()
     this.serializer = new SessionSerializer(async session => {
       const config = this.effective()
       if (readJournalTombstone(config, session) !== null) {
         throw memoryDeletedError('context-curator: that session was forgotten; compaction is permanently disabled for it')
       }
-      return acquireSessionLease(config, session)
+      const lease = await acquireSessionLease(config, session)
+      const leaseKey = String(session.id ?? session.sessionId ?? 'session')
+      const release = lease.release.bind(lease)
+      this.memoryLeases.set(leaseKey, lease)
+      lease.release = async () => {
+        if (this.memoryLeases.get(leaseKey) === lease) this.memoryLeases.delete(leaseKey)
+        return release()
+      }
+      return lease
     })
     this.modelInfo = new Map()
     this.failureBackoff = new WeakMap()
@@ -541,7 +568,7 @@ export class CuratorEngine extends CompactionEngine {
       throw error
     }
     try {
-      await confirmFlush(() => this.ctx.sessions.flush(session), this.flushTimeoutMs)
+      await confirmFlush(() => this.ctx.sessions.flush(session))
     } catch (error) {
       // confirmFlush preserves a host error that already carries a code. Wrap
       // every non-persistence code here so direct flush callers and the
@@ -764,7 +791,6 @@ export class CuratorEngine extends CompactionEngine {
           flush: this.committedFlush(session),
           config,
           header: session.requestHeader(),
-          flushTimeoutMs: this.flushTimeoutMs,
         })
         this.reportTransactionWarnings(session, recovered.transactionStoreWarnings)
         continue
@@ -841,7 +867,13 @@ export class CuratorEngine extends CompactionEngine {
         }
       }
       try {
-        const journal = refreshJournal(this.ctx, config, agent)
+        // Instances built with Object.create(prototype) (tests and recovery
+        // helpers) never run the constructor, so the lease table is created
+        // lazily rather than assumed.
+        const memoryLeases = this.memoryLeases ?? (this.memoryLeases = new Map())
+        const journal = await refreshJournal(this.ctx, config, agent, undefined, {
+          lease: memoryLeases.get(String(agent.session.id ?? agent.session.sessionId ?? 'session')),
+        })
         const fit = workingSet(this.ctx, journal, maxTokens)
         if (fit.mandatoryOverflow !== null) {
           // Keep this explicit in diagnostics, but never make one large durable
@@ -1185,6 +1217,14 @@ export class CuratorEngine extends CompactionEngine {
       })
       return last
     } catch (error) {
+      // A cancelled turn is not a compaction failure. Publishing `failed` here
+      // would leave a durable failure badge and a misleading retry time even
+      // though nothing was attempted to completion, so the next trigger may
+      // simply run again.
+      if (isCancellation(error, signal)) {
+        this.publishHealth(session, { phase: 'idle', lastFailure: null })
+        throw error
+      }
       this.publishHealth(session, {
         phase: 'failed',
         lastFailure: {

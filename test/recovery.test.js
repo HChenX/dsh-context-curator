@@ -118,3 +118,33 @@ test('short dense results are considered by token saving instead of a fixed char
   assert.equal(plan.tokensBefore, 3_000)
   assert.ok(plan.saving > 0)
 })
+
+test('a rejected emergency-reduction append surfaces a coded failure instead of "nothing to reduce"', () => {
+  const session = new RecoverySession(`HEAD ${'x'.repeat(50_000)} TAIL`)
+  const routeNodes = [{ seq: 0, tokens: ctx.tokenMeter.estimateMessage(session.events[0].data.message) }]
+  const logs = []
+  const loggingCtx = { ...ctx, logger: { info: line => logs.push(line) } }
+  session.append = () => {
+    const error = new Error('session log is read-only')
+    error.code = 'EACCES'
+    throw error
+  }
+  assert.throws(
+    () => reduceOversizedResults(loggingCtx, session, routeNodes),
+    error => error?.code === 'CURATION_EMERGENCY_REDUCTION_FAILED'
+      && error.hostCode === 'EACCES'
+      && error.cause?.code === 'EACCES'
+      && /session log is read-only/.test(error.message),
+    'a failed decision write must stay distinguishable from an empty plan',
+  )
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /emergency-reduction-append-failed/)
+  assert.match(logs[0], /EACCES/)
+
+  const empty = new RecoverySession('short output')
+  assert.equal(
+    reduceOversizedResults(ctx, empty, [{ seq: 0, tokens: 4 }]),
+    null,
+    'an empty plan still returns null rather than throwing',
+  )
+})

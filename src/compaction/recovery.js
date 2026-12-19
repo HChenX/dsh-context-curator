@@ -136,8 +136,34 @@ export function reduceOversizedResults(ctx, session, routeNodes) {
   const inputs = planned.flatMap(replacementInputs)
   try {
     session.append(inputs)
-  } catch {
-    return null
+  } catch (error) {
+    const code = error !== null && typeof error === 'object' ? error.code : undefined
+    const message = error instanceof Error ? error.message : String(error)
+    // The append is the durable decision record. Treating a rejected append as
+    // "nothing eligible to reduce" reported NO_BALANCED_RANGE and discarded the
+    // real disk/session error, so callers could not tell an empty plan from a
+    // failed write. Keep the diagnostic and surface a distinct coded failure.
+    try {
+      ctx.logger?.info?.(
+        `[context-curator] ${JSON.stringify({
+          event: 'emergency-reduction-append-failed',
+          at: new Date().toISOString(),
+          code,
+          message,
+          seqs: planned.map(entry => entry.seq),
+        })}`,
+      )
+    } catch {
+      // Diagnostics never alter the failure.
+    }
+    const failure = new Error(
+      `context-curator: emergency reduction of ${planned.length} oversized result(s) could not be recorded: `
+      + message + (code === undefined ? '' : ` (${String(code)})`),
+    )
+    failure.code = 'CURATION_EMERGENCY_REDUCTION_FAILED'
+    if (code !== undefined) failure.hostCode = code
+    failure.cause = error
+    throw failure
   }
   return {
     transactionId: randomUUID(),

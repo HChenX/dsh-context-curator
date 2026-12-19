@@ -1185,6 +1185,44 @@ test('R04: partial takeover keeps both owned and leftover handles and marks exte
     'teardown never overwrites the third-party leftover')
 })
 
+test('R05: a declaration replaced before its write is kept as third-party content by the fail-closed sweep', async () => {
+  const thirdParty = presetConfig('second')
+  thirdParty.plugins.push({ id: 'third-party-note', name: '@third-party/note' })
+  const fixture = hostFixture({
+    compositions: [],
+    presets: ['first', 'second'],
+    updateHook: async ({ entry }) => {
+      if (entry.options.id !== 'preset-first') return
+      // A third party replaces the next declaration after preflight but before
+      // its write. The takeover must refuse to write it and the fail-closed
+      // sweep must skip it instead of disarming third-party content.
+      fixture.store['preset-second'].options.config = thirdParty
+    },
+  })
+  const { runtime } = runtimeWith(fixture)
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_UPDATE_FAILED'
+      && error.reason === 'declaration-changed-during-takeover'
+  ))
+  assert.equal(fixture.getUpdates(), 2,
+    'one apply and one rollback disarm; the third-party declaration is never written')
+  assert.equal(fixture.store['preset-second'].options.config, thirdParty,
+    'the third-party declaration is preserved verbatim')
+  assert.equal(runtime.externalConflicts.has('preset-second'), true,
+    'the refused declaration is on the conflict track so later rounds skip it')
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'error')
+  assert.equal(modes.failClosed, false, 'untouched third-party content still has active native compaction')
+  assert.equal(modes.nativeResidual.presets.some(item => item.entry === 'preset-second'), true)
+  assert.deepEqual(modes.failClosedReport.skipped, ['preset-second'])
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_INCOMPATIBLE' && error.reason === 'binding-modified-externally'
+  ))
+  assert.equal(fixture.getUpdates(), 2, 'a retry reports the conflict instead of overwriting')
+  await runtime.teardown()
+  assert.equal(fixture.store['preset-second'].options.config, thirdParty)
+})
+
 test('F6: retryTakeover observes the raw failure of an in-flight background bind', async () => {
   let releaseUpdate
   const updateGate = new Promise(resolve => { releaseUpdate = resolve })

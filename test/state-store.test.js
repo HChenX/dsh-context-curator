@@ -1,12 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import * as nodeFs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
   STATE_FORMAT,
+  StateStoreError,
   makeStateEnvelope,
   readStateDocument,
+  stateChecksum,
+  stateFileExists,
   writeStateDocument,
 } from '../src/runtime/state-store.js'
 import { journalFile, readJournal, readJournalTombstone, writeJournalTombstone } from '../src/memory/journal.js'
@@ -148,4 +153,191 @@ test('tombstones are integrity-checked documents and a corrupt marker does not h
   writeFileSync(file, `${JSON.stringify(parsed)}\n`, 'utf8')
   assert.throws(() => readJournal({ stateDir }, session), error => error.code === 'STATE_CORRUPT')
   assert.equal(existsSync(file), true)
+})
+
+// ---------------------------------------------------------------------------
+// Envelope metadata can never invalidate the document it is written into
+// ---------------------------------------------------------------------------
+
+test('envelope metadata can never override header keys or desynchronize the checksum', () => {
+  const envelope = makeStateEnvelope('test-doc', { n: 1 }, { note: 'ok' })
+  assert.equal(envelope.kind, 'test-doc')
+  assert.equal(envelope.note, 'ok')
+  assert.equal(envelope.integrity, stateChecksum(envelope.kind, envelope.schemaVersion, envelope.payload),
+    'integrity is computed from the final document')
+  for (const key of ['format', 'kind', 'schemaVersion', 'createdAt', 'payload', 'integrity']) {
+    assert.throws(() => makeStateEnvelope('test-doc', { n: 1 }, { [key]: 'forged' }), error => (
+      error instanceof StateStoreError && error.code === 'STATE_WRITE_FAILED' && error.reason === 'reserved-meta-key'
+    ), `${key} is header-owned`)
+  }
+  assert.throws(() => makeStateEnvelope('test-doc', { n: 1 }, 'meta'), error => (
+    error instanceof StateStoreError && error.reason === 'invalid-meta'
+  ))
+
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-envelope-meta-'))
+  const file = path.join(root, 'doc.json')
+  writeStateDocument(file, { n: 1 }, { kind: 'test-doc', meta: { note: 'ok' } })
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(stored.note, 'ok', 'extra metadata is still published')
+  assert.deepEqual(readStateDocument(file, { kind: 'test-doc' }).payload, { n: 1 },
+    'the published document passes its own integrity check')
+  assert.deepEqual(readdirSync(root).filter(name => name.includes('.corrupt-')), [],
+    'a document with metadata is never isolated as corrupt')
+})
+
+// ---------------------------------------------------------------------------
+// Bounded lock waits and self-healing unreadable lock records
+// ---------------------------------------------------------------------------
+
+function lockArtifacts(root) {
+  return readdirSync(root).filter(name => name.includes('.lock.') || name.endsWith('.lock')
+    || name.includes('.tmp-') || name.endsWith('.tmp'))
+}
+
+function writeLiveContender(file, ticket = 0) {
+  mkdirSync(path.dirname(file), { recursive: true })
+  const token = randomUUID()
+  const contender = `${file}.lock.${token}`
+  writeFileSync(contender, `${JSON.stringify({ pid: process.pid, token, ticket, createdAt: new Date().toISOString() })}\n`, 'utf8')
+  return { path: contender, token }
+}
+
+test('a contended lock wait is bounded in the low seconds instead of freezing for 15s', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-bounded-'))
+  const file = path.join(root, 'doc.json')
+  const live = writeLiveContender(file, 0)
+  const started = Date.now()
+  assert.throws(() => writeStateDocument(file, { n: 1 }, { kind: 'test-doc', lockTimeoutMs: 120 }), error => (
+    error instanceof StateStoreError && error.code === 'STATE_BUSY' && error.reason === 'lock-timeout'
+  ))
+  const elapsed = Date.now() - started
+  assert.ok(elapsed >= 100, `the wait honored the deadline (${elapsed}ms)`)
+  assert.ok(elapsed < 2_000, `the wait stayed bounded (${elapsed}ms)`)
+  assert.equal(existsSync(live.path), true, 'a live lower-ticket contender is never stolen')
+})
+
+test('reading a missing document is bounded by the same lock deadline', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-missing-read-'))
+  const file = path.join(root, 'doc.json')
+  const live = writeLiveContender(file, 0)
+  const started = Date.now()
+  assert.throws(() => readStateDocument(file, { kind: 'test-doc', lockTimeoutMs: 100 }), error => (
+    error instanceof StateStoreError && error.code === 'STATE_BUSY'
+  ))
+  const elapsed = Date.now() - started
+  assert.ok(elapsed < 2_000, `a missing read never froze for 15s (${elapsed}ms)`)
+  assert.equal(existsSync(live.path), true)
+})
+
+test('an unparsable lock record is isolated by CAS rename so the document heals', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-invalid-heal-'))
+  const file = path.join(root, 'doc.json')
+  const token = randomUUID()
+  const unreadable = `${file}.lock.${token}`
+  writeFileSync(unreadable, 'not a json lock record', 'utf8')
+  const quarantined = []
+  const written = writeStateDocument(file, { n: 1 }, {
+    kind: 'test-doc',
+    lockTimeoutMs: 1_500,
+    invalidLockGraceMs: 30,
+    invalidLockMinRounds: 2,
+    lockHooks: {
+      beforeInvalidContenderQuarantined(event) { quarantined.push(event) },
+    },
+  })
+  assert.equal(written.document.payload.n, 1, 'the write heals instead of waiting forever')
+  assert.equal(existsSync(unreadable), false, 'the exact unreadable record path is gone')
+  assert.equal(quarantined.length, 1)
+  assert.equal(quarantined[0].path, unreadable)
+  assert.match(quarantined[0].target, /\.invalid-\d+-[0-9a-f]{8}\.bak$/)
+  assert.equal(readFileSync(quarantined[0].target, 'utf8'), 'not a json lock record',
+    'the unreadable bytes are preserved as evidence')
+  const leftovers = lockArtifacts(root).filter(name => !name.endsWith('.bak'))
+  assert.deepEqual(leftovers, [], 'no live lock or temporary file is left behind')
+  assert.deepEqual(readStateDocument(file, { kind: 'test-doc' }).payload, { n: 1 })
+})
+
+test('an unreadable lock record that cannot be isolated fails with its exact path and an action', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-lock-invalid-stuck-'))
+  const file = path.join(root, 'doc.json')
+  const token = randomUUID()
+  const unreadable = `${file}.lock.${token}`
+  writeFileSync(unreadable, '{', 'utf8')
+  const io = {
+    renameSync(source, destination) {
+      if (String(destination).includes('.invalid-')) {
+        const error = new Error('simulated sharing violation')
+        error.code = 'EPERM'
+        throw error
+      }
+      return nodeFs.renameSync(source, destination)
+    },
+  }
+  const started = Date.now()
+  assert.throws(() => writeStateDocument(file, { n: 1 }, {
+    kind: 'test-doc',
+    io,
+    lockTimeoutMs: 250,
+    invalidLockGraceMs: 20,
+    invalidLockMinRounds: 2,
+  }), error => (
+    error instanceof StateStoreError
+      && error.code === 'STATE_BUSY'
+      && error.reason === 'lock-record-unreadable'
+      && error.message.includes(unreadable)
+      && /delete or move that file aside/.test(error.message)
+  ))
+  assert.ok(Date.now() - started < 2_000, 'the failure is bounded')
+  assert.equal(existsSync(unreadable), true, 'the unreadable record is never deleted behind the operator')
+})
+
+// ---------------------------------------------------------------------------
+// Transient read errors and injectable existence probes
+// ---------------------------------------------------------------------------
+
+test('transient sharing errors on read are retried; persistent ones become typed read failures', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-read-retry-'))
+  const file = path.join(root, 'doc.json')
+  writeStateDocument(file, { n: 7 }, { kind: 'test-doc' })
+
+  let calls = 0
+  const flaky = {
+    readFileSync(target, ...rest) {
+      if (path.resolve(String(target)) === path.resolve(file) && calls < 2) {
+        calls += 1
+        const error = new Error('simulated antivirus hold')
+        error.code = 'EBUSY'
+        throw error
+      }
+      return nodeFs.readFileSync(target, ...rest)
+    },
+  }
+  assert.deepEqual(readStateDocument(file, { kind: 'test-doc', io: flaky }).payload, { n: 7 })
+  assert.equal(calls, 2, 'the transient error was retried, not reported')
+
+  const denied = {
+    readFileSync(target, ...rest) {
+      if (path.resolve(String(target)) === path.resolve(file)) {
+        const error = new Error('simulated permanent denial')
+        error.code = 'EACCES'
+        throw error
+      }
+      return nodeFs.readFileSync(target, ...rest)
+    },
+  }
+  assert.throws(() => readStateDocument(file, { kind: 'test-doc', io: denied }), error => (
+    error instanceof StateStoreError
+      && error.code === 'STATE_READ_FAILED'
+      && error.reason === 'read-failed'
+      && error.cause?.code === 'EACCES'
+  ))
+})
+
+test('stateFileExists answers through the injectable io', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-exists-io-'))
+  const file = path.join(root, 'doc.json')
+  writeStateDocument(file, { n: 1 }, { kind: 'test-doc' })
+  assert.equal(stateFileExists(file), true)
+  assert.equal(stateFileExists(file, { io: { existsSync() { return false } } }), false)
+  assert.equal(stateFileExists(path.join(root, 'absent.json')), false)
 })

@@ -1318,9 +1318,14 @@ export async function compactRangeDurable(options) {
       source: compactCheckpointSource(compactionId, sourceCommandId),
     })
     const framedTokens = ctx.tokenMeter.estimateMessage(checkpointMessage)
-    if (!Number.isFinite(framedTokens) || framedTokens >= prepared.shadowedRouteTokenCount) {
+    // The denominator can be non-finite when the route meter returns a broken
+    // sum. `framedTokens >= NaN` is always false, so a finite numerator alone
+    // would silently disable the shrink guard.
+    const shadowedRouteTokenCount = prepared.shadowedRouteTokenCount
+    if (!Number.isFinite(framedTokens) || !Number.isFinite(shadowedRouteTokenCount)
+      || framedTokens >= shadowedRouteTokenCount) {
       throw new Error(
-        `summary is not smaller than the shadowed content (${framedTokens} >= ${prepared.shadowedRouteTokenCount})`,
+        `summary is not smaller than the shadowed content (${framedTokens} >= ${shadowedRouteTokenCount})`,
       )
     }
     summaryValidated = true
@@ -1410,9 +1415,36 @@ export async function compactRangeDurable(options) {
     return result
   } catch (error) {
     const sessionId = String(session.id ?? 'session')
-    const landed = session !== undefined && compactionId !== undefined
-      ? inspectLogTransaction(session, compactionId)
-      : { start: undefined, summary: undefined, replacement: undefined, end: undefined, committed: false }
+    // A secondary failure on this path (an unreadable log, an unwritable
+    // sidecar) must never replace the error that caused the rollback. Collect
+    // it as a warning on whichever error is finally thrown.
+    const secondaryWarnings = []
+    const withWarnings = target => {
+      if (target instanceof Error && secondaryWarnings.length > 0) {
+        target.transactionStoreWarnings = [
+          ...(Array.isArray(target.transactionStoreWarnings) ? target.transactionStoreWarnings : []),
+          ...secondaryWarnings,
+        ]
+      }
+      return target
+    }
+    let landed
+    try {
+      landed = session !== undefined && compactionId !== undefined
+        ? inspectLogTransaction(session, compactionId)
+        : { start: undefined, summary: undefined, replacement: undefined, end: undefined, committed: false }
+    } catch (inspectError) {
+      // The log shape cannot be proven here. Appending a close marker or
+      // publishing a terminal sidecar could contradict a batch that did land,
+      // so leave the transaction pending for recovery and keep the original
+      // failure as the thrown error.
+      secondaryWarnings.push({
+        code: inspectError?.code ?? 'CURATION_LOG_INSPECTION_FAILED',
+        message: 'context-curator: the compaction log could not be inspected after a failure; '
+          + `the transaction remains pending for recovery: ${inspectError instanceof Error ? inspectError.message : String(inspectError)}`,
+      })
+      throw withWarnings(error)
+    }
     const landedBatch = landed.committed
     if (landedBatch) {
       // append may have applied the complete batch before the sidecar update
@@ -1533,34 +1565,53 @@ export async function compactRangeDurable(options) {
               throw flushError
             }
           }
-          store.update(transactionConfig, sessionId, compactionId, {
-            state: 'failed',
-            error: errorText(error),
-            failedAt: new Date().toISOString(),
-            closeFlushedAt: new Date().toISOString(),
-            ...(landing === undefined ? {} : { landing }),
-          })
+          try {
+            store.update(transactionConfig, sessionId, compactionId, {
+              state: 'failed',
+              error: errorText(error),
+              failedAt: new Date().toISOString(),
+              closeFlushedAt: new Date().toISOString(),
+              ...(landing === undefined ? {} : { landing }),
+            })
+          } catch (storeError) {
+            // The close marker is already durable and flushed; only the
+            // terminal sidecar write failed. Recovery re-reads the log, so keep
+            // the original failure and report the secondary one as a warning.
+            secondaryWarnings.push({
+              code: storeError?.code ?? 'CURATION_FAILED_STATE_NOT_RECORDED',
+              message: 'context-curator: the failed transaction state could not be recorded; '
+                + `recovery will reconcile it from the log: ${storeError instanceof Error ? storeError.message : String(storeError)}`,
+            })
+          }
         } else {
-          store.update(transactionConfig, sessionId, compactionId, {
-            state: 'failed',
-            error: errorText(error),
-            failedAt: new Date().toISOString(),
-            ...(landing === undefined ? {} : { landing }),
-          })
+          try {
+            store.update(transactionConfig, sessionId, compactionId, {
+              state: 'failed',
+              error: errorText(error),
+              failedAt: new Date().toISOString(),
+              ...(landing === undefined ? {} : { landing }),
+            })
+          } catch (storeError) {
+            secondaryWarnings.push({
+              code: storeError?.code ?? 'CURATION_FAILED_STATE_NOT_RECORDED',
+              message: 'context-curator: the failed transaction state could not be recorded: '
+                + (storeError instanceof Error ? storeError.message : String(storeError)),
+            })
+          }
         }
         collectPruneWarnings(transactionConfig, sessionId)
       }
     }
     if (owner === null) {
-      if (error instanceof ManualCompactionError) throw error
+      if (error instanceof ManualCompactionError) throw withWarnings(error)
       if (stage === 'commit') {
-        throw new ManualCompactionError('commit', 'manual compaction did not commit cleanly', { cause: error })
+        throw withWarnings(new ManualCompactionError('commit', 'manual compaction did not commit cleanly', { cause: error }))
       }
       if (error instanceof SurfaceChangedError) {
-        throw new ManualCompactionError('changed', 'the compacted history changed during manual compaction', { cause: error })
+        throw withWarnings(new ManualCompactionError('changed', 'the compacted history changed during manual compaction', { cause: error }))
       }
-      throw new ManualCompactionError('summary', 'manual compaction could not produce a smaller summary', { cause: error })
+      throw withWarnings(new ManualCompactionError('summary', 'manual compaction could not produce a smaller summary', { cause: error }))
     }
-    throw error
+    throw withWarnings(error)
   }
 }

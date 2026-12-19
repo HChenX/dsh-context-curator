@@ -780,6 +780,21 @@ test('checkpoint stamps curator time and history cutoff under Current Work witho
   'snapshot metadata must never turn an empty model response into a committed checkpoint')
 })
 
+test('a synthetic timestamp-less transcript keeps an unstructured checkpoint byte-for-byte', async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'curator-audit-snapshot-legacy-'))
+  const config = resolveConfig({ stateDir: root, memory: { enabled: false } })
+  const session = new SummarySession([userEvent])
+  const result = await summarizeCurator(ctxWith(['- stale unstructured response'], []), config, {
+    messages: [keepMessage],
+    messageSeqs: [0],
+  }, { session, options: {} })
+  // The host's SessionEvent always carries `time`, so a coverage timestamp is
+  // undefined only for a synthetic or legacy event stream. Their exact bytes
+  // are the compatibility contract: no timestamp, no section, no rewrite.
+  assert.equal(result.summary[0].text, '- stale unstructured response')
+  assert.equal(result.summary[0].text.includes('Snapshot metadata'), false)
+})
+
 test('snapshot prompt stays stable across wall-clock retries while the status line is localized', () => {
   const throughSeq = 7295
   const throughAt = '2026-12-19T06:30:10.032Z'

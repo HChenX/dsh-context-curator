@@ -4,7 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os'
 import path from 'node:path'
 import { acquireSessionLease } from '../src/runtime/lease.js'
-import { buildLeaseOwner, leaseEnvironment } from '../src/runtime/lease-owner.js'
+import {
+  buildLeaseOwner,
+  leaseEnvironment,
+  ownerState,
+  processStartEvidence,
+} from '../src/runtime/lease-owner.js'
 
 function deadOwner(token = 'dead') {
   return buildLeaseOwner(token, leaseEnvironment(), {
@@ -136,4 +141,67 @@ test('missing hostname, legacy owner records and unavailable process identity fa
     }),
     error => error.code === 'COMPACTION_BUSY' && error.reason === 'lease-identity-unknown',
   )
+})
+
+test('own identity never depends on an external probe: an own leftover lease is reclaimed while peer probes fail', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-lease-self-'))
+  const config = { stateDir }
+  const session = { id: 'self-leftover' }
+  const seed = await acquireSessionLease(config, session)
+  const directory = seed.directory
+  await seed.release()
+
+  const own = processStartEvidence(process.pid)
+  assert.ok(Number.isFinite(own?.ms), 'own start evidence is available in-process')
+  assert.equal(own.source, 'uptime')
+
+  // A previous process generation that owned this PID left a lease behind and
+  // this process now owns that PID (legacy-style record: milliseconds only).
+  mkdirSync(directory)
+  writeFileSync(path.join(directory, 'owner.json'), JSON.stringify(buildLeaseOwner('recycled-pid', leaseEnvironment(), {
+    pid: process.pid,
+    procStart: own.ms - 60_000,
+  })))
+
+  // Every non-self probe fails, exactly like a loaded host where the shell
+  // probe times out. Only the in-process self evidence may decide.
+  const peerProbesFail = candidate => (candidate === process.pid ? own : null)
+  const lease = await acquireSessionLease(config, session, { processStartEvidence: peerProbesFail })
+  try {
+    assert.equal(lease.directory, directory, 'the leftover own generation was recovered, not refused as unknown')
+    const published = JSON.parse(readFileSync(path.join(directory, 'owner.json'), 'utf8'))
+    assert.equal(published.token, lease.token)
+    assert.equal(published.startSource, 'uptime')
+  } finally {
+    await lease.release()
+  }
+
+  // The same failing-probe environment still refuses an unverifiable peer.
+  const foreignEnv = leaseEnvironment({ processAlive: () => true, processStartEvidence: peerProbesFail })
+  const foreign = buildLeaseOwner('foreign-live', foreignEnv, { pid: 424242, procStart: 1 })
+  assert.equal(ownerState(foreign, foreignEnv), 'unknown', 'a peer without probe evidence is still never stolen')
+})
+
+test('own uptime evidence within ±5s of a recorded millisecond start is the same generation', () => {
+  const own = processStartEvidence(process.pid)
+  assert.ok(Number.isFinite(own.ms))
+  assert.equal(own.source, 'uptime')
+  const env = leaseEnvironment()
+  assert.equal(env.identity.startSource, 'uptime')
+  const recomputed = Math.round(Date.now() - process.uptime() * 1_000)
+  assert.ok(Math.abs(env.identity.procStart - recomputed) < 1_000, 'procStart is the in-process creation time')
+
+  const generation = offset => buildLeaseOwner('same-generation', env, {
+    pid: process.pid,
+    procStart: own.ms + offset,
+  })
+  assert.equal(ownerState(generation(2_000), env), 'alive')
+  assert.equal(ownerState(generation(-4_000), env), 'alive')
+  assert.equal(ownerState(generation(6_000), env), 'dead')
+  assert.equal(ownerState(generation(-6_000), env), 'dead')
+  // A record written by an earlier release from a shell probe stays compatible:
+  // the tolerance still decides, and the live generation is never stolen.
+  const legacy = buildLeaseOwner('legacy-ms', env, { pid: process.pid, procStart: own.ms })
+  assert.equal(ownerState(legacy, env), 'alive')
+  assert.equal(ownerState(buildLeaseOwner('legacy-old', env, { pid: process.pid, procStart: own.ms - 60_000 }), env), 'dead')
 })

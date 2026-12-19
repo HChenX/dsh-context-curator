@@ -2,6 +2,23 @@
  * Process/owner identity for local private-state leases. Kept free of DSH and
  * journal imports so the offline operator CLI can create the same atomic delete
  * claim as the runtime.
+ *
+ * A process generation is (pid, process start). This process's own start is
+ * derived in-process from `Date.now() - process.uptime()` (source 'uptime'):
+ * it never spawns a probe, never blocks and cannot fail, so our own identity is
+ * unconditional and a loaded host can never turn this process's live lease into
+ * 'unknown'. On Linux the raw `/proc/self/stat` starttime ticks and the kernel
+ * boot id are attached when readable, because they compare exactly across
+ * wall-clock steps; they never replace the in-process value.
+ *
+ * Another process's start is probed from the OS, which can block (Windows
+ * spawns a shell), so every probe is bounded: one shell call has a short
+ * timeout and one complete probe plus all of its retry attempts share explicit
+ * deadlines computed up front. A failed peer probe is never replaced by a
+ * wall-clock estimate: that owner reports 'unknown' and is never stolen. Linux
+ * peer records compare raw `/proc/<pid>/stat` starttime ticks plus boot id
+ * exactly; a value derived from `/proc/stat` btime is still recorded for legacy
+ * readers but never used for the comparison.
  */
 
 import { createHash } from 'node:crypto'
@@ -9,11 +26,29 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import os from 'node:os'
 
+/** One process-start probe may spawn a shell; keep a single call short. */
+const PROBE_TIMEOUT_MS = 3_000
+/** A complete probe, including fallback shells, shares this deadline. */
+const PROBE_BUDGET_MS = 5_000
+/** Every retry attempt of one resolution shares this deadline. */
+const RESOLVE_BUDGET_MS = 8_000
+const RESOLVE_ATTEMPTS = 3
+/** Tolerance for millisecond records that carry no raw tick evidence. */
 const START_TOLERANCE_MS = 5_000
+/**
+ * A cached peer value can only go stale when the PID is recycled. The cache is
+ * used to confirm liveness (fail closed); a cached "dead" verdict is always
+ * re-probed before it is allowed to condemn an owner.
+ */
+const PEER_EVIDENCE_TTL_MS = 1_000
+const PEER_EVIDENCE_LIMIT = 256
 const HOST_ID_VERSION = 'v2'
 let cachedMachineId
 let cachedLegacyMachineId
-let cachedAuthoritativeOwnStart = null
+let cachedBootId
+let cachedSelfEvidence = null
+/** pid -> { at, value }, where value is start evidence or null for a failure. */
+const cachedPeerEvidence = new Map()
 
 function readSmall(file) {
   try {
@@ -143,93 +178,206 @@ function pause(milliseconds) {
   }
 }
 
-/** One OS probe. Returns a positive millisecond value or null; never throws. */
-function probeProcessStart(pid) {
+function linuxBootId() {
+  if (cachedBootId === undefined) {
+    const value = readSmall('/proc/sys/kernel/random/boot_id')
+    cachedBootId = value.length > 0 ? value : null
+  }
+  return cachedBootId
+}
+
+/**
+ * Linux evidence: the raw starttime field (22, zero-based index 19 after the
+ * parenthesized comm field) in clock ticks, plus the boot id and a legacy
+ * millisecond value. The tick + boot pair is exact across wall-clock steps.
+ */
+function linuxProcessEvidence(pid) {
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+  const close = stat.lastIndexOf(')')
+  if (close < 0) return null
+  const fields = stat.slice(close + 2).trim().split(/\s+/)
+  const ticks = fields[19]
+  if (typeof ticks !== 'string' || !/^\d+$/.test(ticks)) return null
+  let ms = null
   try {
-    if (process.platform === 'linux') {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
-      const close = stat.lastIndexOf(')')
-      if (close < 0) return null
-      const fields = stat.slice(close + 2).trim().split(/\s+/)
-      const ticks = Number(fields[19])
-      const bootMatch = readFileSync('/proc/stat', 'utf8').match(/^btime\s+(\d+)/m)
-      const boot = bootMatch === null ? NaN : Number(bootMatch[1])
-      if (!Number.isFinite(ticks) || !Number.isFinite(boot)) return null
-      const value = Math.round((boot + ticks / 100) * 1_000)
-      if (!Number.isFinite(value) || value <= 0) return null
-      return value
+    const boot = readFileSync('/proc/stat', 'utf8').match(/^btime\s+(\d+)/m)
+    if (boot !== null) {
+      const bootMs = Number(boot[1]) * 1_000
+      if (Number.isFinite(bootMs)) ms = Math.round(bootMs + Number(ticks) * 10)
     }
-    if (process.platform === 'win32') {
-      const script = [
-        `$p = Get-Process -Id ${pid} -ErrorAction Stop;`,
-        '[DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()',
-      ].join(' ')
-      // pwsh starts considerably faster where installed; both shells read the
-      // same Win32 process creation time. Under heavy load either shell can
-      // transiently time out, so try the other one before reporting failure.
-      for (const shell of ['pwsh', 'powershell.exe']) {
-        try {
-          const text = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', script], {
-            encoding: 'utf8', timeout: 25_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
-          }).trim()
-          const value = Number(text)
-          if (Number.isFinite(value) && value > 0) return value
-        } catch {
-          // Try the next shell; both failing reports null to the retry loop.
-        }
-      }
-      return null
-    }
-    if (process.platform === 'darwin') {
-      const text = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-        encoding: 'utf8', timeout: 3_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+  } catch {
+    // The legacy millisecond value is optional; ticks are the authority.
+  }
+  return { ms, ticks, bootId: linuxBootId(), source: 'os' }
+}
+
+function windowsProcessEvidence(pid, deadline) {
+  const script = [
+    `$p = Get-Process -Id ${pid} -ErrorAction Stop;`,
+    '[DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()',
+  ].join(' ')
+  // pwsh starts considerably faster where installed; both shells read the same
+  // Win32 process creation time. Either may be slow on a loaded host, so each
+  // call is short and the pair shares one deadline instead of one timeout each.
+  for (const shell of ['pwsh', 'powershell.exe']) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    try {
+      const text = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8',
+        timeout: Math.max(1, Math.min(PROBE_TIMEOUT_MS, remaining)),
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
       }).trim()
-      const value = Date.parse(text)
-      if (!Number.isFinite(value) || value <= 0) return null
-      return value
+      const value = Number(text)
+      if (Number.isFinite(value) && value > 0) return { ms: value, ticks: null, bootId: null, source: 'os' }
+    } catch {
+      // Try the next shell; both failing reports a probe failure.
     }
+  }
+  return null
+}
+
+function darwinProcessEvidence(pid, deadline) {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) return null
+  const text = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+    encoding: 'utf8',
+    timeout: Math.max(1, Math.min(PROBE_TIMEOUT_MS, remaining)),
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim()
+  const value = Date.parse(text)
+  if (!Number.isFinite(value) || value <= 0) return null
+  return { ms: value, ticks: null, bootId: null, source: 'os' }
+}
+
+/** One OS probe. Returns start evidence or null; never throws. */
+function probeStartEvidence(pid, deadline = Date.now() + PROBE_BUDGET_MS) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null
+  try {
+    if (process.platform === 'linux') return linuxProcessEvidence(pid)
+    if (process.platform === 'win32') return windowsProcessEvidence(pid, deadline)
+    if (process.platform === 'darwin') return darwinProcessEvidence(pid, deadline)
   } catch {
     return null
   }
   return null
 }
 
+/** Millisecond-only view of one probe, for callers of the numeric API. */
+function probeProcessStart(pid, deadline) {
+  const evidence = probeStartEvidence(pid, deadline === undefined ? Date.now() + PROBE_BUDGET_MS : deadline)
+  return evidence !== null && Number.isFinite(evidence.ms) ? evidence.ms : null
+}
+
+function hasStartEvidence(value) {
+  return value !== null
+    && typeof value === 'object'
+    && (Number.isFinite(value.ms) || (typeof value.ticks === 'string' && /^\d+$/.test(value.ticks)))
+}
+
 /**
  * Resolve the OS process-start evidence with a small, bounded retry for
- * transient probe failures (shell startup timeouts, loaded hosts). A failed
- * probe is never replaced by a wall-clock estimate: if every attempt fails the
- * result is null and ownerState reports 'unknown' (fail closed). `probe` is
- * injectable for deterministic tests.
+ * transient probe failures (shell startup timeouts, loaded hosts). The total
+ * budget is decoupled from the attempt count: the deadline is computed first
+ * and every retry stops once it is reached. A failed probe is never replaced
+ * by a wall-clock estimate; `probe` is injectable for deterministic tests.
  */
-export function resolveProcessStart(pid, probe = probeProcessStart, attempts = 3) {
+export function resolveProcessStart(pid, probe = probeProcessStart, attempts = RESOLVE_ATTEMPTS) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null
-  const limit = Number.isSafeInteger(attempts) && attempts > 0 ? Math.min(attempts, 5) : 3
-  const started = Date.now()
+  const limit = Number.isSafeInteger(attempts) && attempts > 0 ? Math.min(attempts, 5) : RESOLVE_ATTEMPTS
+  const deadline = Date.now() + RESOLVE_BUDGET_MS
   for (let attempt = 0; attempt < limit; attempt += 1) {
-    if (attempt > 0 && Date.now() - started > 45_000) break
+    if (attempt > 0) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      pause(Math.min(attempt === 1 ? 25 : 100, remaining))
+    }
     let value = null
-    try { value = probe(pid) } catch { value = null }
+    try { value = probe(pid, deadline) } catch { value = null }
     if (Number.isFinite(value) && value > 0) return value
-    if (attempt < limit - 1) pause(attempt === 0 ? 25 : 100)
+  }
+  return null
+}
+
+/** Evidence-returning resolution with the same bounded retry contract. */
+function resolveStartEvidence(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null
+  const deadline = Date.now() + RESOLVE_BUDGET_MS
+  for (let attempt = 0; attempt < RESOLVE_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      pause(Math.min(attempt === 1 ? 25 : 100, remaining))
+    }
+    const evidence = probeStartEvidence(pid, deadline)
+    if (hasStartEvidence(evidence)) return evidence
   }
   return null
 }
 
 /**
- * Authoritative process start time from the operating system. The same source
- * is used for this process and for every other process on the host: a
- * wall-clock estimate for our own PID is not comparable with a peer's value and
- * breaks after suspend or clock changes. When the OS cannot provide the value
- * this returns null; ownerState then reports 'unknown' (fail closed).
+ * This process's own start evidence, computed in-process on first use and then
+ * cached for the process lifetime. `Math.round(Date.now() - uptime * 1000)` is
+ * this process's creation time to millisecond precision, needs no shell and
+ * cannot fail, so our own identity is unconditional. Linux tick evidence from
+ * `/proc/self/stat` (a cheap read, not a probe) is attached when available
+ * because the tick + boot pair compares exactly across wall-clock steps; it
+ * never replaces the in-process value.
+ */
+function selfStartEvidence() {
+  if (cachedSelfEvidence !== null) return cachedSelfEvidence
+  const derived = Math.round(Date.now() - process.uptime() * 1_000)
+  let ticks = null
+  let bootId = null
+  if (process.platform === 'linux') {
+    try {
+      const evidence = linuxProcessEvidence(process.pid)
+      if (evidence !== null) {
+        ticks = evidence.ticks
+        bootId = evidence.bootId
+      }
+    } catch {
+      // The in-process value alone is enough for a same-generation judgment.
+    }
+  }
+  cachedSelfEvidence = {
+    ms: Number.isFinite(derived) ? derived : null,
+    ticks,
+    bootId,
+    source: 'uptime',
+  }
+  return cachedSelfEvidence
+}
+
+/**
+ * Start evidence for a process: always available in-process for this process,
+ * probed from the OS for anyone else. A `{ ms, ticks, bootId, source }` record
+ * or null when a peer cannot be inspected. Peer results are cached briefly so a
+ * gate wait does not re-probe (or spawn a shell) on every scan iteration.
+ */
+export function processStartEvidence(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null
+  if (pid === process.pid) return selfStartEvidence()
+  const now = Date.now()
+  const cached = cachedPeerEvidence.get(pid)
+  if (cached !== undefined && now - cached.at < PEER_EVIDENCE_TTL_MS) return cached.value
+  const value = resolveStartEvidence(pid)
+  if (cachedPeerEvidence.size >= PEER_EVIDENCE_LIMIT) cachedPeerEvidence.clear()
+  cachedPeerEvidence.set(pid, { at: now, value })
+  return value
+}
+
+/**
+ * Authoritative millisecond start time for a process, or null when the OS
+ * cannot provide it. ownerState then reports 'unknown' for a record that needs
+ * this evidence (fail closed).
  */
 export function processStartMillis(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null
-  const own = pid === process.pid
-  if (own && cachedAuthoritativeOwnStart !== null) return cachedAuthoritativeOwnStart
-  const value = resolveProcessStart(pid)
-  if (value === null) return null
-  if (own) cachedAuthoritativeOwnStart = value
-  return value
+  const evidence = processStartEvidence(pid)
+  return evidence !== null && Number.isFinite(evidence.ms) ? evidence.ms : null
 }
 
 export function processAlive(pid) {
@@ -244,6 +392,12 @@ export function processAlive(pid) {
   }
 }
 
+/**
+ * Build the liveness environment for one writer. Tests may override identity
+ * and probes; production callers pass none. An explicit `procStart` override
+ * declares the start evidence itself, so `procStartTicks`/`bootId` must be
+ * passed alongside it when the caller wants the exact Linux comparison.
+ */
 export function leaseEnvironment(overrides = {}) {
   const local = localHostIdentity()
   const pid = overrides.pid ?? process.pid
@@ -251,32 +405,107 @@ export function leaseEnvironment(overrides = {}) {
   const legacyHostIds = overrides.legacyHostIds !== undefined
     ? (Array.isArray(overrides.legacyHostIds) ? overrides.legacyHostIds.filter(id => typeof id === 'string') : [])
     : (overrides.hostId !== undefined ? [] : local.legacyHostIds)
-  const explicitStart = overrides.procStart !== undefined ? overrides.procStart : processStartMillis(pid)
-  const procStart = Number.isFinite(explicitStart) ? explicitStart : null
+  const explicitStart = overrides.procStart !== undefined
+  const evidenceOverride = typeof overrides.processStartEvidence === 'function'
+    ? overrides.processStartEvidence
+    : null
+  let procStart = null
+  let procStartTicks = null
+  let bootId = null
+  let startSource = null
+  if (explicitStart) {
+    procStart = Number.isFinite(overrides.procStart) ? overrides.procStart : null
+    procStartTicks = typeof overrides.procStartTicks === 'string' ? overrides.procStartTicks : null
+    bootId = typeof overrides.bootId === 'string' && overrides.bootId.length > 0 ? overrides.bootId : null
+  } else if (pid === process.pid) {
+    // Our own identity is derived in-process and is therefore always available;
+    // a loaded host can never make this process's own generation "unknown".
+    const evidence = selfStartEvidence()
+    procStart = Number.isFinite(evidence.ms) ? evidence.ms : null
+    procStartTicks = typeof evidence.ticks === 'string' ? evidence.ticks : null
+    bootId = typeof evidence.bootId === 'string' && evidence.bootId.length > 0 ? evidence.bootId : null
+    startSource = typeof evidence.source === 'string' ? evidence.source : null
+  } else if (evidenceOverride === null) {
+    const evidence = processStartEvidence(pid)
+    if (evidence !== null && typeof evidence === 'object') {
+      procStart = Number.isFinite(evidence.ms) ? evidence.ms : null
+      procStartTicks = typeof evidence.ticks === 'string' ? evidence.ticks : null
+      bootId = typeof evidence.bootId === 'string' && evidence.bootId.length > 0 ? evidence.bootId : null
+      startSource = typeof evidence.source === 'string' ? evidence.source : null
+    }
+  }
   const identity = {
     hostId,
     hostname: overrides.hostname ?? local.hostname,
     legacyHostIds,
     pid,
     procStart,
+    procStartTicks,
+    bootId,
+    startSource,
+  }
+  const numericStart = typeof overrides.processStart === 'function' ? overrides.processStart : null
+  const evidenceFor = (candidate, fresh) => {
+    if (evidenceOverride !== null) {
+      const override = evidenceOverride(candidate, fresh)
+      // A probe that reports "no evidence" must stay a described absence, never
+      // a crash in the numeric view of the same environment.
+      return override !== null && typeof override === 'object'
+        ? override
+        : { ms: null, ticks: null, bootId: null, source: 'os' }
+    }
+    // An explicit numeric probe keeps its historical meaning: it answers for
+    // every PID, including this process.
+    if (numericStart !== null) return { ms: numericStart(candidate), ticks: null, bootId: null, source: 'os' }
+    // This process never consults a probe, cached or fresh.
+    if (candidate === process.pid) return selfStartEvidence()
+    const evidence = fresh ? resolveStartEvidence(candidate) : processStartEvidence(candidate)
+    return evidence !== null && typeof evidence === 'object'
+      ? evidence
+      : { ms: null, ticks: null, bootId: null, source: 'os' }
   }
   return {
     identity,
     processAlive: overrides.processAlive ?? processAlive,
-    processStart: overrides.processStart ?? (candidate => (
-      candidate === pid ? identity.procStart : processStartMillis(candidate)
-    )),
+    processStart: candidate => (
+      candidate === pid ? identity.procStart : (evidenceFor(candidate, false).ms ?? null)
+    ),
+    processStartEvidence: candidate => evidenceFor(candidate, false),
+    /**
+     * Uncached re-probe. A cached look at a recycled PID must never be the only
+     * reason an otherwise live owner is declared dead.
+     */
+    refreshProcessStartEvidence: candidate => evidenceFor(candidate, true),
   }
 }
 
 export function buildLeaseOwner(token, env, extra = {}) {
+  const identity = env?.identity ?? {}
+  // A caller that supplies its own `procStart` also supplies a whole process
+  // generation; attaching this process's tick/boot evidence would contradict
+  // it (and is what fake-owner tests rely on).
+  const startOverridden = extra !== null && typeof extra === 'object' && Object.hasOwn(extra, 'procStart')
+  const ticks = startOverridden
+    ? null
+    : (typeof identity.procStartTicks === 'string' && /^\d+$/.test(identity.procStartTicks)
+      ? identity.procStartTicks
+      : null)
+  const bootId = startOverridden
+    ? null
+    : (typeof identity.bootId === 'string' && identity.bootId.length > 0 ? identity.bootId : null)
+  const procStart = Number.isFinite(identity.procStart) ? identity.procStart : null
   return {
     version: 2,
     token,
-    hostId: env.identity.hostId,
-    hostname: env.identity.hostname,
-    pid: env.identity.pid,
-    procStart: env.identity.procStart,
+    hostId: identity.hostId,
+    hostname: identity.hostname,
+    pid: identity.pid,
+    procStart,
+    procStartTicks: ticks,
+    bootId,
+    startSource: typeof identity.startSource === 'string'
+      ? identity.startSource
+      : (ticks !== null || procStart !== null ? 'os' : 'unavailable'),
     startedAt: new Date().toISOString(),
     ...extra,
   }
@@ -286,6 +515,65 @@ function hostMatches(owner, env) {
   if (owner.hostId === env.identity.hostId) return true
   const legacy = env.identity.legacyHostIds
   return Array.isArray(legacy) && legacy.includes(owner.hostId)
+}
+
+function ownerTicks(owner) {
+  const value = owner?.procStartTicks
+  if (typeof value === 'string' && /^\d+$/.test(value)) return value
+  if (Number.isSafeInteger(value) && value >= 0) return String(value)
+  return null
+}
+
+function evidenceTicks(evidence) {
+  const value = evidence?.ticks
+  if (typeof value === 'string' && /^\d+$/.test(value)) return value
+  if (Number.isSafeInteger(value) && value >= 0) return String(value)
+  return null
+}
+
+function evidenceBootId(evidence) {
+  const value = evidence?.bootId
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+/**
+ * Compare a published owner record with freshly observed start evidence.
+ * Returns 'alive', 'dead', or null when the two records share no comparable
+ * evidence. Raw ticks dominate: they are exact, boot-scoped and independent of
+ * the wall clock. The millisecond tolerance is only for records that predate
+ * tick evidence.
+ */
+export function compareStartEvidence(owner, evidence) {
+  if (owner === null || typeof owner !== 'object' || evidence === null || typeof evidence !== 'object') return null
+  const recordedTicks = ownerTicks(owner)
+  const currentTicks = evidenceTicks(evidence)
+  if (recordedTicks !== null && currentTicks !== null) {
+    const recordedBoot = typeof owner.bootId === 'string' && owner.bootId.length > 0 ? owner.bootId : null
+    const currentBoot = evidenceBootId(evidence)
+    // A different boot id proves the recorded process cannot still be running.
+    if (recordedBoot !== null && currentBoot !== null && recordedBoot !== currentBoot) return 'dead'
+    return recordedTicks === currentTicks ? 'alive' : 'dead'
+  }
+  const recordedStart = owner.procStart
+  const currentStart = evidence.ms
+  if (!Number.isFinite(recordedStart) || !Number.isFinite(currentStart)) return null
+  return Math.abs(recordedStart - currentStart) <= START_TOLERANCE_MS ? 'alive' : 'dead'
+}
+
+function startEvidenceFor(env, pid) {
+  if (typeof env?.processStartEvidence === 'function') {
+    const evidence = env.processStartEvidence(pid)
+    if (evidence !== null && typeof evidence === 'object') return evidence
+  }
+  return { ms: typeof env?.processStart === 'function' ? env.processStart(pid) : null, ticks: null, bootId: null }
+}
+
+function freshStartEvidenceFor(env, pid) {
+  if (typeof env?.refreshProcessStartEvidence === 'function') {
+    const evidence = env.refreshProcessStartEvidence(pid)
+    if (evidence !== null && typeof evidence === 'object') return evidence
+  }
+  return startEvidenceFor(env, pid)
 }
 
 /**
@@ -303,9 +591,23 @@ export function ownerState(owner, env) {
   if (owner.hostname !== env.identity.hostname) return 'unknown'
   if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return 'unknown'
   const alive = env.processAlive(owner.pid)
+  // A PID that is not running is dead no matter what start evidence exists, so
+  // an unverifiable record is still reclaimable once its process is gone.
   if (alive === false) return 'dead'
   if (alive !== true) return 'unknown'
-  const currentStart = env.processStart(owner.pid)
-  if (!Number.isFinite(currentStart) || !Number.isFinite(owner.procStart)) return 'unknown'
-  return Math.abs(Number(owner.procStart) - Number(currentStart)) <= START_TOLERANCE_MS ? 'alive' : 'dead'
+  const verdict = compareStartEvidence(owner, startEvidenceFor(env, owner.pid))
+  if (verdict === 'alive') return 'alive'
+  if (verdict === 'dead') {
+    const confirmed = compareStartEvidence(owner, freshStartEvidenceFor(env, owner.pid))
+    return confirmed ?? 'unknown'
+  }
+  return 'unknown'
+}
+
+export const __testing = {
+  PROBE_TIMEOUT_MS,
+  PROBE_BUDGET_MS,
+  RESOLVE_BUDGET_MS,
+  RESOLVE_ATTEMPTS,
+  START_TOLERANCE_MS,
 }

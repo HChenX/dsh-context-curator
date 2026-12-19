@@ -8,11 +8,19 @@ import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { readStateDocument, writeStateDocument } from '../runtime/state-store.js'
+import { StateStoreError, readStateDocument, writeStateDocument } from '../runtime/state-store.js'
 import { memoryDeletedError, readJournalTombstone } from '../memory/store.js'
 
 const KIND = 'summary-omission'
 const ID_PATTERN = /^o-[a-f0-9]{20}$/
+
+// Recall records are retained for the lifetime of the session. There is
+// deliberately no per-stage garbage collection: a committed checkpoint quotes
+// the deterministic id of every record it references, and a retry or recovery
+// of the same stage re-uses the same stageKey, so deleting "old" records for a
+// stage could break a recall pointer that an already-committed checkpoint still
+// shows to the model. Session deletion (`deleteOmissionRecords`) is the only
+// bounded cleanup.
 
 function rootDirectory(config) {
   const root = typeof config?.stateDir === 'string' && config.stateDir.length > 0
@@ -61,7 +69,17 @@ export function saveOmission(config, sessionId, record) {
     return { id }
   }
   if (existing.status !== 'missing') {
-    throw new Error('context-curator: omission recall record has an unsupported legacy shape')
+    // readStateDocument returns only missing/ok/migrated, and a legacy raw
+    // record raises STATE_UNSUPPORTED because no omission migration is
+    // declared. Keep a typed, fail-closed failure instead of a bare Error in
+    // case another status is added: never overwrite a document this build
+    // cannot interpret.
+    throw new StateStoreError(
+      'STATE_UNSUPPORTED',
+      'unsupported-omission-document',
+      'context-curator: omission recall record has an unsupported shape; refusing to overwrite it',
+      { file },
+    )
   }
   if (readJournalTombstone(config, { id: String(sessionId) }) !== null) {
     throw memoryDeletedError('context-curator: that session was forgotten; omissions cannot be recreated')

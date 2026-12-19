@@ -118,7 +118,7 @@ function digestSpan(session, seqs) {
   return hash.digest('hex')
 }
 
-function setupVerifiedJournal(config, session, text = 'Always preserve the private API.') {
+async function setupVerifiedJournal(config, session, text = 'Always preserve the private API.') {
   session.addUser(text)
   return refreshJournal(ctx, config, { session })
 }
@@ -127,7 +127,7 @@ test('fact mutations use the per-session lease and return MEMORY_IN_USE instead 
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-memory-lease-'))
   const config = { stateDir }
   const session = new Session('memory-lease')
-  const journal = setupVerifiedJournal(config, session)
+  const journal = await setupVerifiedJournal(config, session)
   const fact = journal.entries[0]
   const lease = await acquireSessionLease(config, { id: session.id })
   await assert.rejects(
@@ -148,7 +148,7 @@ test('an expected generation prevents an old snapshot from overwriting a newer j
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-memory-cas-'))
   const config = { stateDir }
   const session = new Session('memory-cas')
-  const journal = setupVerifiedJournal(config, session)
+  const journal = await setupVerifiedJournal(config, session)
   const fact = journal.entries[0]
   const staleGeneration = journal.generation
   await mutateJournal(config, session, { op: 'pin', id: fact.id })
@@ -169,7 +169,7 @@ test('concurrent delete and fact modification never resurrect a forgotten sessio
     const stateDir = mkdtempSync(path.join(os.tmpdir(), `curator-memory-race-${round}-`))
     const config = { stateDir }
     const session = new Session(`memory-race-${round}`)
-    const journal = setupVerifiedJournal(config, session, `Always keep race constraint ${round}.`)
+    const journal = await setupVerifiedJournal(config, session, `Always keep race constraint ${round}.`)
     const fact = journal.entries[0]
     const modify = mutateJournal(config, session, { op: 'pin', id: fact.id })
       .catch(error => error)
@@ -256,7 +256,7 @@ test('a tombstone written before a crash blocks omission recall, journal refresh
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-memory-tombstone-crash-'))
   const config = { stateDir, memory: { enabled: false } }
   const session = new Session('memory-tombstone-crash')
-  setupVerifiedJournal(config, session, 'Always preserve tombstone privacy.')
+  await setupVerifiedJournal(config, session, 'Always preserve tombstone privacy.')
   const omitted = saveOmission(config, session.id, {
     kind: 'source-messages-clipped',
     stageKey: 'b'.repeat(64),
@@ -312,7 +312,7 @@ test('a tombstone written before a crash blocks omission recall, journal refresh
   assert.equal(JSON.stringify(denied).includes('TOMBSTONED_SECRET_ORIGINAL'), false)
   assert.equal(readFocusSnapshot(config, session), null)
   assert.deepEqual(loadStagingNotes(config, session.id, 'b'.repeat(64)), { notes: [], consumed: 0 })
-  const afterRefresh = refreshJournal(ctx, config, { session })
+  const afterRefresh = await refreshJournal(ctx, config, { session })
   assert.equal(afterRefresh.tombstoned, true)
   assert.equal(afterRefresh.entries.length, 0)
 
@@ -352,7 +352,7 @@ test('a forgotten session blocks new turns, pressure and every lower-level priva
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-forgotten-permanent-'))
   const config = { stateDir, memory: { enabled: true } }
   const session = new Session('forgotten-permanent')
-  setupVerifiedJournal(config, session, 'Always keep forgotten privacy intact.')
+  await setupVerifiedJournal(config, session, 'Always keep forgotten privacy intact.')
   await deleteSessionMemory(config, session.id)
   const tombstone = readJournalTombstone(config, session)
   assert.notEqual(tombstone, null)
@@ -407,13 +407,13 @@ test('recall never exposes deleted facts, ignores includeHistory, and only retur
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-recall-privacy-'))
   const config = { stateDir }
   const session = new Session('recall-privacy')
-  let journal = setupVerifiedJournal(config, session, 'Always keep privacy fact.')
+  let journal = await setupVerifiedJournal(config, session, 'Always keep privacy fact.')
   const deletedId = journal.entries[0].id
   journal = (await mutateJournal(config, session, { op: 'forget', id: deletedId })).journal
   const supersededOld = journal.entries.find(item => item.id === deletedId)
   assert.equal(supersededOld.status, 'deleted')
   session.addUser('Always keep the original label for audit.')
-  journal = refreshJournal(ctx, config, { session })
+  journal = await refreshJournal(ctx, config, { session })
   const target = journal.entries.find(item => item.text.includes('original label'))
   journal = (await mutateJournal(config, session, {
     op: 'supersede',
@@ -453,7 +453,7 @@ test('promote and text supersede preserve real origin and operator authority; on
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-promote-authority-'))
   const config = { stateDir }
   const session = new Session('promote-authority')
-  let journal = setupVerifiedJournal(config, session, 'Always preserve real user authority.')
+  let journal = await setupVerifiedJournal(config, session, 'Always preserve real user authority.')
   const realUser = journal.entries.find(item => item.authority === 'user')
   assert.ok(realUser)
   journal = (await mutateJournal(config, session, {
@@ -490,7 +490,7 @@ function promoteeHasUserAuthority(journal, id) {
   return journal.entries.some(item => item.id === id && item.authority === 'user')
 }
 
-test('classifyUserText requires explicit long-term scope and keeps one-off requests and quoted errors as requests', () => {
+test('classifyUserText requires explicit long-term scope and keeps one-off requests and quoted errors as requests', async () => {
   for (const text of [
     'Always preserve the public API.',
     'Never delete the audit log.',
@@ -519,7 +519,7 @@ test('classifyUserText requires explicit long-term scope and keeps one-off reque
   }
 })
 
-test('bare standing words in ordinary statements, denials, complaints and never-mind remarks are not standing directives', () => {
+test('bare standing words in ordinary statements, denials, complaints and never-mind remarks are not standing directives', async () => {
   for (const text of [
     'I always get ENOENT when the config file is missing.',
     'I never said the legacy endpoint should be removed.',
@@ -564,7 +564,7 @@ test('bare standing words in ordinary statements, denials, complaints and never-
   }
 })
 
-test('archived retention counts only evictable archived entries, not exempt directives and pinned facts', () => {
+test('archived retention counts only evictable archived entries, not exempt directives and pinned facts', async () => {
   const base = {
     version: 2,
     sessionId: 'retention-session',
@@ -613,7 +613,7 @@ test('context_recall resolves an exact fact id and pages a long fact with factOf
   const long = `Always preserve every safety invariant. ${'do not omit critical deployment detail '.repeat(500)}`
   assert.ok([...long].length > 19_000)
   session.addUser(long)
-  const journal = refreshJournal(measureCtx, config, { session })
+  const journal = await refreshJournal(measureCtx, config, { session })
   const fact = journal.entries.find(item => item.kind === 'directive')
   let definition
   registerRecallTool({
@@ -666,7 +666,7 @@ test('context_recall refuses a tombstoned session and does not rebuild forgotten
   const session = new Session('recall-forgotten-session')
   const secret = 'Always keep the forgotten-session token PELICAN-8842 secret.'
   session.addUser(secret)
-  const journal = setupVerifiedJournal({ stateDir }, session, secret)
+  const journal = await setupVerifiedJournal({ stateDir }, session, secret)
   const factId = journal.entries.find(item => item.text === secret).id
   let definition
   registerRecallTool({

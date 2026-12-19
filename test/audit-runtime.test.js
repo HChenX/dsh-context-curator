@@ -69,28 +69,23 @@ test('F8: process start retries transient OS probe failures, never estimates fro
   assert.equal(noEvidence.identity.procStart, null)
   assert.equal(ownerState(buildLeaseOwner('no-evidence', noEvidence), noEvidence), 'unknown')
 
+  // Our own generation is in-process evidence: it is resolved once (no shell,
+  // no failure) and never re-derived, so a later wall-clock step cannot turn
+  // this process's own lease into "unknown".
   const originalNow = Date.now
+  const before = processStartMillis(process.pid)
+  assert.ok(Number.isFinite(before), 'own start evidence is always available in-process')
+  assert.ok(Math.abs(before - originalNow()) < 120_000,
+    `own start ${before} must be the real process start, not a shifted wall-clock estimate`)
+  const owner = buildLeaseOwner('own-process', leaseEnvironment({ pid: process.pid }))
   Date.now = () => originalNow() + 7 * 24 * 60 * 60 * 1000
   try {
-    const shifted = processStartMillis(process.pid)
-    const env = leaseEnvironment({ pid: process.pid })
-    if (shifted !== null) {
-      assert.ok(Math.abs(shifted - originalNow()) < 120_000,
-        `own start ${shifted} must be the real process start, not a shifted wall-clock estimate`)
-      assert.equal(env.identity.procStart, shifted)
-      const owner = buildLeaseOwner('own-process', env)
-      assert.equal(owner.procStart, shifted)
-      assert.equal(ownerState(owner, env), 'alive')
-    } else if (env.identity.procStart === null) {
-      // Even when OS evidence stays unavailable, the result is fail-closed.
-      assert.equal(ownerState(buildLeaseOwner('own-process', env), env), 'unknown')
-    } else {
-      // A later retry succeeded after the first call exhausted its attempts.
-      // The value must still be real OS evidence, never the shifted wall clock.
-      assert.ok(Math.abs(env.identity.procStart - originalNow()) < 120_000)
-      const owner = buildLeaseOwner('own-process', env)
-      assert.equal(ownerState(owner, env), 'alive')
-    }
+    assert.equal(processStartMillis(process.pid), before,
+      'own start is cached in-process and never re-derived from a shifted wall clock')
+    const shiftedEnv = leaseEnvironment({ pid: process.pid })
+    assert.equal(shiftedEnv.identity.procStart, before)
+    assert.equal(shiftedEnv.identity.startSource, 'uptime')
+    assert.equal(ownerState(owner, shiftedEnv), 'alive')
   } finally {
     Date.now = originalNow
   }

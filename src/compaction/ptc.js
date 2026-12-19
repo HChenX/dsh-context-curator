@@ -17,6 +17,15 @@
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { READ_ONLY_TOOLS } from '../runtime/config.js'
 
+/**
+ * Hard bounds on the per-scan working sets. A long-running program can dispatch
+ * thousands of sub-calls; the returned facts are rendered into a bounded
+ * evidence/health string, so the ledgers must not grow with the scan.
+ */
+const MAX_FILE_LEDGER = 200
+const MAX_COMMANDS = 200
+const MAX_ERRORS = 100
+
 /** Concatenate the text blocks of a content list. */
 function textOf(content) {
   if (!Array.isArray(content)) return ''
@@ -174,6 +183,7 @@ export function collectPtcFacts(session, options = {}) {
   }
   if (predicate !== null) ordered = ordered.filter(call => predicate(call) === true)
   const files = []
+  const seenFilePaths = new Set()
   const fileLedger = new Map()
   const commands = []
   const errors = []
@@ -189,10 +199,12 @@ export function collectPtcFacts(session, options = {}) {
     if (call.isError) {
       const reason = call.text.trim().length > 0 ? clip(call.text, 220) : '(failed without diagnostic text)'
       errors.push({ name: call.name, text: reason, seq: call.seq })
+      if (errors.length > MAX_ERRORS) errors.shift()
       continue
     }
     if (!call.settled) {
       errors.push({ name: call.name, text: '(dispatch did not settle)', seq: call.seq })
+      if (errors.length > MAX_ERRORS) errors.shift()
       continue
     }
     if (args === null) continue
@@ -203,10 +215,17 @@ export function collectPtcFacts(session, options = {}) {
       entry.ops.push(call.name)
       entry.last = call.name
       fileLedger.set(path, entry)
-      if (!files.some(file => file.path === path)) files.push({ path, op: call.name })
+      // Map iteration order is insertion order, so dropping the first key
+      // evicts the oldest path once the ledger reaches its hard bound.
+      if (fileLedger.size > MAX_FILE_LEDGER) fileLedger.delete(fileLedger.keys().next().value)
+      if (!seenFilePaths.has(path)) {
+        seenFilePaths.add(path)
+        files.push({ path, op: call.name })
+      }
     }
     if ((call.name === 'bash' || call.name === 'pwsh') && typeof args.command === 'string') {
       commands.push(clip(args.command, 100))
+      if (commands.length > MAX_COMMANDS) commands.shift()
     }
     if (call.name === 'todo_write' && Array.isArray(args.todos) && call.seq > latestTodoSeq) {
       todos = args.todos

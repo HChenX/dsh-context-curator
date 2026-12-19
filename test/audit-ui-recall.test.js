@@ -105,7 +105,7 @@ function parseLog(lines) {
 // Recall tool
 // ---------------------------------------------------------------------------
 
-test('recallErrorCode classifies known failures and never carries messages or paths', () => {
+test('recallErrorCode classifies known failures and never carries messages or paths', async () => {
   for (const code of ['EBUSY', 'EACCES', 'EPERM', 'STATE_CORRUPT', 'STATE_WRITE_FAILED', 'MEMORY_DELETED']) {
     assert.equal(recallErrorCode(Object.assign(new Error('C:\\secret\\state\\journal.json'), { code })), code)
   }
@@ -117,7 +117,7 @@ test('recallErrorCode classifies known failures and never carries messages or pa
   assert.equal(recallErrorCode(undefined), 'UNKNOWN')
 })
 
-test('recallFailureText formats path-bearing OS errors as fixed text plus the error code only', () => {
+test('recallFailureText formats path-bearing OS errors as fixed text plus the error code only', async () => {
   for (const code of ['EBUSY', 'EACCES', 'EPERM']) {
     const error = Object.assign(
       new Error(`${code}: resource unavailable, open 'C:\\Users\\secret\\state\\sessions\\journal.json'`),
@@ -240,7 +240,7 @@ test('context_recall resolves an exact id even when a result offset is also supp
     const session = new Session('audit-recall-exact-offset')
     session.addUser('Always preserve the audit trail for exact recall lookups.')
     session.addUser('Always preserve the backup schedule for exact recall lookups.')
-    const journal = refreshJournal(measureCtx, config, { session })
+    const journal = await refreshJournal(measureCtx, config, { session })
     const facts = journal.entries.filter(item => item.kind === 'directive')
     assert.equal(facts.length, 2)
     const fact = facts.find(item => item.text.includes('audit trail'))
@@ -824,7 +824,7 @@ async function editNumber(view, id, text) {
 // Pure UI helpers
 // ---------------------------------------------------------------------------
 
-test('settings import/export helpers keep the versioned envelope and validation contract', () => {
+test('settings import/export helpers keep the versioned envelope and validation contract', async () => {
   const plugin = createClientPlugin()
   const { parse, serialize, warnings } = plugin.settingsTransfer
   const modelPolicies = [{
@@ -862,7 +862,7 @@ test('settings import/export helpers keep the versioned envelope and validation 
   assert.ok(warnings({ ...valid, memoryEnabled: false, retainPercent: 23 }, key => key).includes('warning.checkpointAboveTarget'))
 })
 
-test('batch failure messages locate one field and describe multi-field atomic batches', () => {
+test('batch failure messages locate one field and describe multi-field atomic batches', async () => {
   const { batchFailureMessage } = createClientPlugin().settingsTransfer
   const dictionaries = {}
   const plugin = createClientPlugin()
@@ -886,7 +886,7 @@ test('batch failure messages locate one field and describe multi-field atomic ba
   )
 })
 
-test('pending accepted writes overlay the snapshot until the snapshot reflects them', () => {
+test('pending accepted writes overlay the snapshot until the snapshot reflects them', async () => {
   const { reconcilePending } = createClientPlugin().settingsTransfer
   const snapshot = { triggerPercent: 20, targetPercent: 12, memoryEnabled: true }
   const first = reconcilePending(snapshot, { triggerPercent: 60 })

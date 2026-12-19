@@ -1,7 +1,11 @@
 /** Budget derivation and balanced span selection. */
 
 export const SAFETY_RATIO = 0.05
-/** Worst-case token cost of checkpoint framing and the memory authority preamble. */
+/**
+ * Upper bound for checkpoint framing and the memory authority preamble. The
+ * reserve derived from it is a percentage of the target capped here, so this
+ * constant is the maximum on large targets, not a minimum floor on small ones.
+ */
 export const CHECKPOINT_OVERHEAD_TOKENS = 256
 export const DERIVED = Object.freeze({
   standardClear: 0.13,
@@ -40,6 +44,11 @@ export function checkpointBudgetTokens(targetTokens, memoryEnabled) {
   const target = Number.isFinite(targetTokens) && targetTokens > 0 ? Math.floor(targetTokens) : 0
   const summaryTokens = Math.max(128, Math.floor(target * DERIVED.summary))
   const memoryTokens = Math.max(384, Math.floor(target * DERIVED.memory))
+  // Reserve framing proportionally to the target, capped at the declared
+  // worst case. The cap keeps large windows exact; the proportional share
+  // keeps the reference-window budget (and the small synthetic windows used by
+  // recovery tests) feasible instead of reserving a fixed 256-token cost that
+  // can exceed the target itself.
   const checkpointOverheadTokens = Math.min(CHECKPOINT_OVERHEAD_TOKENS, Math.floor(target * 0.02))
   const checkpointReserveTokens = summaryTokens
     + (memoryEnabled === true ? memoryTokens : 0)
@@ -133,7 +142,6 @@ export function selectRange(input) {
       boundary = index
       if (accumulated >= minimumTailTokens) break
     }
-    if (boundary >= nodes.length) boundary = nodes.length - 1
 
     if (typeof input.isToolResult === 'function') {
       // Tool results share the same total retention budget as the ordinary

@@ -21,12 +21,34 @@ const AUTHORITY_LEGEND = 'Use each fact\'s authority and status: active directiv
 const FORGOTTEN = 'Context memory is unavailable because this session was forgotten.'
 
 /**
+ * The journal a read-only recall searches.
+ *
+ * `readJournal` returns the persisted snapshot together with the replay cursor
+ * it was built from. Once that cursor covers every committed event, the
+ * persisted facts are exactly the facts a fresh (still unpersisted) ingest
+ * would produce, so recall reuses them instead of cloning the whole ledger and
+ * re-scanning the log on every call. `ingest` is invoked only when the journal
+ * is behind the session; the result is never written back either way.
+ */
+export function recallJournal(saved, sessionSeq, ingest) {
+  const cursor = Number.isSafeInteger(saved?.cursor) && saved.cursor >= 0 ? saved.cursor : -1
+  const seq = Number(sessionSeq)
+  if (Number.isFinite(seq) && cursor >= seq) return saved
+  return ingest()
+}
+
+/**
  * Reduce a read failure to a bounded classification. Raw Node errors carry
  * absolute state paths in their message; only the code (never the message or
  * path) may be shown to the model.
+ *
+ * A typed state-store failure keeps the internal classification in `code` and
+ * the OS error as `cause`. The model-facing code prefers the native cause:
+ * `EISDIR`/`EACCES`/`EBUSY` tell the operator what actually happened, while the
+ * generic `STATE_READ_FAILED` only says the read did not complete.
  */
 export function recallErrorCode(error) {
-  const candidates = [error?.code, error?.cause?.code]
+  const candidates = [error?.cause?.code, error?.code]
   for (const candidate of candidates) {
     if (typeof candidate === 'string' && SAFE_ERROR_CODE.test(candidate)) return candidate
     if (typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate >= 0) {
@@ -36,19 +58,29 @@ export function recallErrorCode(error) {
   return UNKNOWN_ERROR_CODE
 }
 
-/** Keep the full underlying failure in host logs for diagnostics. */
+/**
+ * Keep the full underlying failure in host logs for diagnostics. When a typed
+ * wrapper carries the OS error as its cause, the native name/message/stack is
+ * logged (it is the actionable one) and the wrapper's own classification is
+ * logged beside it instead of being lost.
+ */
 function reportRecallFailure(ctx, scope, error) {
   try {
     const logger = ctx.logger
-    const detail = error instanceof Error
-      ? { name: error.name, message: error.message, stack: error.stack }
-      : { message: String(error) }
+    const cause = error?.cause instanceof Error ? error.cause : null
+    const detailsOf = value => (value instanceof Error
+      ? { name: value.name, message: value.message, stack: value.stack }
+      : { message: String(value) })
+    const detail = detailsOf(cause ?? error)
     const line = `[context-curator] ${JSON.stringify({
       level: 'warn',
       event: 'recall-read-failed',
       scope,
       at: new Date().toISOString(),
       code: recallErrorCode(error),
+      typedCode: typeof error?.code === 'string' ? error.code : undefined,
+      wrapper: cause === null ? undefined : error?.name,
+      reason: typeof error?.reason === 'string' ? error.reason : undefined,
       ...detail,
     })}`
     if (typeof logger?.warn === 'function') logger.warn(line)
@@ -233,7 +265,13 @@ export function registerRecallTool(ctx, readConfig) {
         if (saved.tombstoned === true || readJournalTombstone(config, agent.session) !== null) {
           return Promise.resolve({ text: FORGOTTEN })
         }
-        const current = ingestJournal(saved, ctx, agent, config.memory ?? {})
+        // Read-only recall must stay cheap: re-ingesting an up-to-date journal
+        // clones the whole ledger and replays the log for no new facts.
+        const current = recallJournal(
+          saved,
+          agent.session.seq,
+          () => ingestJournal(saved, ctx, agent, config.memory ?? {}),
+        )
         if (readJournalTombstone(config, agent.session) !== null) {
           return Promise.resolve({ text: FORGOTTEN })
         }

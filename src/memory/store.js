@@ -443,6 +443,13 @@ export async function mutateJournal(config, session, operation, options = {}) {
     if (readJournalTombstone(config, session) !== null) {
       throw memoryDeletedError('context-curator: that session was forgotten; its memory cannot be mutated')
     }
+    // An operation that reports no durable change (for example re-observing an
+    // identical model candidate) must not rewrite the journal. The returned
+    // journal is the unchanged snapshot, so callers never see audit records
+    // that were not persisted.
+    if (result.changed === false) {
+      return { journal: before, record: result.record }
+    }
     writeJournal(config, session, result.journal)
     return { journal: result.journal, record: result.record }
   }, {

@@ -82,6 +82,58 @@ test('image replacement is projected immutably and validates its targets', () =>
   assert.throws(() => imageOffloadProjection.project({ element: 'image/offload', data: { targets: [] } }, context), /nonempty targets/)
 })
 
+test('a requested image index past the last image reports the actual matched and requested counts', () => {
+  const session = new ImageSession()
+  const original = session.deriveEventMessage(session.events[0])
+  // Offloading [0, 2] matches image 0 only; image index 2 does not exist. The
+  // failure must state the real counts instead of interpolating `indexes[selected]`.
+  assert.throws(
+    () => offloadMessageImages(original, [0, 2]),
+    /1 of 2 requested image indexes were applied; the message contains 2 image occurrence/,
+  )
+  assert.throws(() => offloadMessageImages(original, [5]), /0 of 1 requested image indexes were applied/)
+  assert.throws(() => offloadMessageImages(undefined, [0]), /not a message object/)
+})
+
+test('a target whose message cannot be derived fails with a controlled seq-scoped error', () => {
+  const context = {
+    baseSeq: 0,
+    events: [{ seq: 0, type: 'tool/result', data: { message: null } }],
+    nodes: [0],
+    messages: new Map(),
+  }
+  // `context.messages` has no entry and the event payload has no message:
+  // the projection must throw a controlled image/offload error, not a raw
+  // TypeError from reading `.content` of undefined.
+  assert.throws(
+    () => imageOffloadProjection.project(
+      { type: 'image/offload', data: { targets: [{ seq: 0, imageIndexes: [0] }] } },
+      context,
+    ),
+    error => error instanceof Error
+      && /image\/offload: target seq 0 has no derivable message/.test(error.message),
+  )
+})
+
+test('image offload derivation failures never throw out of the request-error hook', () => {
+  const session = new ImageSession()
+  assert.equal(offloadOldestImages({
+    eventAt() { throw new Error('event log unreadable') },
+    deriveEventMessage: event => event,
+    append() {},
+  }, [0], 1), false)
+  assert.equal(offloadOldestImages({
+    eventAt: seq => session.eventAt(seq),
+    deriveEventMessage() { throw new Error('projection failed') },
+    append() {},
+  }, [0], 1), false)
+  assert.equal(offloadOldestImages({
+    eventAt: seq => session.eventAt(seq),
+    deriveEventMessage: event => session.deriveEventMessage(event),
+    append() { throw new Error('append rejected') },
+  }, [0], 1), false)
+})
+
 test('projected messages are deeply frozen detached copies and leave their sources untouched', () => {
   const session = new ImageSession()
   const original = session.deriveEventMessage(session.events[0])

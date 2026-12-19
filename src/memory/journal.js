@@ -10,14 +10,16 @@
 import { createHash } from 'node:crypto'
 import { collectSpanFacts, currentGoal, extractLedgerFromMessages, renderLedgerBlock } from './memory.js'
 import { classifyUserText } from './facts.js'
+import { isSessionLeaseHeld } from '../runtime/lease.js'
 import {
   emptyJournal,
   journalDirectory,
   journalFile,
   journalTombstone,
   mutateJournal,
-  readJournal,
+  readJournal as readStoredJournal,
   readJournalTombstone,
+  withMemoryLease,
   writeJournal,
   writeJournalTombstone,
 } from './store.js'
@@ -28,10 +30,24 @@ export {
   journalFile,
   journalTombstone,
   mutateJournal,
-  readJournal,
   readJournalTombstone,
   writeJournal,
   writeJournalTombstone,
+}
+
+/**
+ * Read one session's journal through the shared store, with the owning session
+ * id normalized to a string.
+ *
+ * Host session ids are not guaranteed to be strings. Seeding an empty journal
+ * with a non-string id would write a payload that the next read rejects as
+ * STATE_CORRUPT, disguising a caller input problem as damaged state. Every
+ * read path here therefore addresses the String form of the id.
+ */
+export function readJournal(config, session) {
+  return readStoredJournal(config, {
+    id: String(session?.id ?? session?.sessionId ?? 'session'),
+  })
 }
 
 const JOURNAL_VERSION = 2
@@ -42,6 +58,21 @@ const OMISSIONS_ITEM_ID = 'M-OMISSIONS'
 
 function digest(value) {
   return createHash('sha256').update(String(value)).digest('hex').slice(0, 20)
+}
+
+/**
+ * Accept an externally held lease only when it is still the live owner of this
+ * exact config/session lock. Anything else (released, replaced, another
+ * session, another state directory, malformed) is treated as absent so the
+ * refresh competes for the lock instead of silently skipping mutual exclusion.
+ */
+function reusableLease(config, sessionId, lease) {
+  if (lease === null || typeof lease !== 'object') return undefined
+  try {
+    return isSessionLeaseHeld(config, sessionId, lease) ? lease : undefined
+  } catch {
+    return undefined
+  }
 }
 
 function entry(kind, key, text, fields = {}) {
@@ -107,6 +138,7 @@ function todoContentOf(entry) {
   const text = String(entry.text ?? '')
   if (text.startsWith('[in progress] ')) return text.slice('[in progress] '.length)
   if (text.startsWith('[open] ')) return text.slice('[open] '.length)
+  if (text.startsWith('[completed] ')) return text.slice('[completed] '.length)
   return text
 }
 
@@ -208,6 +240,10 @@ function applyTodoSnapshot(journal, snapshot) {
       existing.lastSeenSeq = seq
       existing.occurrenceClosed = true
       existing.todoContent = content
+      // A completed occurrence that stays resident (pinned todos are never
+      // archived) must not keep advertising itself as open. Only the display
+      // text changes; pinning, status and revision are untouched.
+      existing.text = `[completed] ${content}`
     }
   }
   archiveMissing(journal.entries, 'todo', keep)
@@ -566,57 +602,81 @@ export function renderRecall(result) {
   return lines.join('\n')
 }
 
-/** Refresh and persist the journal before any checkpoint that references it. */
-export function refreshJournal(ctx, config, agent, previous) {
+/**
+ * Refresh and persist the journal before any checkpoint that references it.
+ *
+ * The read -> ingest -> write cycle is one atomic read-modify-write with the
+ * operator mutations (forget/pin/supersede) and deletion, so it runs entirely
+ * inside the per-session writer lease. Without that lease a concurrent
+ * `scripts/memory.mjs forget` could be silently rolled back by a refresh that
+ * re-ingested the append-only log from a stale snapshot. A caller that already
+ * owns the live lease (the compaction serializer) passes it as
+ * `options.lease`; the handle is verified and reused instead of deadlocking on
+ * a second acquisition.
+ */
+export async function refreshJournal(ctx, config, agent, previous, options = {}) {
   const session = agent.session
-  // Deletion is durable intent. A lease only excludes concurrent transactions;
-  // it does not make a later refresh allowed to rebuild forgotten facts merely
-  // because the JSON file is gone.
-  if (readJournalTombstone(config, session) !== null) {
-    return { ...emptyJournal(session.id), tombstoned: true, legacyMigrated: true }
-  }
-  const before = previous ?? readJournal(config, session)
-  const seeded = structuredClone(before)
-  if (seeded.entries.length === 0) {
-    // A pre-0.5 ledger lived only inside checkpoints. Those checkpoints are
-    // model output, not user-authored authority. Preserve old items once as
-    // unverified archived candidates for export/recall; never promote copied
-    // <context-ledger> text into protected user memory.
-    const legacyMessages = []
-    for (let seq = 0; seq < Number(session.seq); seq += 1) {
-      const event = session.eventAt(seq)
-      if (event?.type !== 'user/message' || event.data?.role !== 'user') continue
-      if (event.data?.source?.kind !== 'compact-checkpoint') continue
-      legacyMessages.push(event.data)
+  // Normalize once and address every journal/tombstone path with the String
+  // id, so a non-string host id can never be persisted into the payload and
+  // later rejected as STATE_CORRUPT.
+  const sessionId = String(session.id ?? session.sessionId ?? 'session')
+  const target = { id: sessionId }
+  return withMemoryLease(config, sessionId, async () => {
+    // Deletion is durable intent. Holding the lease excludes a concurrent
+    // writer; it does not make a later refresh allowed to rebuild forgotten
+    // facts merely because the JSON file is gone.
+    if (readJournalTombstone(config, target) !== null) {
+      return { ...emptyJournal(sessionId), tombstoned: true, legacyMigrated: true }
+    }
+    const before = previous ?? readJournal(config, target)
+    const seeded = structuredClone(before)
+    if (typeof seeded.sessionId !== 'string' || seeded.sessionId.trim().length === 0) {
+      seeded.sessionId = sessionId
     }
     if (!seeded.legacyMigrated) {
-      const legacy = extractLedgerFromMessages(legacyMessages)
-      for (const item of legacy?.items ?? []) {
-        if (item === null || typeof item !== 'object' || typeof item.kind !== 'string'
-          || typeof item.text !== 'string') continue
-        const migrated = {
-          id: `L-${digest(`${String(item.id ?? '')}\u0000${item.kind}\u0000${item.text}`)}`,
-          kind: 'legacy',
-          legacyKind: item.kind,
-          text: item.text,
-          origin: 'model-checkpoint',
-          authority: 'unverified',
-          status: 'archived',
-          pinned: false,
-          protected: false,
-          revision: 1,
-          sourceSeq: Number.isSafeInteger(item.sourceSeq) ? item.sourceSeq : null,
-          updatedAt: new Date().toISOString(),
+      // A pre-0.5 ledger lived only inside checkpoints. Those checkpoints are
+      // model output, not user-authored authority. Preserve old items once as
+      // unverified archived candidates for export/recall; never promote copied
+      // <context-ledger> text into protected user memory. The scan runs only on
+      // the one refresh that performs the migration, so a migrated journal does
+      // not rescan the whole log on every checkpoint. A journal that already
+      // has entries is left untouched, exactly as before.
+      if (seeded.entries.length === 0) {
+        const legacyMessages = []
+        for (let seq = 0; seq < Number(session.seq); seq += 1) {
+          const event = session.eventAt(seq)
+          if (event?.type !== 'user/message' || event.data?.role !== 'user') continue
+          if (event.data?.source?.kind !== 'compact-checkpoint') continue
+          legacyMessages.push(event.data)
         }
-        upsert(seeded.entries, migrated)
+        const legacy = extractLedgerFromMessages(legacyMessages)
+        for (const item of legacy?.items ?? []) {
+          if (item === null || typeof item !== 'object' || typeof item.kind !== 'string'
+            || typeof item.text !== 'string') continue
+          const migrated = {
+            id: `L-${digest(`${String(item.id ?? '')}\u0000${item.kind}\u0000${item.text}`)}`,
+            kind: 'legacy',
+            legacyKind: item.kind,
+            text: item.text,
+            origin: 'model-checkpoint',
+            authority: 'unverified',
+            status: 'archived',
+            pinned: false,
+            protected: false,
+            revision: 1,
+            sourceSeq: Number.isSafeInteger(item.sourceSeq) ? item.sourceSeq : null,
+            updatedAt: new Date().toISOString(),
+          }
+          upsert(seeded.entries, migrated)
+        }
       }
+      seeded.legacyMigrated = true
     }
-  }
-  if (!seeded.legacyMigrated) seeded.legacyMigrated = true
-  const next = ingestJournal(seeded, ctx, agent, config.memory ?? {})
-  if (readJournalTombstone(config, session) !== null) {
-    return { ...emptyJournal(session.id), tombstoned: true, legacyMigrated: true }
-  }
-  writeJournal(config, session, next)
-  return next
+    const next = ingestJournal(seeded, ctx, agent, config.memory ?? {})
+    if (readJournalTombstone(config, target) !== null) {
+      return { ...emptyJournal(sessionId), tombstoned: true, legacyMigrated: true }
+    }
+    writeJournal(config, target, next)
+    return next
+  }, { purpose: 'memory-refresh', lease: reusableLease(config, sessionId, options.lease) })
 }

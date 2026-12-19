@@ -486,6 +486,11 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     assert.ok(committedLedger?.items.some(item => item.kind === 'directive'), 'committed ledger framing remains parseable')
     assert.equal(session.events.at(-1).type, 'compaction/end')
     assert.equal(session.events.at(-1).data.error, undefined)
+    // The memory refresh inside this compaction reused the serializer's own
+    // lease (a second acquisition would have failed with MEMORY_IN_USE and the
+    // checkpoint above would not exist), and the reuse entry is cleaned up when
+    // the task releases the lock.
+    assert.equal(engine.memoryLeases.size, 0, 'the released compaction lease leaves no table entry behind')
   assert.equal(flushes.length, 2, 'the opening intent is flushed before summarization and the commit after it')
     const health = engine.sessionHealth.get(session.id)
     assert.equal(health.phase, 'idle')

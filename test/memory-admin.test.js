@@ -36,7 +36,7 @@ test('operator listing, export and deletion never touch a session while its loca
   const config = { stateDir: root, memory: { enabled: true } }
   const session = new Session()
   session.addUser('Always keep the private API stable.')
-  refreshJournal(ctx, config, { session })
+  await refreshJournal(ctx, config, { session })
   saveStagingNotes(config, session.id, 'a'.repeat(64), ['private partial note'], 1)
   writeFocusSnapshot(config, session, { version: 1, cursor: 1, tailDigest: 'x' })
   const omitted = saveOmission(config, session.id, {
@@ -68,7 +68,7 @@ test('operator listing, export and deletion never touch a session while its loca
   assert.deepEqual(removed, { journalDeleted: true, stagesDeleted: 1, omissionsDeleted: 1 })
   assert.equal(readOmission(config, session.id, omitted.id).status, 'forgotten')
   assert.deepEqual(listStoredSessions(config), [])
-  const afterDeletion = refreshJournal(ctx, config, { session })
+  const afterDeletion = await refreshJournal(ctx, config, { session })
   assert.equal(afterDeletion.tombstoned, true)
   assert.equal(afterDeletion.entries.length, 0)
   assert.deepEqual(listStoredSessions(config), [], 'refresh must not recreate a forgotten journal')

@@ -1,7 +1,7 @@
 /** Operator-facing inspection, export and deletion of curator private state. */
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { deleteFocusSnapshot } from '../focus/focus-store.js'
 import { deleteOmissionRecords } from '../compaction/omissions.js'
@@ -64,17 +64,6 @@ function assertNotDeleted(config, sessionId, message) {
   if (readTombstone(config, sessionId) !== null) throw deletedError(message)
 }
 
-function embeddedSessionId(file) {
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    if (typeof parsed?.sessionId === 'string') return parsed.sessionId
-    if (typeof parsed?.payload?.sessionId === 'string') return parsed.payload.sessionId
-  } catch {
-    // The callers report malformed journals through the normal reader.
-  }
-  return null
-}
-
 export function listStoredSessions(config) {
   const directory = journalDirectory(config)
   let names
@@ -89,7 +78,13 @@ export function listStoredSessions(config) {
     const tombstoneFile = file.replace(/\.json$/, '.tombstone')
     const fallbackId = name.slice(0, -'.json'.length)
     try {
-      const embedded = embeddedSessionId(file)
+      // One parse per file: the shared document reader both validates the
+      // document and exposes the embedded owner id, so listing must not
+      // JSON.parse the same bytes a second time just to discover it.
+      const result = readJournalFile(file, fallbackId, { allowMismatchedSession: true })
+      if (result.status === 'missing') continue
+      const parsed = result.payload
+      const embedded = typeof parsed?.sessionId === 'string' ? parsed.sessionId : null
       // The filename is the digest of the owning session id. A document that
       // names a different owner has been misplaced or copied here; never list
       // it as the session its filename would suggest.
@@ -105,9 +100,6 @@ export function listStoredSessions(config) {
         const marker = readTombstoneDocument(tombstoneFile, effectiveId, { allowMismatchedSession: true }).payload
         if (marker.sessionId === undefined || marker.sessionId === effectiveId) continue
       }
-      const result = readJournalFile(file, effectiveId, { allowMismatchedSession: true })
-      if (result.status === 'missing') continue
-      const parsed = result.payload
       if (parsed?.version !== 2 || !Array.isArray(parsed.entries)) {
         sessions.push({ sessionId: null, file, corrupt: true, errorCode: 'STATE_CORRUPT' })
         continue
@@ -122,18 +114,20 @@ export function listStoredSessions(config) {
         schemaVersion: result.document?.schemaVersion ?? 2,
       })
     } catch (error) {
-      if (error instanceof StateStoreError) {
-        sessions.push({
-          sessionId: null,
-          file,
-          corrupt: error.code === 'STATE_CORRUPT',
-          unsupported: error.code === 'STATE_NEWER' || error.code === 'STATE_UNSUPPORTED',
-          newer: error.code === 'STATE_NEWER',
-          errorCode: error.code,
-        })
-      } else {
-        sessions.push({ sessionId: null, file, corrupt: true, errorCode: 'STATE_CORRUPT' })
-      }
+      // Preserve the real failure code. Only an actual integrity/schema
+      // violation is STATE_CORRUPT; an I/O or permission failure must not be
+      // reported as damaged state.
+      const code = typeof error?.code === 'string' && error.code.length > 0
+        ? error.code
+        : 'STATE_CORRUPT'
+      sessions.push({
+        sessionId: null,
+        file,
+        corrupt: code === 'STATE_CORRUPT',
+        unsupported: code === 'STATE_NEWER' || code === 'STATE_UNSUPPORTED',
+        newer: code === 'STATE_NEWER',
+        errorCode: code,
+      })
     }
   }
   return sessions

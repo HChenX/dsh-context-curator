@@ -13,6 +13,7 @@ const isIndex = value => typeof value === 'number' && Number.isSafeInteger(value
 const isRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value)
 
 export function offloadMessageImages(message, indexes) {
+  if (!isRecord(message)) throw new Error('image/offload: the message to project is not a message object')
   let imageIndex = 0
   let selected = 0
   const visit = blocks => {
@@ -33,7 +34,15 @@ export function offloadMessageImages(message, indexes) {
     return next ?? blocks
   }
   const content = visit(Array.isArray(message.content) ? message.content : [])
-  if (selected !== indexes.length) throw new Error(`image/offload: image index ${indexes[selected]} does not exist`)
+  if (selected !== indexes.length) {
+    // `indexes[selected]` is undefined here by definition: the requested index
+    // that ran out of images is exactly the one that could not be matched.
+    // Report the actual counts instead of interpolating an undefined index.
+    throw new Error(
+      `image/offload: ${selected} of ${indexes.length} requested image indexes were applied; `
+      + `the message contains ${imageIndex} image occurrence(s)`,
+    )
+  }
   // A message projection must publish an immutable copy (DSH's message
   // contract). Freeze a detached clone so the returned message and every
   // nested block are deeply frozen without freezing or otherwise mutating the
@@ -71,6 +80,9 @@ export const imageOffloadProjection = {
         previous = index
       }
       const message = context.messages.get(seq) ?? (source.type === 'user/message' ? source.data : source.data.message)
+      if (!isRecord(message)) {
+        throw new Error(`image/offload: target seq ${seq} has no derivable message to project`)
+      }
       messages.set(seq, offloadMessageImages(message, target.imageIndexes))
     }
     return messages
@@ -82,8 +94,22 @@ export const imageOffloadProjection = {
  * count all image occurrences (including already offloaded ones) per message.
  */
 export function offloadOldestImages(session, sourceEventSeqs, requested) {
-  let remaining = Number.isSafeInteger(requested) && requested > 0 ? requested : 0
-  if (remaining === 0) return false
+  const remainingRequested = Number.isSafeInteger(requested) && requested > 0 ? requested : 0
+  if (remainingRequested === 0) return false
+  // This runs inside the host's `agent/request-error` hook. Deriving messages
+  // from the session can throw (for example a corrupted projection or an
+  // append rejection), and a throwing hook replaces the original provider
+  // failure with a hook error. Fail closed instead: report that nothing was
+  // recorded so the caller can retry or surface the untouched original error.
+  try {
+    return appendOldestImageOffloads(session, sourceEventSeqs, remainingRequested)
+  } catch {
+    return false
+  }
+}
+
+function appendOldestImageOffloads(session, sourceEventSeqs, requested) {
+  let remaining = requested
   const targets = []
   for (const seq of sourceEventSeqs ?? []) {
     if (remaining === 0) break
@@ -106,10 +132,6 @@ export function offloadOldestImages(session, sourceEventSeqs, requested) {
     if (imageIndexes.length > 0) targets.push({ seq, imageIndexes })
   }
   if (targets.length === 0) return false
-  try {
-    session.append('image/offload', { targets })
-  } catch {
-    return false
-  }
+  session.append('image/offload', { targets })
   return true
 }

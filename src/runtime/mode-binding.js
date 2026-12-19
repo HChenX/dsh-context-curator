@@ -9,7 +9,9 @@
  * preflight original it was about to replace) are disarmed so native
  * compaction stays off while ownership remains recoverable. Only teardown
  * restores the original. A declaration that a third party replaced or mutated
- * is never overwritten.
+ * is never overwritten. Host callbacks are awaited under a bounded deadline so
+ * a stuck loader fiber can neither hang takeover forever nor hold ownership
+ * indefinitely.
  *
  * The structural contract below is intentionally narrower than "any preset
  * shaped object". It is the shipped DSH 0.3.0-rc.2 preset shape. A mismatch is
@@ -50,6 +52,55 @@ export class TakeoverError extends Error {
 
 function incompatible(reason, message, details = {}) {
   return new TakeoverError('CURATOR_TAKEOVER_INCOMPATIBLE', reason, message, details)
+}
+
+/** Host callbacks that can hang a takeover forever are bounded by this deadline. */
+const HOST_TIMEOUT_MS = 5000
+
+function hostTimeout(operation, timeoutMs) {
+  return new TakeoverError(
+    'CURATOR_TAKEOVER_UPDATE_FAILED',
+    'host-timeout',
+    `context-curator: the host did not settle ${operation} within ${timeoutMs}ms`,
+    { operation, timeoutMs },
+  )
+}
+
+/**
+ * Await one host callback under a bounded deadline. DSH's loader and Include
+ * tree are cooperative: a fiber that never settles would otherwise hang the
+ * takeover forever and keep `_binding` occupied. A callback that settles after
+ * the deadline is detached so its late rejection cannot surface as an unhandled
+ * rejection once the operation has already failed.
+ */
+async function withHostDeadline(run, options = {}) {
+  const operation = typeof options.operation === 'string' ? options.operation : 'host operation'
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : HOST_TIMEOUT_MS
+  let timer
+  const task = Promise.resolve().then(run)
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(hostTimeout(operation, timeoutMs)), timeoutMs)
+    timer.unref?.()
+  })
+  try {
+    return await Promise.race([task, deadline])
+  } catch (error) {
+    task.catch(() => undefined)
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Fingerprint of a live declaration, or null when the loader cannot be read. */
+function liveDigestOf(loader, id) {
+  try {
+    return fingerprint(findEntry(loader, id)?.options?.config)
+  } catch {
+    return null
+  }
 }
 
 /** Stable, cycle-safe fingerprint used to detect in-place third-party edits. */
@@ -188,7 +239,9 @@ function planCompactionGroup(group, topLevelIndex) {
       }
       continue
     }
-    if (NATIVE_BACKENDS.includes(row.name)) {
+    // BASIC was consumed above, so only the remaining native mutators can
+    // reach this check.
+    if (row.name === PRUNER_ENGINE || row.name === IMAGE_ENGINE) {
       const expectedId = NATIVE_IDS.get(row.name)
       if (row.id !== expectedId) {
         throw incompatible('unexpected-native-mutator', `native mutator ${row.name} has an unexpected id`)
@@ -207,7 +260,7 @@ function planCompactionGroup(group, topLevelIndex) {
   }
 
   if (curatorIndex !== -1) {
-    if (basicIndex !== -1 || basicDisabled) {
+    if (basicIndex !== -1) {
       throw incompatible('mixed-compaction-providers', 'a preset declares both the native provider and Curator')
     }
     // A preset that already names Curator can still carry active native
@@ -409,12 +462,21 @@ export function findEntry(loader, id) {
 }
 
 /** Wait for the owning Include tree (when present) to apply the edit. */
-async function settleEntry(loader, id) {
-  await loader.await?.()
+async function settleEntry(loader, id, options = {}) {
+  const settle = run => withHostDeadline(run, {
+    operation: 'loader.await',
+    timeoutMs: options.hostTimeoutMs,
+  })
+  if (typeof loader?.await === 'function') await settle(() => loader.await())
   const entry = findEntry(loader, id)
   const tree = entry?.parent?.tree
-  if (tree !== undefined && typeof tree.flush === 'function') await tree.flush()
-  await loader.await?.()
+  if (tree !== undefined && typeof tree.flush === 'function') {
+    await withHostDeadline(() => tree.flush(), {
+      operation: 'tree.flush',
+      timeoutMs: options.hostTimeoutMs,
+    })
+  }
+  if (typeof loader?.await === 'function') await settle(() => loader.await())
   return findEntry(loader, id)
 }
 
@@ -496,10 +558,12 @@ export function planLoadedPresets(loader, baselines = new Map()) {
  * fail-closed companion to planning: it never writes the original active-native
  * declaration back and never overwrites third-party content or a declaration
  * this runtime no longer owns. Successful writes are registered as owned
- * bindings whose `original` is still restorable by teardown.
+ * bindings whose `original` is still restorable by teardown. `uninspectable`
+ * marks a loader that could not even be enumerated, which callers must treat as
+ * "fail-closed not proven" rather than success.
  */
 export async function disarmLoadedPresets(loader, report = () => {}, options = {}) {
-  const result = { bindings: new Map(), disarmed: [], skipped: [], failed: [] }
+  const result = { bindings: new Map(), disarmed: [], skipped: [], failed: [], uninspectable: false }
   if (loader === undefined || loader === null || typeof loader.update !== 'function'
     || !isRecord(loader.store)) return result
   const existing = options.bindings instanceof Map ? options.bindings : new Map()
@@ -507,7 +571,15 @@ export async function disarmLoadedPresets(loader, report = () => {}, options = {
   let entries
   try {
     entries = loaderEntries(loader)
-  } catch {
+  } catch (error) {
+    // Fail-closed cannot be proven when the loader cannot be enumerated. Report
+    // it and mark the result uninspectable instead of returning a silently
+    // empty (ostensibly clean) result that callers might read as success.
+    result.uninspectable = true
+    report('mode-disarm-failed', {
+      reason: 'entries-unavailable',
+      error: error instanceof Error ? error.message : String(error),
+    })
     return result
   }
   for (const entry of entries) {
@@ -554,8 +626,11 @@ export async function disarmLoadedPresets(loader, report = () => {}, options = {
     }
     options.onUpdateStart?.(id, [liveDigest, targetDigest])
     try {
-      await loader.update(id, { config: target.config })
-      const applied = await settleEntry(loader, id)
+      await withHostDeadline(() => loader.update(id, { config: target.config }), {
+        operation: 'loader.update',
+        timeoutMs: options.hostTimeoutMs,
+      })
+      const applied = await settleEntry(loader, id, options)
       if (fingerprint(applied?.options?.config) !== targetDigest) {
         throw new Error('loader did not retain the fail-closed declaration content')
       }
@@ -566,8 +641,10 @@ export async function disarmLoadedPresets(loader, report = () => {}, options = {
       result.disarmed.push(id)
       report('mode-disarmed', { entry: id })
     } catch (error) {
-      const after = fingerprint(findEntry(loader, id)?.options?.config)
-      if (after === targetDigest) {
+      // The loader may be unenumerable here; a null digest is never treated as
+      // the expected content, so the entry stays an explicit failure.
+      const after = liveDigestOf(loader, id)
+      if (after !== null && after === targetDigest) {
         const binding = makeBinding()
         binding.applied = target.config
         binding.appliedDigest = targetDigest
@@ -615,8 +692,11 @@ async function rollbackApplied(loader, bindings, report = () => {}, options = {}
     }
     options.onUpdateStart?.(id, [saved.appliedDigest, targetDigest])
     try {
-      await loader.update(id, { config: target.config })
-      const disarmedEntry = await settleEntry(loader, id)
+      await withHostDeadline(() => loader.update(id, { config: target.config }), {
+        operation: 'loader.update',
+        timeoutMs: options.hostTimeoutMs,
+      })
+      const disarmedEntry = await settleEntry(loader, id, options)
       if (fingerprint(disarmedEntry?.options?.config) !== targetDigest) {
         throw new Error('loader did not install the fail-closed declaration content')
       }
@@ -625,8 +705,8 @@ async function rollbackApplied(loader, bindings, report = () => {}, options = {}
       reportResult.disarmed.push(id)
       report('mode-disarmed', { entry: id })
     } catch (error) {
-      const after = fingerprint(findEntry(loader, id)?.options?.config)
-      if (after === targetDigest) {
+      const after = liveDigestOf(loader, id)
+      if (after !== null && after === targetDigest) {
         // The host may have installed the declaration before reporting an
         // error. The postcondition is what matters; own that exact content.
         saved.applied = target.config
@@ -692,7 +772,10 @@ function scanPresetNativeResiduals(loader) {
  */
 export async function bindLoadedPresetsDetailed(loader, report = () => {}, options = {}) {
   assertLoader(loader)
-  await loader.await()
+  await withHostDeadline(() => loader.await(), {
+    operation: 'loader.await',
+    timeoutMs: options.hostTimeoutMs,
+  })
   const plans = planLoadedPresets(loader, options.baselines)
   const bindings = new Map()
   const coverage = []
@@ -749,8 +832,11 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
       options.onUpdateStart?.(plan.entryId, [plan.liveDigest, plan.appliedDigest])
       let ownUpdateActive = true
       try {
-        await loader.update(plan.entryId, { config: plan.applied })
-        const appliedEntry = await settleEntry(loader, plan.entryId)
+        await withHostDeadline(() => loader.update(plan.entryId, { config: plan.applied }), {
+          operation: 'loader.update',
+          timeoutMs: options.hostTimeoutMs,
+        })
+        const appliedEntry = await settleEntry(loader, plan.entryId, options)
         if (fingerprint(appliedEntry?.options?.config) !== plan.appliedDigest) {
           throw new Error('loader did not retain the applied declaration content')
         }
@@ -776,7 +862,10 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
       // declarations this call wrote, and still-exact preflight originals that
       // this call was about to write, are disarmed; third-party content is
       // never rewritten.
-      const failedDigest = fingerprint(findEntry(loader, plan.entryId)?.options?.config)
+      // The loader may be unenumerable inside this catch; a null digest is
+      // treated as an unverifiable declaration, never as owned content.
+      const failedDigest = liveDigestOf(loader, plan.entryId)
+      const conflict = error?.code === 'CURATOR_TAKEOVER_CONFLICT'
       if (updateAttempted && failedDigest === plan.appliedDigest) {
         bindings.set(plan.entryId, {
           original: plan.original,
@@ -800,7 +889,10 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
           ...(appliedState === 'inactive' ? { disarmOnly: true } : {}),
         })
       }
-      const externallyModified = updateAttempted
+      // A declaration a third party replaced before this call wrote anything
+      // is an external modification too: reporting it lets the caller's
+      // fail-closed sweep skip it instead of rewriting third-party content.
+      const externallyModified = (updateAttempted || conflict)
         && failedDigest !== plan.appliedDigest
         && failedDigest !== plan.originalDigest
         && failedDigest !== plan.liveDigest
@@ -818,7 +910,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         if (saved !== undefined) leftovers.set(id, saved)
       }
       const cause = error instanceof Error ? error.message : String(error)
-      const conflict = error?.code === 'CURATOR_TAKEOVER_CONFLICT'
+      const causeIsTimeout = error?.reason === 'host-timeout'
       const incompleteRollback = rollback.failed.length > 0 || rollback.skipped.length > 0
       // failClosed describes the actual resulting state of every loaded preset
       // declaration, not merely whether rollback reported success. A conflict
@@ -835,7 +927,9 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         incompleteRollback ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED' : 'CURATOR_TAKEOVER_UPDATE_FAILED',
         incompleteRollback
           ? 'rollback-incomplete'
-          : conflict ? 'declaration-changed-during-takeover' : 'apply-failed-disarmed',
+          : conflict ? 'declaration-changed-during-takeover'
+            : causeIsTimeout ? 'host-timeout'
+              : 'apply-failed-disarmed',
         `context-curator: preset takeover failed for ${plan.entryId}: ${cause}`
           + (incompleteRollback
             ? `; fail-closed disarm incomplete (skipped: ${rollback.skipped.join(', ') || 'none'}; failed: ${rollback.failed.join(', ') || 'none'})`
@@ -851,6 +945,10 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
           failClosed,
           residualNative: residualNative ?? [],
           residualInspection: residualNative !== null,
+          ...(causeIsTimeout ? {
+            operation: error?.details?.operation ?? null,
+            timeoutMs: error?.details?.timeoutMs ?? null,
+          } : {}),
         },
       )
       wrapped.leftovers = leftovers
@@ -1022,20 +1120,20 @@ export function probeRootOwnership(loader, options = {}) {
     result.source = 'store'
   }
   for (const entry of entries) {
-    const options = entry?.options
-    if (!isRecord(options) || options.group === true) continue
-    const name = options.name
+    const entryOptions = entry?.options
+    if (!isRecord(entryOptions) || entryOptions.group === true) continue
+    const name = entryOptions.name
     if (typeof name !== 'string' || name.length === 0) continue
     result.scanned += 1
     let disabled
     try {
-      disabled = entry.disabled !== undefined ? Boolean(entry.disabled) : options.disabled === true
+      disabled = entry.disabled !== undefined ? Boolean(entry.disabled) : entryOptions.disabled === true
     } catch (error) {
       return {
         ...result,
         code: 'CURATOR_TAKEOVER_UNSUPPORTED',
         reason: 'conditional-root-row',
-        message: `cannot evaluate enablement of root row ${options.id ?? name}: ${error instanceof Error ? error.message : String(error)}`,
+        message: `cannot evaluate enablement of root row ${entryOptions.id ?? name}: ${error instanceof Error ? error.message : String(error)}`,
       }
     }
     if (disabled) continue
@@ -1112,7 +1210,14 @@ export function probeRootOwnership(loader, options = {}) {
 /** Restore only declarations whose config is still the exact edit we applied. */
 export async function restoreLoadedPresets(loader, originals, report = () => {}, options = {}) {
   const result = { restored: [], skipped: [], failed: [] }
-  if (originals === undefined || originals === null || !isRecord(loader?.store)) return result
+  if (originals === undefined || originals === null) return result
+  if (!isRecord(loader?.store) || typeof loader.update !== 'function') {
+    // Restore cannot run without a usable loader. Report it so callers do not
+    // read the empty result as "nothing to restore"; their ownership coverage
+    // check still fails closed on the unreleased entries.
+    report('mode-restore-failed', { reason: 'loader-unavailable' })
+    return result
+  }
 
   // Restore in reverse if an earlier restore makes the loader unstable.
   for (const [id, saved] of [...originals.entries()].reverse()) {
@@ -1129,8 +1234,11 @@ export async function restoreLoadedPresets(loader, originals, report = () => {},
     }
     options.onUpdateStart?.(id, [saved.appliedDigest, saved.originalDigest])
     try {
-      await loader.update(id, { config: saved.original })
-      const restoredEntry = await settleEntry(loader, id)
+      await withHostDeadline(() => loader.update(id, { config: saved.original }), {
+        operation: 'loader.update',
+        timeoutMs: options.hostTimeoutMs,
+      })
+      const restoredEntry = await settleEntry(loader, id, options)
       if (fingerprint(restoredEntry?.options?.config) !== saved.originalDigest) {
         throw new Error('loader did not install the restored declaration content')
       }

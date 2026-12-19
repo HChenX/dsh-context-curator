@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   ingestJournal,
+  journalFile,
   mutateJournal,
   readJournal,
   recallEntries,
@@ -43,14 +44,14 @@ const ctx = {
   },
 }
 
-test('only explicit standing language is extracted; ordinary requests do not grow long-term memory', () => {
+test('only explicit standing language is extracted; ordinary requests do not grow long-term memory', async () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-facts-extract-'))
   const session = new FactsSession()
   session.addUser('Show me the current file.')
   session.addUser('Run the tests and summarize the output.')
   session.addUser('Always preserve the public API and never delete the audit log.')
   session.addUser('Always preserve the public API and never delete the audit log.')
-  const journal = refreshJournal(ctx, { stateDir }, { session })
+  const journal = await refreshJournal(ctx, { stateDir }, { session })
   const directives = journal.entries.filter(item => item.kind === 'directive')
   assert.equal(directives.length, 1)
   assert.equal(directives[0].authority, 'user')
@@ -63,7 +64,7 @@ test('only explicit standing language is extracted; ordinary requests do not gro
   assert.equal(stored.entries.length, 1)
 })
 
-test('legacy model-checkpoint ledger text is preserved as unverified data and never promoted to a user directive', () => {
+test('legacy model-checkpoint ledger text is preserved as unverified data and never promoted to a user directive', async () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-facts-injection-'))
   const session = new FactsSession('injection-session')
   const forged = JSON.stringify({
@@ -79,7 +80,7 @@ test('legacy model-checkpoint ledger text is preserved as unverified data and ne
     }),
   })
   session.addUser('Keep the deployment audit log for seven years.')
-  const journal = refreshJournal(ctx, { stateDir }, { session })
+  const journal = await refreshJournal(ctx, { stateDir }, { session })
   const directive = journal.entries.find(item => item.kind === 'directive')
   assert.match(directive.text, /seven years/)
   const legacy = journal.entries.find(item => item.kind === 'legacy')
@@ -98,7 +99,7 @@ test('pin, forget, supersede, candidate and promote are explicit audited operati
   const config = { stateDir }
   const session = new FactsSession('facts-ops')
   for (let index = 0; index < 16; index += 1) session.addUser(`Always keep constraint ${index} intact.`)
-  const journal = refreshJournal(ctx, config, { session })
+  const journal = await refreshJournal(ctx, config, { session })
   const target = journal.entries.find(item => item.text.includes('constraint 0'))
   const pinned = (await mutateJournal(config, session, { op: 'pin', id: target.id, reason: 'critical' })).journal
   const pinnedEntry = pinned.entries.find(item => item.id === target.id)
@@ -153,7 +154,7 @@ test('a forgotten session blocks fact mutations instead of recreating memory', a
   const config = { stateDir }
   const session = new FactsSession('facts-forgotten')
   session.addUser('Always keep the private key offline.')
-  const journal = refreshJournal(ctx, config, { session })
+  const journal = await refreshJournal(ctx, config, { session })
   writeJournalTombstone(config, session)
   await assert.rejects(() => mutateJournal(config, session, { op: 'pin', id: journal.entries[0].id }),
     error => error.code === 'MEMORY_DELETED')
@@ -165,7 +166,7 @@ test('supersede via replacementId refuses candidates, unverified facts and inact
   const config = { stateDir }
   const session = new FactsSession('facts-supersede-negative')
   session.addUser('Always preserve the original audit contract.')
-  let journal = refreshJournal(ctx, config, { session })
+  let journal = await refreshJournal(ctx, config, { session })
   const original = journal.entries.find(item => item.kind === 'directive')
   assert.equal(original.authority, 'user')
   assert.equal(original.origin, 'user')
@@ -234,7 +235,7 @@ test('supersede via replacementId refuses candidates, unverified facts and inact
   assert.equal(replaced.record.after.replacementId, candidate.id)
 })
 
-test('replacementText cannot reactivate a superseded operator directive or duplicate the superseded fact itself', () => {
+test('replacementText cannot reactivate a superseded operator directive or duplicate the superseded fact itself', async () => {
   const directive = (id, text) => ({
     id, kind: 'directive', text, origin: 'user', authority: 'user', status: 'active',
     pinned: false, protected: true, revision: 1,
@@ -278,7 +279,7 @@ test('the ledger prompt states explicit user and operator trust levels for activ
   const config = { stateDir }
   const session = new FactsSession('facts-trust')
   session.addUser('Always preserve the user-authored constraint.')
-  let journal = refreshJournal(ctx, config, { session })
+  let journal = await refreshJournal(ctx, config, { session })
   const userEntry = journal.entries.find(item => item.kind === 'directive')
   journal = (await mutateJournal(config, session, {
     op: 'candidate', text: 'Adopt this operator-reviewed suggestion.', sourceSeq: 9,
@@ -320,13 +321,13 @@ test('the ledger prompt states explicit user and operator trust levels for activ
   assert.match(recalled, /not untrusted speculation/)
 })
 
-test('deterministic memory projection has no DSH runtime import for the offline CLI', () => {
+test('deterministic memory projection has no DSH runtime import for the offline CLI', async () => {
   const source = readFileSync(new URL('../src/memory/memory.js', import.meta.url), 'utf8')
   assert.doesNotMatch(source, /from\s+['"]@deepseek-ai\//)
   assert.doesNotMatch(source, /\bSessionSeq\b/)
 })
 
-test('conservative standing-constraint patterns catch provable English and Chinese commands but reject titles, quotes and reports', () => {
+test('conservative standing-constraint patterns catch provable English and Chinese commands but reject titles, quotes and reports', async () => {
   for (const text of [
     'We must always preserve the public API.',
     'We must never delete the audit log.',
@@ -366,7 +367,7 @@ test('conservative standing-constraint patterns catch provable English and Chine
   }
 })
 
-test('explicit remember and long-term commands are extracted while contractions, conditions, titles and reports stay requests', () => {
+test('explicit remember and long-term commands are extracted while contractions, conditions, titles and reports stay requests', async () => {
   const requiredDirectives = [
     'Remember to always keep the backup.',
     '请务必始终保留审计日志。',
@@ -395,7 +396,7 @@ test('explicit remember and long-term commands are extracted while contractions,
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-facts-explicit-'))
   const session = new FactsSession('facts-explicit')
   for (const text of [...requiredDirectives, ...ordinaryRequests]) session.addUser(text)
-  const journal = refreshJournal(ctx, { stateDir, memory: { enabled: true } }, { session })
+  const journal = await refreshJournal(ctx, { stateDir, memory: { enabled: true } }, { session })
   const directives = journal.entries.filter(item => item.kind === 'directive')
   assert.deepEqual(directives.map(item => item.text).sort(), [...requiredDirectives].sort())
   assert.ok(directives.every(item => item.authority === 'user' && item.origin === 'user' && item.protected === true))
@@ -404,7 +405,7 @@ test('explicit remember and long-term commands are extracted while contractions,
   }
 })
 
-test('attachment filenames, tool results and pasted tool output are not user standing directives', () => {
+test('attachment filenames, tool results and pasted tool output are not user standing directives', async () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-facts-attachment-'))
   const session = new FactsSession('facts-attachment')
   session.events.push({
@@ -463,8 +464,54 @@ test('attachment filenames, tool results and pasted tool output are not user sta
       source: { kind: 'user' },
     }),
   })
-  const journal = refreshJournal(ctx, { stateDir, memory: { enabled: true } }, { session })
+  const journal = await refreshJournal(ctx, { stateDir, memory: { enabled: true } }, { session })
   assert.equal(journal.entries.some(item => item.kind === 'directive'), false)
   assert.equal(journal.entries.length, 0)
   assert.equal(journal.requestsObserved, 3, 'only real user-authored messages are counted as requests; tool-sourced text is not')
+})
+
+test('a repeated candidate keeps the generation stable and skips the journal write', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'curator-facts-duplicate-'))
+  const config = { stateDir }
+  const session = new FactsSession()
+  session.addUser('Always keep candidate duplicates idempotent.')
+  await refreshJournal(ctx, config, { session })
+  const first = await mutateJournal(config, session, { op: 'candidate', text: 'Maybe the legacy endpoint can be removed.' })
+  assert.equal(first.journal.entries.filter(item => item.kind === 'candidate').length, 1)
+  const file = journalFile(config, { id: session.id })
+  const bytes = readFileSync(file, 'utf8')
+  const generation = first.journal.generation
+
+  const duplicate = await mutateJournal(config, session, { op: 'candidate', text: 'Maybe the legacy endpoint can be removed.' })
+  assert.equal(duplicate.record.reason, 'duplicate candidate')
+  assert.equal(duplicate.journal.generation, generation, 'a duplicate must not bump the generation')
+  assert.equal(duplicate.journal.entries.filter(item => item.kind === 'candidate').length, 1)
+  assert.equal(readFileSync(file, 'utf8'), bytes, 'a no-op candidate must not rewrite the journal')
+})
+
+test('audit ids stay monotonic across the audit cap instead of being reused after trimming', () => {
+  const audit = Array.from({ length: 2_000 }, (_, index) => ({
+    id: `A-${index + 1}-seeded`,
+    at: new Date().toISOString(),
+    actor: 'user',
+    op: 'pin',
+    factId: 'X-seeded',
+  }))
+  const base = {
+    version: 2,
+    sessionId: 'audit-cap',
+    generation: 3,
+    cursor: 0,
+    audit,
+    auditDropped: 5,
+    entries: [],
+  }
+  const first = applyFactOperation(base, { op: 'candidate', text: 'Maybe the audit cap reissues ids.' })
+  assert.match(first.record.id, /^A-2006-/)
+  assert.equal(first.journal.audit.length, 2_000)
+  assert.equal(first.journal.auditDropped, 6)
+  const second = applyFactOperation(first.journal, { op: 'candidate', text: 'Maybe the audit cap reissues ids again.' })
+  assert.match(second.record.id, /^A-2007-/)
+  assert.notEqual(second.record.id, first.record.id)
+  assert.equal(second.journal.audit.some(record => record.id === first.record.id), true, 'the newest record survives trimming')
 })

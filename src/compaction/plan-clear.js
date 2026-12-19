@@ -10,9 +10,15 @@
 /** Keep a path readable inside a tombstone without letting it dominate. */
 export function shortPath(path, max = 60) {
   if (typeof path !== 'string') return 'unknown path'
+  // A budget below 2 cannot hold the ellipsis plus any path character, and
+  // `slice(-(max - 1))` would become `slice(-0)` and return the whole path.
+  // Non-finite budgets are clamped the same way so the result is always a
+  // shortening of a longer input.
+  const requested = Number(max)
+  const budget = Number.isFinite(requested) ? Math.max(2, Math.trunc(requested)) : 2
   const normalized = path.replaceAll('\\', '/')
-  if (normalized.length <= max) return normalized
-  return `…${normalized.slice(-(max - 1))}`
+  if (normalized.length <= budget) return normalized
+  return `…${normalized.slice(-(budget - 1))}`
 }
 
 /** Canonical JSON for duplicate detection: sorted keys, no whitespace. */

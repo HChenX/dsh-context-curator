@@ -35,7 +35,21 @@ export function registerStatusTool(ctx, readStatus) {
           hostContract: 'not-available',
           ...status,
         }, null, 2) })
-      } catch {
+      } catch (error) {
+        try {
+          // Keep one content-free diagnostic trace: the model-facing text stays
+          // fixed, and neither the raw message nor any session content is
+          // logged, only the failure classification.
+          ctx.logger?.debug?.(`[context-curator] ${JSON.stringify({
+            level: 'debug',
+            event: 'status-read-failed',
+            at: new Date().toISOString(),
+            name: error instanceof Error ? error.name : typeof error,
+            code: typeof error?.code === 'string' ? error.code : null,
+          })}`)
+        } catch {
+          // Diagnostics must never alter the model-facing failure.
+        }
         return Promise.resolve({ text: 'Context curator status is temporarily unavailable.' })
       }
     },

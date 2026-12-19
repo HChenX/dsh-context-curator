@@ -22,6 +22,15 @@
  * record is re-read, and only an exact token/epoch/identity match with the
  * owner that was proven dead may be deleted. A mismatch is restored and
  * reported as contention.
+ *
+ * Releasing is cleanup, never the caller's result: a release failure is
+ * retried a bounded number of times and can never replace (or mask) the value
+ * or error produced by the task it guards. When a release still fails the
+ * exact owner generation is recorded in an `.abandon` marker. That marker is
+ * only ever honoured for the exact record it names, so a later acquisition can
+ * finish the interrupted release instead of finding our own live PID forever
+ * "busy" — while a live lease that was never relinquished is still never
+ * stolen.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
@@ -36,6 +45,9 @@ import {
 } from './lease-owner.js'
 
 const GATE_WAIT_MS = 15_000
+const RELEASE_RETRY_ATTEMPTS = 2
+const RELEASE_RETRY_GATE_WAIT_MS = 1_000
+const RELEASE_RETRY_DELAY_MS = 25
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 function hashSession(session) {
@@ -80,6 +92,54 @@ function sameOwnerRecord(left, right) {
     && left.pid === right.pid
     && left.procStart === right.procStart
     && (left.purpose ?? null) === (right.purpose ?? null)
+}
+
+function abandonMarkerPath(directory) {
+  return `${directory}.abandon`
+}
+
+/**
+ * Record that this process gave up on one exact owner generation. The record
+ * is written only after a release failed and is honoured only when the
+ * directory still holds that exact generation, so it can never be used to take
+ * over a lease that its publisher did not relinquish.
+ */
+function writeAbandonMarker(directory, owner) {
+  const file = abandonMarkerPath(directory)
+  writeFileSync(file, `${JSON.stringify({ version: 1, at: new Date().toISOString(), owner })}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  })
+}
+
+function readAbandonMarker(directory) {
+  let raw
+  try {
+    raw = readFileSync(abandonMarkerPath(directory), 'utf8')
+  } catch {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(raw)
+    const owner = parsed?.owner
+    return owner !== null && typeof owner === 'object' && !Array.isArray(owner) ? owner : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * True when the directory still holds exactly the generation that was marked
+ * abandoned. A replacement owner, a fresh epoch or another process never
+ * matches and is therefore never reclaimed through this path.
+ */
+function abandonMatches(directory, observed) {
+  if (observed === null || typeof observed !== 'object') return false
+  return sameOwnerRecord(readAbandonMarker(directory), observed)
+}
+
+function clearAbandonMarker(directory) {
+  try { rmSync(abandonMarkerPath(directory), { force: true }) } catch { /* a stale marker is ignored */ }
 }
 
 /**
@@ -433,13 +493,23 @@ export async function acquireSessionLease(config, session, options = {}) {
       if (!contention(error, directory)) throw error
       const observed = readOwner(directory)
       const state = ownerState(observed, env)
-      if (state !== 'dead') {
+      // A release that failed after its task finished leaves this process's own
+      // (still live) identity on disk. The abandon marker proves that exact
+      // generation was relinquished, so recovery may finish the interrupted
+      // release, while a lease whose holder never gave it up is never touched.
+      const abandoned = state !== 'dead' && abandonMatches(directory, observed)
+      if (state !== 'dead' && !abandoned) {
         throw busyError(operatorMessage(directory, state), {
           reason: state === 'unknown' ? 'lease-identity-unknown' : 'lease-busy',
           path: directory,
         })
       }
-      const recovery = await removeObservedOwner(directory, observed, hooks, 'lease-recovery')
+      const recovery = await removeObservedOwner(
+        directory,
+        observed,
+        hooks,
+        abandoned ? 'lease-abandoned' : 'lease-recovery',
+      )
       if (!recovery.removed && !recovery.missing) {
         throw busyError('context-curator: dead lease changed while recovering; retry', {
           reason: 'lease-recovery-contended',
@@ -458,7 +528,11 @@ export async function acquireSessionLease(config, session, options = {}) {
         throw publishError
       }
     }
+    // This generation is now the visible owner; any earlier abandoned record
+    // is obsolete and must not be able to reclaim a future generation.
+    clearAbandonMarker(directory)
     let released = false
+    let releaseFailure = null
     const handle = {
       directory,
       token,
@@ -466,31 +540,51 @@ export async function acquireSessionLease(config, session, options = {}) {
       owner,
       hostId: env.identity.hostId,
       get released() { return released },
+      /**
+       * The failure of the last release() attempt, when the lease could not be
+       * removed. The handle stays released === false so release() can be
+       * retried; the exact owner generation is also marked abandoned on disk so
+       * the next acquisition can finish the cleanup.
+       */
+      get releaseFailure() { return releaseFailure },
       /** Synchronous check that this handle still owns the session's lease file. */
       isHeld() {
         return isSessionLeaseHeld(config, session, handle)
       },
-      async release() {
+      async release(overrides = {}) {
         if (released) return
-        await withGate(directory, async () => {
-          const observed = readOwner(directory)
-          if (!sameOwnerRecord(observed, owner)) {
-            // The lease was already released or replaced by another owner;
-            // never delete a different owner's live lease.
-            released = true
-            return
-          }
-          await hooks?.afterReleaseObserved?.({ directory, observed, token, epoch })
-          const removal = await removeObservedOwner(directory, observed, hooks, 'release')
-          if (removal.removed || removal.missing) {
-            released = true
-            return
-          }
-          throw busyError('context-curator: lease changed while releasing; refusing to delete the new owner', {
-            reason: 'lease-release-contended',
-            path: directory,
-          })
-        }, env, options)
+        try {
+          await withGate(directory, async () => {
+            const observed = readOwner(directory)
+            if (!sameOwnerRecord(observed, owner)) {
+              // The lease was already released or replaced by another owner;
+              // never delete a different owner's live lease. Only a marker that
+              // names our own (now gone) generation is ours to remove.
+              released = true
+              if (abandonMatches(directory, owner)) clearAbandonMarker(directory)
+              releaseFailure = null
+              return
+            }
+            await hooks?.afterReleaseObserved?.({ directory, observed, token, epoch })
+            const removal = await removeObservedOwner(directory, observed, hooks, 'release')
+            if (removal.removed || removal.missing) {
+              released = true
+              releaseFailure = null
+              clearAbandonMarker(directory)
+              return
+            }
+            throw busyError('context-curator: lease changed while releasing; refusing to delete the new owner', {
+              reason: 'lease-release-contended',
+              path: directory,
+            })
+          }, env, { ...options, ...overrides })
+        } catch (error) {
+          releaseFailure = error
+          // Record the relinquished generation so the next acquisition can
+          // finish this release instead of waiting for this process to exit.
+          try { writeAbandonMarker(directory, owner) } catch { /* retry is still possible */ }
+          throw error
+        }
       },
     }
     return handle
@@ -537,7 +631,74 @@ export function isSessionLeaseHeld(config, sessionId, lease) {
  * deletion. Set waitMs when a caller (deletion) should give an in-flight
  * writer a chance to finish; fact mutations use the default fail-fast policy.
  * A held lease is reported as MEMORY_IN_USE rather than silently ignored.
+ *
+ * Releasing is cleanup: it is retried a bounded number of times inside
+ * `finally`, and its failure never replaces the task's return value, never
+ * masks the task's own error, and never leaves this process silently holding
+ * the session forever (the exact owner generation is marked abandoned so the
+ * next acquisition can finish the release).
+ *
+ * An exhausted release is reported through `options.onReleaseError(error,
+ * lease)` when supplied, else through `options.logger.warn`, else as a Node
+ * process warning.
  */
+function releaseFailureMessage(lease, error) {
+  const reason = error?.reason ?? error?.code ?? 'unknown'
+  return `context-curator: could not release the session lease at ${lease.directory} (${reason}); `
+    + 'its owner generation was marked abandoned so the next acquisition can reclaim it. '
+    + 'Retry release() before relying on this session, or remove the lease manually after '
+    + 'confirming it is inactive.'
+}
+
+function reportReleaseFailure(lease, error, options) {
+  const line = releaseFailureMessage(lease, error)
+  try {
+    if (typeof options?.onReleaseError === 'function') {
+      options.onReleaseError(error, lease)
+      return
+    }
+    if (typeof options?.logger?.warn === 'function') {
+      options.logger.warn(line)
+      return
+    }
+    process.emitWarning(line, { code: 'CURATOR_LEASE_RELEASE_FAILED' })
+  } catch {
+    // Reporting a cleanup failure must never change the task's outcome.
+  }
+}
+
+/**
+ * Release the lease for a completed task: one bounded retry, no throws. The
+ * last failure (or null) is returned so the caller can attach it to whatever
+ * the task produced.
+ */
+async function releaseAfterTask(lease, options) {
+  let failure = null
+  for (let attempt = 0; attempt < RELEASE_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      await lease.release(attempt === 0 ? {} : { gateWaitMs: RELEASE_RETRY_GATE_WAIT_MS })
+      return null
+    } catch (error) {
+      failure = error
+      if (lease.released === true) return null
+      if (attempt === RELEASE_RETRY_ATTEMPTS - 1) break
+      await sleep(RELEASE_RETRY_DELAY_MS)
+    }
+  }
+  reportReleaseFailure(lease, failure, options)
+  return failure
+}
+
+function attachReleaseFailure(error, failure) {
+  if (failure === null || error === null || (typeof error !== 'object' && typeof error !== 'function')) return
+  try {
+    error.leaseReleaseError = failure
+  } catch {
+    // A frozen/primitive error keeps its original identity; the failure is
+    // still reported through the log and the on-disk abandon marker.
+  }
+}
+
 export async function withCuratorLease(config, sessionId, task, options = {}) {
   const session = { id: String(sessionId) }
   const waitMs = Number.isFinite(options.waitMs) ? Math.max(0, options.waitMs) : 0
@@ -559,11 +720,19 @@ export async function withCuratorLease(config, sessionId, task, options = {}) {
       throw busy
     }
   }
+  let result
   try {
-    return await task(lease)
-  } finally {
-    await lease.release()
+    result = await task(lease)
+  } catch (error) {
+    // The task's own error is authoritative; a cleanup failure is attached as
+    // extra information and never replaces it.
+    attachReleaseFailure(error, await releaseAfterTask(lease, options))
+    throw error
   }
+  // The task succeeded. A release failure must not turn that into an error;
+  // it is reported, kept retryable on the handle and marked abandoned on disk.
+  await releaseAfterTask(lease, options)
+  return result
 }
 
 export const __testing = {
@@ -572,4 +741,5 @@ export const __testing = {
   contenderPath,
   legacyGatePath,
   hashSession,
+  abandonMarkerPath,
 }

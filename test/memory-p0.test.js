@@ -205,7 +205,9 @@ test('session deletion removes journal migration backups, focus and backups, sta
 
   const focusDir = path.join(stateDir, 'focus')
   mkdirSync(focusDir, { recursive: true })
-  writeFileSync(path.join(focusDir, `${digest}.json`), `${JSON.stringify({ version: 1, cursor: 2 })}\n`, 'utf8')
+  writeFileSync(path.join(focusDir, `${digest}.json`), `${JSON.stringify({
+    version: 1, cursor: 2, tailDigest: 'legacy-focus-digest', lastInstruction: null,
+  })}\n`, 'utf8')
   const migratedFocus = readFocusSnapshot(config, session)
   assert.equal(migratedFocus.cursor, 2)
   assert.ok(readdirSync(focusDir).some(name => name.includes('.bak')))

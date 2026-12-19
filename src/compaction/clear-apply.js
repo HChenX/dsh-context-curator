@@ -55,10 +55,37 @@ export function locked(session) {
 /** Snapshot every current tool result with the call facts the planner needs. */
 function snapshotResults(session) {
   const calls = new Map()
+  // The call-time workspace is historical state: derive it from the events
+  // preceding each tool/call instead of reading today's working directory.
+  // `/workspace-root/change` is the DSH v4 event; older logs stored
+  // `/working-directory/change`, which is still honoured as a boundary so a
+  // moved directory never makes an old result look superseded. `host` names a
+  // non-local execution host; its own cwd is where relative paths resolve.
+  let localCwd = typeof session.header?.cwd === 'string' && session.header.cwd.length > 0
+    ? session.header.cwd
+    : null
+  let host = null
   for (let seq = 0; seq < Number(session.seq); seq += 1) {
     const event = session.eventAt(SessionSeq(seq))
-    if (event?.type === 'tool/call') {
-      calls.set(event.data.callId, { name: event.data.name, arguments: event.data.arguments })
+    if (event?.type === 'workspace-root/change') {
+      const data = event.data
+      if (typeof data?.cwd === 'string' && data.cwd.length > 0) localCwd = data.cwd
+      const selected = data?.host
+      host = selected !== null && typeof selected === 'object'
+        && typeof selected.id === 'string' && selected.id.length > 0
+        && typeof selected.cwd === 'string' && selected.cwd.length > 0
+        ? { id: selected.id, cwd: selected.cwd }
+        : null
+    } else if (event?.type === 'working-directory/change') {
+      if (typeof event.data?.cwd === 'string' && event.data.cwd.length > 0) localCwd = event.data.cwd
+      host = null
+    } else if (event?.type === 'tool/call') {
+      calls.set(event.data.callId, {
+        name: event.data.name,
+        arguments: event.data.arguments,
+        cwd: host === null ? localCwd : host.cwd,
+        host: host === null ? null : host.id,
+      })
     }
   }
   const ptcRuns = collectPtcRuns(session)
@@ -81,6 +108,8 @@ function snapshotResults(session) {
       callId: message.toolCallId,
       name: call?.name ?? 'tool',
       args: parseArgs(call?.arguments),
+      cwd: call?.cwd ?? null,
+      host: call?.host ?? null,
       chars,
       isError: message.isError === true,
       hasNonText,
@@ -92,6 +121,44 @@ function snapshotResults(session) {
     })
   }
   return results
+}
+
+/**
+ * Choose the clearing batch after the shared per-pass cap while honouring each
+ * category's own saving floor. A mixed batch can miss both floors even though
+ * normal or PTC alone would reach its own floor under the same cap, so every
+ * legitimate category subset (both, normal, PTC) is priced on its capped top-N
+ * and the qualifying subset with the largest total saving wins.
+ * @param planned - priced candidates with `seq`, `saving`, and `ptc`.
+ * @param budgets - `{ minClearTokens, ptcMinClearTokens }`.
+ * @param maxEntries - shared per-pass cap.
+ * @returns the winning entries in surface order (empty when no subset qualifies).
+ */
+export function selectClearEntries(planned, budgets, maxEntries) {
+  const categoryOf = entry => entry.ptc ? 'ptc' : 'normal'
+  const floorOf = { normal: budgets.minClearTokens, ptc: budgets.ptcMinClearTokens }
+  const subsets = [['normal', 'ptc'], ['normal'], ['ptc']]
+  let selected = []
+  let bestTotal = -Infinity
+  for (const subset of subsets) {
+    const allowed = new Set(subset)
+    const trial = planned
+      .filter(entry => allowed.has(categoryOf(entry)))
+      .sort((left, right) => right.saving - left.saving || left.seq - right.seq)
+      .slice(0, maxEntries)
+    if (trial.length === 0) continue
+    const saving = { normal: 0, ptc: 0 }
+    for (const entry of trial) saving[categoryOf(entry)] += entry.saving
+    if (!subset.every(category => clearIsWorthIt(saving[category], floorOf[category]))) continue
+    const total = saving.normal + saving.ptc
+    // Subsets run from the widest to the narrowest: a tie keeps the wider
+    // combination, so a mixed batch that already qualified is never narrowed.
+    if (total > bestTotal) {
+      bestTotal = total
+      selected = trial
+    }
+  }
+  return selected.sort((left, right) => left.seq - right.seq)
 }
 
 /**
@@ -130,6 +197,7 @@ export function planClearInputs(ctx, session, budgets, options = {}) {
     const tokensAfter = ctx.tokenMeter.estimateMessage(replacementMessage)
     if (tokensAfter >= tokensBefore) continue
     planned.push({
+      seq: candidate.seq,
       event,
       replacementMessage,
       tokensBefore,
@@ -142,31 +210,10 @@ export function planClearInputs(ctx, session, budgets, options = {}) {
   }
   // The standard and PTC floors are independent and apply to what will
   // actually be written after the per-pass cap, not merely to the pre-cap
-  // candidate total. If a selected category misses its floor under the cap,
-  // drop it and try the remaining eligible categories so an early
-  // non-qualifying category can neither authorize a weak pass nor starve a
-  // qualifying one.
-  const categoryOf = entry => entry.ptc ? 'ptc' : 'normal'
-  const floorOf = { normal: budgets.minClearTokens, ptc: budgets.ptcMinClearTokens }
-  const eligible = new Set(['normal', 'ptc'].filter(category => clearIsWorthIt(
-    planned.filter(entry => categoryOf(entry) === category).reduce((sum, entry) => sum + entry.saving, 0),
-    floorOf[category],
-  )))
-  let selected = []
-  while (eligible.size > 0) {
-    const trial = planned
-      .filter(entry => eligible.has(categoryOf(entry)))
-      .sort((left, right) => right.saving - left.saving || left.seq - right.seq)
-      .slice(0, rules.maxReplacementsPerPass)
-    const saving = { normal: 0, ptc: 0 }
-    for (const entry of trial) saving[categoryOf(entry)] += entry.saving
-    const dropped = [...eligible].filter(category => saving[category] < floorOf[category])
-    if (dropped.length === 0) {
-      selected = trial.sort((left, right) => left.seq - right.seq)
-      break
-    }
-    for (const category of dropped) eligible.delete(category)
-  }
+  // candidate total. Price every category subset on its capped top-N instead
+  // of eliminating all failing categories together: normal and PTC may each
+  // be able to pass alone even when the mixed cap misses both floors.
+  const selected = selectClearEntries(planned, budgets, rules.maxReplacementsPerPass)
   if (selected.length === 0) return { inputs: [], entries: [], estimatedTokens: 0 }
 
   const entries = []

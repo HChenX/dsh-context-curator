@@ -81,3 +81,70 @@ test('image replacement is projected immutably and validates its targets', () =>
   assert.equal(selected.get(0).content[2].offloaded, true)
   assert.throws(() => imageOffloadProjection.project({ element: 'image/offload', data: { targets: [] } }, context), /nonempty targets/)
 })
+
+test('projected messages are deeply frozen detached copies and leave their sources untouched', () => {
+  const session = new ImageSession()
+  const original = session.deriveEventMessage(session.events[0])
+  const pristine = structuredClone(original)
+  const projected = offloadMessageImages(original, [1])
+
+  const assertDeepFrozen = (value, label) => {
+    if (value === null || typeof value !== 'object') return
+    assert.equal(Object.isFrozen(value), true, `${label} must be frozen`)
+    for (const [key, child] of Object.entries(value)) assertDeepFrozen(child, `${label}.${key}`)
+  }
+  assertDeepFrozen(projected, 'projected')
+  assert.equal(projected.content[1].offloaded, undefined)
+  assert.equal(projected.content[2].offloaded, true)
+  assert.throws(() => { projected.content[2].offloaded = false }, TypeError)
+  assert.equal(projected.content[2].offloaded, true, 'frozen projected blocks reject writes')
+
+  // The copy is detached: nested blocks shared with the source are cloned,
+  // not frozen in place through the returned message.
+  assert.notEqual(projected.content[0], original.content[0])
+  assert.notEqual(projected.content[1], original.content[1])
+  assert.notEqual(projected.content[2], original.content[2])
+  assert.notEqual(projected.content[1].attachment, original.content[1].attachment)
+  assert.notEqual(projected.content[2].attachment, original.content[2].attachment)
+  assert.equal(projected.id, original.id)
+  assert.equal(projected.role, original.role)
+
+  // A cached immutable projection can be projected again without being
+  // unfrozen, mutated, or aliased into the next result.
+  const again = offloadMessageImages(projected, [0])
+  assertDeepFrozen(again, 'again')
+  assert.notEqual(again, projected)
+  assert.equal(again.content[1].offloaded, true)
+  assert.equal(again.content[2].offloaded, true)
+  assert.equal(projected.content[1].offloaded, undefined, 'the earlier cached projection is unchanged')
+  assert.equal(Object.isFrozen(projected), true)
+
+  // The source message, its blocks and attachments remain unfrozen and equal.
+  assert.deepEqual(original, pristine)
+  assert.equal(Object.isFrozen(original), false)
+  assert.equal(Object.isFrozen(original.content), false)
+  for (const block of original.content) {
+    assert.equal(Object.isFrozen(block), false)
+    if (block.attachment !== undefined) assert.equal(Object.isFrozen(block.attachment), false)
+  }
+
+  // The projection returns the same immutable contract for tool results and
+  // never freezes the event payload it was derived from.
+  const context = {
+    baseSeq: 0,
+    events: session.events,
+    nodes: [0, 1],
+    messages: new Map([[0, original], [1, session.deriveEventMessage(session.events[1])]]),
+  }
+  const selected = imageOffloadProjection.project({
+    type: 'image/offload',
+    data: { targets: [{ seq: 1, imageIndexes: [0] }] },
+  }, context)
+  const projectedTool = selected.get(1)
+  assertDeepFrozen(projectedTool, 'projectedTool')
+  assert.equal(projectedTool.content[0].offloaded, true)
+  assert.equal(session.events[1].data.message.content[0].offloaded, undefined)
+  assert.equal(Object.isFrozen(session.events[1].data.message), false)
+  assert.equal(Object.isFrozen(session.events[1].data.message.content[0]), false)
+  assert.notEqual(projectedTool.content[0].attachment, session.events[1].data.message.content[0].attachment)
+})

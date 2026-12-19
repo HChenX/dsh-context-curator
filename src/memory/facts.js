@@ -20,8 +20,20 @@ const MAX_AUDIT = 2_000
 // Match apostrophes only at token boundaries so contractions such as don't,
 // it's and can't are never mistaken for quoted spans.
 const QUOTED_SPAN = /(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])|"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|`[^`\n]*`/g
+// CommonMark-style fenced code blocks may use any run of at least three
+// backticks or tildes. Only a closing run of the same character that is at
+// least as long closes the block, so a shorter inner fence (for example ```
+// inside a ```` block) is content, not an early terminator. An unclosed fence
+// is data through the end of the message. The legacy paired regex below still
+// handles inline-style paired triple fences for backwards compatibility; an
+// unpaired inline run is ordinary text, never an unclosed block fence.
+const FENCE_OPENING = /^( {0,3})(`{3,}|~{3,})(.*)$/
+const FENCE_CLOSING = /^( {0,3})(`{3,}|~{3,})[ \t]*$/
 const FENCED_CODE = /```[\s\S]*?```|~~~[\s\S]*?~~~/g
-const DATA_BLOCK = /<(?:context-ledger|compacted-summary|context-memory-unavailable)>[\s\S]*?<\/(?:context-ledger|compacted-summary|context-memory-unavailable)>/gi
+// Only a matching closing tag closes a data block. An unclosed data block is
+// data through the end of the message as well.
+const DATA_BLOCK = /<(context-ledger|compacted-summary|context-memory-unavailable)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi
+const UNCLOSED_DATA_BLOCK = /<(?:context-ledger|compacted-summary|context-memory-unavailable)(?:\s[^>]*)?>[\s\S]*$/i
 const ATTACHMENT_MARKER = /\[(?:image|file)\s+[^\]]*;?\s*attachment\s+[^\]]*\]/gi
 
 // Reused only after an unambiguous standing/prohibition lead or scope marker.
@@ -29,7 +41,7 @@ const ATTACHMENT_MARKER = /\[(?:image|file)\s+[^\]]*;?\s*attachment\s+[^\]]*\]/g
 const EN_IMPERATIVE_VERBS = new Set([
   'accept', 'add', 'allow', 'answer', 'ask', 'avoid', 'backup', 'be', 'break', 'check', 'cite', 'clean', 'clear', 'close',
   'commit', 'complete', 'consider', 'continue', 'copy', 'count', 'create', 'delete', 'disable', 'display',
-  'do', 'document', 'enable', 'ensure', 'escape', 'exclude', 'exit', 'export', 'fail', 'filter', 'finish',
+  'do', 'document', 'enable', 'ensure', 'escape', 'exclude', 'exit', 'explain', 'export', 'fail', 'filter', 'finish',
   'follow', 'forbid', 'format', 'get', 'give', 'hide', 'honor', 'honour', 'ignore', 'import', 'include',
   'install', 'invoke', 'keep', 'limit', 'load', 'log', 'maintain', 'make', 'measure', 'migrate', 'move',
   'name', 'omit', 'open', 'pass', 'prefer', 'preserve', 'print', 'prohibit', 'protect', 'push', 'put', 'quote',
@@ -58,14 +70,70 @@ const ZH_SUBJECT_MODAL = /^(?:你们|你|您)(?:要|必须|需要)/
 const ZH_STANDING_MARKER = /^(?:永远|始终|永久|一律|每次都?)(?:要|必须)?/
 const ZH_ACTION_PREFIX = /^(?:不要|不得|禁止|避免|切勿|勿|保留|保持|使用|采用|遵守|执行|确保|保证|记住|记得|记录|保存|删除|移除|修改|更新|运行|测试|提交|推送|添加|增加|写|读|用|检查|验证|优先|选择|开启|关闭|启用|禁用|维护|坚持|处理|报告|引用)/
 
+/**
+ * Remove CommonMark-style fenced code blocks, honouring variable fence
+ * lengths. Lines are scanned instead of matched with a non-greedy regex so an
+ * inner ``` inside a ```` block cannot close the outer fence. An opener with
+ * no matching closing fence removes everything through the end of the text.
+ */
+function stripFencedBlocks(text) {
+  const lines = String(text).split(/\r\n?|\n/)
+  const kept = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const opening = FENCE_OPENING.exec(lines[index])
+    if (opening === null) {
+      kept.push(lines[index])
+      continue
+    }
+    const marker = opening[2]
+    const character = marker[0]
+    // CommonMark: a backtick fence's info string may not contain a backtick.
+    // Such a line is ordinary inline-code text, not a block opener.
+    if (character === '`' && opening[3].includes('`')) {
+      kept.push(lines[index])
+      continue
+    }
+    let closing = -1
+    for (let next = index + 1; next < lines.length; next += 1) {
+      const candidate = FENCE_CLOSING.exec(lines[next])
+      if (candidate !== null && candidate[2][0] === character
+        && candidate[2].length >= marker.length) {
+        closing = next
+        break
+      }
+    }
+    // Unclosed fence: everything from the opener to the end is code/data.
+    if (closing === -1) return kept.join('\n')
+    index = closing
+  }
+  return kept.join('\n')
+}
+
+/** CommonMark indentation columns, expanding tabs to the next 4-column stop. */
+function indentationColumns(line) {
+  let columns = 0
+  for (const character of line) {
+    if (character === ' ') columns += 1
+    else if (character === '\t') columns += 4 - (columns % 4)
+    else break
+  }
+  return columns
+}
+
 function sanitizeUserText(text) {
-  return String(text ?? '')
+  return stripFencedBlocks(String(text ?? '').replace(/\r\n?/g, '\n'))
     .replace(FENCED_CODE, ' ')
     .replace(DATA_BLOCK, ' ')
+    .replace(UNCLOSED_DATA_BLOCK, ' ')
     .replace(QUOTED_SPAN, ' ')
     .replace(ATTACHMENT_MARKER, ' ')
     .split(/\r?\n/)
     .filter(line => !/^\s*>/.test(line))
+    // Markdown indented code blocks are pasted data, even without a fence,
+    // and are never promoted to standing instructions. Indentation is measured
+    // in columns with CommonMark tab stops (a tab advances to the next
+    // multiple of four), so " \t" and "  \t" are four-column indentation.
+    .filter(line => indentationColumns(line) < 4)
     .join('\n')
     .replace(/\bnever[\s-]*mind\b/gi, ' ')
     .trim()
@@ -220,7 +288,9 @@ export function classifyUserText(text) {
   // Reported diagnostics, quoted snippets, code fences, context blocks and
   // attachment marker text are data, not the user adopting their wording as a
   // permanent instruction.
-  const normalized = sanitizeUserText(value)
+  // Preserve leading indentation for the code-block classifier; `value` is
+  // trimmed only for the empty check above. sanitizeUserText trims its result.
+  const normalized = sanitizeUserText(String(text ?? ''))
   if (normalized.length === 0) {
     return { kind: 'request', constraint: false, reason: 'quoted-or-data-only' }
   }
@@ -268,10 +338,12 @@ function requireEntry(journal, id, allowDeleted = false) {
   return { index, entry }
 }
 
-const VERIFIED_AUTHORITIES = new Set(['user', 'operator', 'observed'])
+const REPLACEMENT_AUTHORITIES = new Set(['user', 'operator'])
 
 /**
- * A replacement selected by id must already be a current, verified fact. A
+ * A replacement selected by id must be a current, active directive whose
+ * authority is user or operator. Observed evidence (files, errors, todos,
+ * goals and other tool records) can never stand in for a binding directive, a
  * model candidate or legacy/unverified record can never retire a real user
  * directive, and archived/deleted/superseded records cannot silently return.
  */
@@ -297,9 +369,15 @@ function requireReplacement(journal, id, oldId) {
       { code: 'FACT_NOT_ACTIVE' },
     )
   }
-  if (!VERIFIED_AUTHORITIES.has(entry.authority)) {
+  if (entry.kind !== 'directive') {
     throw Object.assign(
-      new Error(`context-curator: replacement fact ${id} has no verified authority`),
+      new Error(`context-curator: replacement fact ${id} is a ${String(entry.kind)}; only an active directive with user or operator authority can supersede another fact`),
+      { code: 'FACT_NOT_VERIFIED' },
+    )
+  }
+  if (!REPLACEMENT_AUTHORITIES.has(entry.authority)) {
+    throw Object.assign(
+      new Error(`context-curator: replacement fact ${id} has authority ${String(entry.authority)}; only an active directive with user or operator authority can supersede another fact`),
       { code: 'FACT_NOT_VERIFIED' },
     )
   }

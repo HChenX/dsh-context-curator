@@ -16,6 +16,8 @@ import { SessionSeq } from '@deepseek-ai/dsh-session'
 const PREVIEW_HEAD = 900
 const PREVIEW_TAIL = 300
 const MAX_REPLACEMENTS = 3
+/** Marker that identifies a preview this module already generated. */
+const PREVIEW_HEADER = /^\[context-curator: oversized tool result at log event \d+ was reduced to this preview\. It is not the complete output\.\]/
 
 function previewText(text) {
   const points = [...String(text)]
@@ -48,6 +50,10 @@ export function planEmergencyReductions(ctx, session, routeNodes) {
     if (original === null || original === undefined) continue
     const content = Array.isArray(original.content) ? original.content : []
     const text = content.filter(block => block?.type === 'text').map(block => block.text).join('\n')
+    // Never reduce this module's own preview again: the replacement is already
+    // bounded, and re-reducing it would trim the preview and stack another
+    // generated header on every round.
+    if (PREVIEW_HEADER.test(text)) continue
     const nonText = content.filter(block => block?.type !== 'text')
     let tokensBefore = routeTokens.get(Number(seq))
     if (!Number.isFinite(tokensBefore) && !routed) {

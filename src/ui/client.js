@@ -65,7 +65,7 @@ window.__ModuleLoader__.load({
       targetPercent: 12,
       retainPercent: 4,
       minShadowPercent: 8,
-      summaryLanguage: 'auto',
+      summaryLanguage: 'en',
     })
 
     const EN = {
@@ -97,6 +97,7 @@ window.__ModuleLoader__.load({
       'importFileError': 'Could not read the selected file.',
       'atomicUnavailable': 'This Host does not support atomic multi-field saves. The change was not written.',
       'writeFailed': 'Could not save “{field}”: {reason}',
+      'writeBatchFailed': 'Could not save {count} settings as one atomic change: {reason}',
       'rejected': 'the Host rejected this value; check the allowed range',
       'outOfRange': 'Enter a whole number between {min} and {max}',
       'section.runtime': 'Runtime',
@@ -152,6 +153,7 @@ window.__ModuleLoader__.load({
       'importFileError': '无法读取所选文件。',
       'atomicUnavailable': '当前 Host 不支持多字段原子保存，本次修改未写入。',
       'writeFailed': '「{field}」没有保存：{reason}',
+      'writeBatchFailed': '无法原子保存 {count} 项设置：{reason}',
       'rejected': 'Host 拒绝了这次修改；请检查允许范围',
       'outOfRange': '请输入 {min} 到 {max} 之间的整数',
       'section.runtime': '运行',
@@ -247,6 +249,65 @@ window.__ModuleLoader__.load({
         return 'range'
       }
       return undefined
+    }
+
+    /** Resolve one field key to its localized label for error messages. */
+    function fieldLabel(key, t) {
+      const def = FIELD_BY_KEY.get(key)
+      return def === undefined ? key : t(def.labelKey)
+    }
+
+    /**
+     * A one-field batch (a single imported setting) names that field. A larger
+     * atomic batch has no single culprit, so it reports the whole batch instead
+     * of blaming an undefined field.
+     */
+    function batchFailureMessage(actions, reason, t) {
+      if (actions.length === 1) {
+        return t('writeFailed', { field: fieldLabel(actions[0].field, t), reason })
+      }
+      return t('writeBatchFailed', { count: actions.length, reason })
+    }
+
+    /**
+     * Overlay writes the Host already accepted but whose snapshot publication
+     * has not arrived yet. Entries are dropped as soon as the snapshot value
+     * reflects them, so the snapshot stays authoritative.
+     */
+    function pendingValueMatches(current, entry) {
+      if (Object.is(current, entry)) return true
+      if (current === null || entry === null || typeof current !== 'object' || typeof entry !== 'object') return false
+      try {
+        return JSON.stringify(current) === JSON.stringify(entry)
+      } catch {
+        return false
+      }
+    }
+
+    function reconcilePending(snapshotValue, pending) {
+      const remaining = {}
+      let value = snapshotValue
+      for (const [key, entry] of Object.entries(pending)) {
+        if (pendingValueMatches(snapshotValue?.[key], entry)) continue
+        remaining[key] = entry
+        if (value === snapshotValue) value = { ...snapshotValue }
+        value[key] = entry
+      }
+      return { value, pending: remaining }
+    }
+
+    /**
+     * Serialize async form operations. Each relation pre-check then runs after
+     * the previous write settled, against the latest accepted snapshot (plus
+     * any accepted-but-not-yet-published writes), never the render-time copy.
+     */
+    function createSerialQueue() {
+      let tail = Promise.resolve()
+      return (task) => {
+        const run = tail.then(task, task)
+        tail = run.then(() => undefined, () => undefined)
+        return run
+      }
     }
 
     /**
@@ -408,22 +469,44 @@ window.__ModuleLoader__.load({
 
     function NumberField({ value, disabled, step, min, max, id, label, describedBy, invalid, onCommit, onReject }) {
       const [text, setText] = React.useState(String(value ?? ''))
+      const controlled = String(value ?? '')
+      // Latest controlled value and draft, readable after an async commit.
+      const controlledRef = React.useRef(controlled)
+      controlledRef.current = controlled
+      const draftRef = React.useRef(text)
+      draftRef.current = text
       React.useEffect(() => { setText(String(value ?? '')) }, [value])
-      const commit = () => {
-        if (text.trim().length === 0) {
-          setText(String(value ?? ''))
+      const commit = async () => {
+        const attempted = text
+        if (attempted.trim().length === 0) {
+          setText(controlledRef.current)
           return
         }
-        const number = Number(text)
+        const number = Number(attempted)
         if (!Number.isFinite(number)
           || !Number.isInteger(number)
           || (min !== undefined && number < min)
           || (max !== undefined && number > max)) {
-          setText(String(value ?? ''))
+          setText(controlledRef.current)
           onReject?.()
           return
         }
-        if (number !== value) onCommit(number)
+        if (number === value) {
+          setText(controlled)
+          return
+        }
+        // A parent-level relation pre-check, a Host refusal, or a transport
+        // failure must not leave the draft showing a number that was never
+        // saved. The parent's write reports its outcome; only a confirmed
+        // acceptance leaves the draft in place.
+        let accepted = false
+        try {
+          accepted = (await onCommit(number)) === true
+        } catch {
+          accepted = false
+        }
+        // Do not clobber a newer draft typed while this commit was awaiting.
+        if (!accepted && draftRef.current === attempted) setText(controlledRef.current)
       }
       return h('input', {
         id,
@@ -465,12 +548,22 @@ window.__ModuleLoader__.load({
      * @param t - Client locale translate function for this bundle.
      */
     function SettingsForm(props, form, t) {
-      const [snapshot, setSnapshot] = React.useState(() => form.getSnapshot())
+      const subscribe = React.useCallback((notify) => form.subscribe(notify), [form])
+      const getSnapshot = React.useCallback(() => form.getSnapshot(), [form])
+      // Read the form through React's external-store subscription. It re-reads
+      // the snapshot after subscribing, so a notification that arrives between
+      // the initial render and the subscription cannot be lost.
+      const snapshot = React.useSyncExternalStore(subscribe, getSnapshot)
       const [writeError, setWriteError] = React.useState(undefined)
       const [busy, setBusy] = React.useState(undefined)
       const [importText, setImportText] = React.useState('')
       const [importMessage, setImportMessage] = React.useState(undefined)
-      React.useEffect(() => form.subscribe(() => setSnapshot(form.getSnapshot())), [form])
+      const queueRef = React.useRef(null)
+      if (queueRef.current === null) queueRef.current = createSerialQueue()
+      // Writes the Host accepted whose snapshot publication is still in flight.
+      // Relation checks overlay them so quick consecutive edits are never
+      // judged against an outdated combination of fields.
+      const pendingRef = React.useRef({})
 
       if (props.view === 'summary') return t('summary')
 
@@ -480,56 +573,85 @@ window.__ModuleLoader__.load({
       }
 
       const value = snapshot.value
-      const disabled = snapshot.writable === false || busy !== undefined
+      const readOnly = snapshot.writable === false
+      // Read-only snapshots still allow local export; only writing is disabled.
+      const disabled = readOnly || busy !== undefined
       const rejectedRelation = (candidate) => warningsFor(candidate, t)
+      const reasonOf = error => error instanceof Error ? error.message : String(error)
+      const liveForm = () => {
+        const live = form.getSnapshot()
+        const liveValue = live?.value !== undefined ? live.value : value
+        const liveBase = live?.base !== undefined ? live.base : snapshot.base
+        const reconciled = reconcilePending(liveValue, pendingRef.current)
+        pendingRef.current = reconciled.pending
+        return { value: reconciled.value, base: liveBase }
+      }
+      const rememberPending = (actions, base) => {
+        for (const action of actions) {
+          pendingRef.current[action.field] = action.op === 'unset'
+            ? (base?.[action.field] ?? SCHEMA_DEFAULTS[action.field])
+            : action.value
+        }
+      }
       const write = (field, next, label) => {
         setWriteError(undefined)
-        const relation = rejectedRelation({ ...value, [field]: next })
-        if (relation.length > 0) {
-          setWriteError({ field, message: relation.join(' ') })
-          return
-        }
-        form.set(field, next).then((accepted) => {
-          if (!accepted) {
-            setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
+        return queueRef.current(async () => {
+          setWriteError(undefined)
+          const live = liveForm()
+          const relation = rejectedRelation({ ...live.value, [field]: next })
+          if (relation.length > 0) {
+            setWriteError({ field, message: relation.join(' ') })
+            return false
           }
-        }).catch((error) => {
-          setWriteError({
-            field,
-            message: t('writeFailed', {
-              field: label,
-              reason: error instanceof Error ? error.message : String(error),
-            }),
-          })
+          const hadPrevious = Object.prototype.hasOwnProperty.call(pendingRef.current, field)
+          const previous = pendingRef.current[field]
+          try {
+            const accepted = await form.set(field, next)
+            if (!accepted) {
+              setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
+              return false
+            }
+            pendingRef.current[field] = next
+            return true
+          } catch (error) {
+            if (hadPrevious) pendingRef.current[field] = previous
+            else delete pendingRef.current[field]
+            setWriteError({ field, message: t('writeFailed', { field: label, reason: reasonOf(error) }) })
+            return false
+          }
         })
       }
       const reset = (field, label) => {
         setWriteError(undefined)
-        const restored = snapshot.base?.[field] ?? SCHEMA_DEFAULTS[field]
-        const relation = rejectedRelation({ ...value, [field]: restored })
-        if (relation.length > 0) {
-          setWriteError({ field, message: relation.join(' ') })
-          return
-        }
-        form.unset(field).then((accepted) => {
-          if (!accepted) {
-            setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
+        return queueRef.current(async () => {
+          setWriteError(undefined)
+          const live = liveForm()
+          const restored = live.base?.[field] ?? SCHEMA_DEFAULTS[field]
+          const relation = rejectedRelation({ ...live.value, [field]: restored })
+          if (relation.length > 0) {
+            setWriteError({ field, message: relation.join(' ') })
+            return false
           }
-        }).catch((error) => {
-          setWriteError({
-            field,
-            message: t('writeFailed', {
-              field: label,
-              reason: error instanceof Error ? error.message : String(error),
-            }),
-          })
+          const hadPrevious = Object.prototype.hasOwnProperty.call(pendingRef.current, field)
+          const previous = pendingRef.current[field]
+          try {
+            const accepted = await form.unset(field)
+            if (!accepted) {
+              setWriteError({ field, message: t('writeFailed', { field: label, reason: t('rejected') }) })
+              return false
+            }
+            pendingRef.current[field] = restored
+            return true
+          } catch (error) {
+            if (hadPrevious) pendingRef.current[field] = previous
+            else delete pendingRef.current[field]
+            setWriteError({ field, message: t('writeFailed', { field: label, reason: reasonOf(error) }) })
+            return false
+          }
         })
       }
 
-      const labelFor = key => {
-        const def = FIELD_BY_KEY.get(key)
-        return def === undefined ? key : t(def.labelKey)
-      }
+      const labelFor = key => fieldLabel(key, t)
 
       const importErrorMessage = (error) => {
         const field = error.key === undefined ? '' : labelFor(error.key)
@@ -550,45 +672,61 @@ window.__ModuleLoader__.load({
         setBusy('write')
         setWriteError(undefined)
         setImportMessage(undefined)
-        const candidate = { ...value }
-        for (const action of actions) {
-          candidate[action.field] = action.op === 'unset'
-            ? (snapshot.base?.[action.field] ?? SCHEMA_DEFAULTS[action.field])
-            : action.value
-        }
-        const relation = rejectedRelation(candidate)
-        if (relation.length > 0) {
-          setImportMessage({ kind: 'error', text: relation.join(' ') })
-          setBusy(undefined)
-          return false
-        }
-        let currentAction
         try {
-          if (typeof form.mutate === 'function') {
-            const operations = actions.map(action => action.op === 'unset'
-              ? { op: 'unset', path: [action.field] }
-              : { op: 'set', path: [action.field], value: action.value })
-            const accepted = await form.mutate(operations)
-            if (!accepted) {
-              setImportMessage({ kind: 'error', text: t('writeFailed', { field: '', reason: t('rejected') }) })
+          return await queueRef.current(async () => {
+            // Check the combination against the form's current effective
+            // snapshot after any earlier queued edits settled.
+            const live = liveForm()
+            const candidate = { ...live.value }
+            for (const action of actions) {
+              candidate[action.field] = action.op === 'unset'
+                ? (live.base?.[action.field] ?? SCHEMA_DEFAULTS[action.field])
+                : action.value
+            }
+            const relation = rejectedRelation(candidate)
+            if (relation.length > 0) {
+              setImportMessage({ kind: 'error', text: relation.join(' ') })
               return false
             }
-            setImportMessage({ kind: 'success', text: successText })
-            return true
-          }
-          // A sequence of single-field writes can leave a partial import after
-          // a failure. Never claim atomicity without the Host's multi-operation
-          // mutate API.
-          setImportMessage({ kind: 'error', text: t('atomicUnavailable') })
-          return false
-        } catch (error) {
-          const field = currentAction?.field
-          const message = t('writeFailed', {
-            field: labelFor(field),
-            reason: error instanceof Error ? error.message : String(error),
+            if (typeof form.mutate !== 'function') {
+              // A sequence of single-field writes can leave a partial import after
+              // a failure. Never claim atomicity without the Host's multi-operation
+              // mutate API.
+              setImportMessage({ kind: 'error', text: t('atomicUnavailable') })
+              return false
+            }
+            const previous = {}
+            for (const action of actions) {
+              previous[action.field] = Object.prototype.hasOwnProperty.call(pendingRef.current, action.field)
+                ? { value: pendingRef.current[action.field] }
+                : undefined
+            }
+            const rollbackPending = () => {
+              for (const action of actions) {
+                const entry = previous[action.field]
+                if (entry === undefined) delete pendingRef.current[action.field]
+                else pendingRef.current[action.field] = entry.value
+              }
+            }
+            try {
+              const operations = actions.map(action => action.op === 'unset'
+                ? { op: 'unset', path: [action.field] }
+                : { op: 'set', path: [action.field], value: action.value })
+              const accepted = await form.mutate(operations)
+              if (!accepted) {
+                rollbackPending()
+                setImportMessage({ kind: 'error', text: batchFailureMessage(actions, t('rejected'), t) })
+                return false
+              }
+              rememberPending(actions, live.base)
+              setImportMessage({ kind: 'success', text: successText })
+              return true
+            } catch (error) {
+              rollbackPending()
+              setImportMessage({ kind: 'error', text: batchFailureMessage(actions, reasonOf(error), t) })
+              return false
+            }
           })
-          setImportMessage({ kind: 'error', text: message })
-          return false
         } finally {
           setBusy(undefined)
         }
@@ -601,7 +739,7 @@ window.__ModuleLoader__.load({
 
       const applyImportText = async (text) => {
         setWriteError(undefined)
-        const parsed = parseSettingsDocument(text, value.memoryEnabled !== false)
+        const parsed = parseSettingsDocument(text, liveForm().value.memoryEnabled !== false)
         if (!parsed.ok) {
           setImportMessage({ kind: 'error', text: importErrorMessage(parsed.error) })
           return false
@@ -628,7 +766,9 @@ window.__ModuleLoader__.load({
 
       const exportSettings = () => {
         setWriteError(undefined)
-        const text = JSON.stringify(serializeSettingsDocument(value), null, 2)
+        // Export is a local read of the effective values and never writes the
+        // Host, so it stays available for a read-only snapshot.
+        const text = JSON.stringify(serializeSettingsDocument(liveForm().value), null, 2)
         const filename = `curator-runtime-${new Date().toISOString().slice(0, 10)}.json`
         setImportText(text)
         const downloaded = downloadJson(text, filename)
@@ -717,7 +857,6 @@ window.__ModuleLoader__.load({
           }, t('resetAll')),
           h('button', {
             type: 'button',
-            disabled,
             style: styles.action,
             'aria-label': t('exportJson'),
             onClick: exportSettings,
@@ -769,10 +908,15 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots', 'configForms', 'locale'],
-      /** Parsing/serialization is exposed for the client contract tests. */
+      /** Parsing/serialization and pure form helpers are exposed for the client contract tests. */
       settingsTransfer: {
         parse: parseSettingsDocument,
         serialize: serializeSettingsDocument,
+        warnings: warningsFor,
+        validModelPolicies,
+        batchFailureMessage,
+        reconcilePending,
+        createSerialQueue,
       },
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(LOCALE_NS, { en: EN, zh: ZH }), 'context-curator: locale')

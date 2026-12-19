@@ -1,12 +1,11 @@
 /** Operator-facing inspection, export and deletion of curator private state. */
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { deleteFocusSnapshot } from '../focus/focus-store.js'
 import { deleteOmissionRecords } from '../compaction/omissions.js'
 import { deleteSessionTransactions } from '../compaction/transaction-store.js'
-import { withCuratorLease } from '../runtime/lease.js'
 import {
   journalDirectory,
   journalFile,
@@ -15,6 +14,7 @@ import {
   readJournalDocument,
   readJournalFile,
   readTombstoneDocument,
+  withMemoryLease,
 } from './store.js'
 import {
   STATE_FORMAT,
@@ -24,8 +24,14 @@ import {
 } from '../runtime/state-store.js'
 
 // Kept free of DSH runtime imports so an operator can run this utility with
-// plain Node outside a booted Harness process.
-export { journalFile }
+// plain Node outside a booted Harness process. withMemoryLease is re-exported
+// for callers that need to hold one lease across several operator operations.
+export { journalFile, withMemoryLease }
+
+// Operator reads wait briefly for an in-flight writer/deletion so they can
+// observe its durable outcome (deletion => MEMORY_DELETED) instead of failing
+// on a momentary lease.
+const OPERATOR_LEASE_WAIT_MS = 1_000
 
 function stateRoot(config) {
   return path.dirname(journalDirectory(config))
@@ -35,13 +41,30 @@ function sessionHash(sessionId) {
   return createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 32)
 }
 
-function readTombstone(file, sessionId = undefined) {
-  const result = readTombstoneDocument(file, sessionId ?? file)
-  if (result.status === 'missing') return null
-  return result.payload
+function deletedError(message) {
+  const error = new Error(message)
+  error.code = 'MEMORY_DELETED'
+  return error
 }
 
-function sessionIdFromFile(file, fallback) {
+function notFoundError() {
+  const error = new Error('context-curator: no journal exists for that session')
+  error.code = 'MEMORY_NOT_FOUND'
+  return error
+}
+
+/** Typed tombstone read for one explicitly requested session. */
+function readTombstone(config, sessionId) {
+  const file = journalTombstone(config, { id: sessionId })
+  if (!existsSync(file)) return null
+  return readTombstoneDocument(file, String(sessionId)).payload
+}
+
+function assertNotDeleted(config, sessionId, message) {
+  if (readTombstone(config, sessionId) !== null) throw deletedError(message)
+}
+
+function embeddedSessionId(file) {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
     if (typeof parsed?.sessionId === 'string') return parsed.sessionId
@@ -49,7 +72,7 @@ function sessionIdFromFile(file, fallback) {
   } catch {
     // The callers report malformed journals through the normal reader.
   }
-  return fallback
+  return null
 }
 
 export function listStoredSessions(config) {
@@ -64,12 +87,25 @@ export function listStoredSessions(config) {
   for (const name of names) {
     const file = path.join(directory, name)
     const tombstoneFile = file.replace(/\.json$/, '.tombstone')
+    const fallbackId = name.slice(0, -'.json'.length)
     try {
-      if (existsSync(tombstoneFile)
-        && readTombstone(tombstoneFile, sessionIdFromFile(file, name.slice(0, -'.json'.length))) !== null) {
+      const embedded = embeddedSessionId(file)
+      // The filename is the digest of the owning session id. A document that
+      // names a different owner has been misplaced or copied here; never list
+      // it as the session its filename would suggest.
+      if (embedded !== null && embedded !== fallbackId
+        && createHash('sha256').update(embedded).digest('hex').slice(0, 20) !== fallbackId) {
+        sessions.push({ sessionId: null, file, corrupt: true, errorCode: 'STATE_CORRUPT' })
         continue
       }
-      const result = readJournalFile(file, name.slice(0, -'.json'.length))
+      const effectiveId = embedded ?? fallbackId
+      if (existsSync(tombstoneFile)) {
+        // A marker that names another session is not deletion intent for this
+        // file. Legacy markers without a sessionId still hide it.
+        const marker = readTombstoneDocument(tombstoneFile, effectiveId, { allowMismatchedSession: true }).payload
+        if (marker.sessionId === undefined || marker.sessionId === effectiveId) continue
+      }
+      const result = readJournalFile(file, effectiveId, { allowMismatchedSession: true })
       if (result.status === 'missing') continue
       const parsed = result.payload
       if (parsed?.version !== 2 || !Array.isArray(parsed.entries)) {
@@ -103,55 +139,138 @@ export function listStoredSessions(config) {
   return sessions
 }
 
-export function exportSessionMemory(config, sessionId, destination) {
-  const source = journalFile(config, { id: sessionId })
-  if (!existsSync(source)) {
-    const error = new Error('context-curator: no journal exists for that session')
-    error.code = 'MEMORY_NOT_FOUND'
-    throw error
+function exportConflict(message) {
+  const error = new Error(`context-curator: refusing to export memory: ${message}`)
+  error.code = 'MEMORY_EXPORT_CONFLICT'
+  return error
+}
+
+function foldedPath(value) {
+  return process.platform === 'win32' ? value.toLowerCase() : value
+}
+
+/** Resolve symlinks/junctions for a path that may not exist yet. */
+function canonicalPath(target) {
+  const resolved = path.resolve(target)
+  try {
+    return realpathSync.native(resolved)
+  } catch {
+    let current = resolved
+    const remainder = []
+    for (;;) {
+      const parent = path.dirname(current)
+      if (parent === current) return resolved
+      remainder.unshift(path.basename(current))
+      current = parent
+      try {
+        return path.join(realpathSync.native(current), ...remainder)
+      } catch {
+        // Walk up until an existing ancestor can be canonicalised.
+      }
+    }
   }
-  const tombstone = source.replace(/\.json$/, '.tombstone')
-  if (existsSync(tombstone) && readTombstone(tombstone, String(sessionId)) !== null) {
-    const error = new Error('context-curator: that session was forgotten; its memory is not exportable')
-    error.code = 'MEMORY_DELETED'
-    throw error
+}
+
+function isInside(parent, child) {
+  const relative = path.relative(foldedPath(parent), foldedPath(child))
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+}
+
+/**
+ * Validate an export destination without touching the filesystem. Exports may
+ * never overwrite the source journal, a deletion marker, a directory or any
+ * other file inside the curator's private state directory, including via a
+ * symlink/junction or a differently-cased Windows path.
+ */
+function assertSafeExportDestination(config, sessionId, destination) {
+  if (typeof destination !== 'string' || destination.trim().length === 0) {
+    throw exportConflict('a destination file path is required')
   }
-  const result = readJournalDocument(config, { id: sessionId })
-  if (result.status === 'missing') {
-    const error = new Error('context-curator: no journal exists for that session')
-    error.code = 'MEMORY_NOT_FOUND'
-    throw error
+  if (/[\\/]$/.test(destination)) {
+    throw exportConflict('the destination names a directory; choose a file path outside the curator state directory')
   }
-  const parsed = result.payload
+  const resolved = path.resolve(destination)
+  const sourceFile = journalFile(config, { id: sessionId })
+  const stateDirectory = path.dirname(journalDirectory(config))
+  const targetCanonical = canonicalPath(resolved)
+  const sourceCanonical = canonicalPath(sourceFile)
+  const tombstoneCanonical = canonicalPath(journalTombstone(config, { id: sessionId }))
+  const rootCanonical = canonicalPath(stateDirectory)
+  if (foldedPath(targetCanonical) === foldedPath(sourceCanonical)) {
+    throw exportConflict('the destination is the session journal itself')
+  }
+  if (foldedPath(targetCanonical) === foldedPath(tombstoneCanonical)) {
+    throw exportConflict('the destination is the session deletion marker')
+  }
+  // Private state lives in dedicated subdirectories of the curator state
+  // root. Overwriting anything inside them (journal, backups, tombstones,
+  // focus, staging, omissions, transactions, leases) is refused; unrelated
+  // operator export files elsewhere (including directly in the state root,
+  // as earlier releases allowed) remain valid destinations.
+  for (const name of ['sessions', 'focus', 'staging', 'omissions', 'transactions', 'leases']) {
+    const privateDirectory = canonicalPath(path.join(rootCanonical, name))
+    if (isInside(privateDirectory, targetCanonical)) {
+      throw exportConflict(`the destination is inside the curator private state directory (${name})`)
+    }
+  }
+  if (existsSync(resolved)) {
+    let stat
+    try { stat = statSync(resolved) } catch { stat = null }
+    if (stat === null) throw exportConflict('the destination cannot be inspected as a regular file')
+    if (stat.isDirectory()) {
+      throw exportConflict('the destination is a directory; choose a file path')
+    }
+    if (!stat.isFile()) throw exportConflict('the destination is not a regular file')
+    if (existsSync(sourceFile)) {
+      const sourceStat = statSync(sourceFile)
+      if (stat.dev === sourceStat.dev && stat.ino === sourceStat.ino && stat.ino !== 0) {
+        throw exportConflict('the destination is a hard link to the session journal')
+      }
+    }
+  }
+  return resolved
+}
+
+function assertExportablePayload(parsed) {
   if (parsed?.version !== 2 || !Array.isArray(parsed.entries)) {
     throw new StateStoreError('STATE_CORRUPT', 'invalid-journal', 'context-curator: refusing to export a malformed journal')
   }
-  const target = path.resolve(destination)
-  const exported = {
-    format: STATE_FORMAT,
-    kind: 'memory-journal-export',
-    schemaVersion: 2,
-    exportedAt: new Date().toISOString(),
-    payload: parsed,
-  }
-  writeDurableText(target, `${JSON.stringify(exported, null, 2)}\n`)
-  return { source, destination: target, entries: parsed.entries.length }
+}
+
+export async function exportSessionMemory(config, sessionId, destination, options = {}) {
+  const id = String(sessionId)
+  // Fail fast on an unsafe target before taking the session lease.
+  assertSafeExportDestination(config, id, destination)
+  return withMemoryLease(config, id, async () => {
+    assertNotDeleted(config, id, 'context-curator: that session was forgotten; its memory is not exportable')
+    const source = journalFile(config, { id })
+    if (!existsSync(source)) throw notFoundError()
+    const result = readJournalDocument(config, { id })
+    if (result.status === 'missing') throw notFoundError()
+    const parsed = result.payload
+    assertExportablePayload(parsed)
+    const exported = {
+      format: STATE_FORMAT,
+      kind: 'memory-journal-export',
+      schemaVersion: 2,
+      exportedAt: new Date().toISOString(),
+      payload: parsed,
+    }
+    // Re-verify deletion intent and destination identity immediately before
+    // the only write. A deleted session is abandoned; nothing is written.
+    assertNotDeleted(config, id, 'context-curator: that session was forgotten; its export was discarded')
+    const target = assertSafeExportDestination(config, id, destination)
+    writeDurableText(target, `${JSON.stringify(exported, null, 2)}\n`)
+    return { source, destination: target, entries: parsed.entries.length }
+  }, { purpose: 'memory-export', waitMs: options.waitMs ?? OPERATOR_LEASE_WAIT_MS, lease: options.lease })
 }
 
 function readMutableJournal(config, sessionId) {
   const file = journalFile(config, { id: sessionId })
-  const tombstone = file.replace(/\.json$/, '.tombstone')
-  if (existsSync(tombstone) && readTombstone(tombstone, String(sessionId)) !== null) {
-    const error = new Error('context-curator: that session was forgotten; its memory cannot be mutated')
-    error.code = 'MEMORY_DELETED'
-    throw error
-  }
-  if (!existsSync(file)) {
-    const error = new Error('context-curator: no journal exists for that session')
-    error.code = 'MEMORY_NOT_FOUND'
-    throw error
-  }
+  assertNotDeleted(config, sessionId, 'context-curator: that session was forgotten; its memory is not readable')
+  if (!existsSync(file)) throw notFoundError()
   const result = readJournalDocument(config, { id: sessionId })
+  if (result.status === 'missing') throw notFoundError()
   const payload = result.payload
   if (payload?.version !== 2 || !Array.isArray(payload.entries)) {
     throw new StateStoreError('STATE_CORRUPT', 'invalid-journal', 'context-curator: memory journal is malformed')
@@ -159,15 +278,19 @@ function readMutableJournal(config, sessionId) {
   return { file, payload, document: result.document }
 }
 
-/** Read one session through the shared migration path for `memory.mjs show`. */
-export function showSessionMemory(config, sessionId) {
-  const { document, payload } = readMutableJournal(config, sessionId)
-  return document ?? {
-    format: STATE_FORMAT,
-    kind: 'memory-journal',
-    schemaVersion: 2,
-    payload,
-  }
+/** Read one session through the shared migration path under its writer lease. */
+export async function showSessionMemory(config, sessionId, options = {}) {
+  const id = String(sessionId)
+  return withMemoryLease(config, id, async () => {
+    const { document, payload } = readMutableJournal(config, id)
+    assertNotDeleted(config, id, 'context-curator: that session was forgotten; its memory is not readable')
+    return document ?? {
+      format: STATE_FORMAT,
+      kind: 'memory-journal',
+      schemaVersion: 2,
+      payload,
+    }
+  }, { purpose: 'memory-show', waitMs: options.waitMs ?? OPERATOR_LEASE_WAIT_MS, lease: options.lease })
 }
 
 /** Apply an explicit fact operation under the shared per-session writer lease. */
@@ -176,28 +299,34 @@ export async function mutateSessionMemory(config, sessionId, operation, options 
   return { record: result.record, audit: result.journal.audit.length }
 }
 
-export function auditSessionMemory(config, sessionId) {
-  const { payload } = readMutableJournal(config, sessionId)
-  return {
-    audit: Array.isArray(payload.audit) ? payload.audit : [],
-    dropped: Number(payload.auditDropped ?? 0),
-  }
+export async function auditSessionMemory(config, sessionId, options = {}) {
+  const id = String(sessionId)
+  return withMemoryLease(config, id, async () => {
+    const { payload } = readMutableJournal(config, id)
+    assertNotDeleted(config, id, 'context-curator: that session was forgotten; its memory is not readable')
+    return {
+      audit: Array.isArray(payload.audit) ? payload.audit : [],
+      dropped: Number(payload.auditDropped ?? 0),
+    }
+  }, { purpose: 'memory-audit', waitMs: options.waitMs ?? OPERATOR_LEASE_WAIT_MS, lease: options.lease })
 }
 
 /**
  * Delete one session's complete private state, reentrantly. The shared writer
- * lease excludes live mutations; an in-flight short writer is waited for so
- * deletion wins the race. The tombstone is published before any cleanup, so a
- * crash midway leaves the session forgotten and a later delete resumes it.
+ * lease excludes live mutations, exports and inspections; an in-flight short
+ * writer is waited for so deletion wins the race. The tombstone is published
+ * before any cleanup, so a crash midway leaves the session forgotten and a
+ * later delete resumes it. Callers already holding the session lease may pass
+ * it as options.lease or call this inside withMemoryLease.
  */
 export async function deleteSessionMemory(config, sessionId, options = {}) {
   const id = String(sessionId)
-  const result = await withCuratorLease(config, id, async (lease) => {
+  const result = await withMemoryLease(config, id, async (lease) => {
     const file = journalFile(config, { id })
     const tombstone = journalTombstone(config, { id })
     // Durable deletion intent is an integrity-checked envelope. If an existing
     // marker is corrupt or newer, refuse rather than overwrite its evidence.
-    const existing = existsSync(tombstone) ? readTombstone(tombstone, id) : null
+    const existing = existsSync(tombstone) ? readTombstoneDocument(tombstone, id).payload : null
     if (existing === null) {
       writeStateDocument(tombstone, {
         version: 2,
@@ -234,6 +363,6 @@ export async function deleteSessionMemory(config, sessionId, options = {}) {
     // Remove it while the lease is still held, before another writer can exist.
     try { rmSync(`${lease.directory}.epoch`, { force: true }) } catch { /* audit leftover */ }
     return { journalDeleted, stagesDeleted, omissionsDeleted }
-  }, { purpose: 'delete', waitMs: options.waitMs ?? 1_000 })
+  }, { purpose: 'delete', waitMs: options.waitMs ?? 1_000, lease: options.lease })
   return result
 }

@@ -93,7 +93,7 @@ function persistedPayload(file) {
   return envelope.payload
 }
 
-test('CLI-first and runtime-first v1 migration persist byte-identical journal payload fields for every legacy kind', () => {
+test('CLI-first and runtime-first v1 migration persist byte-identical journal payload fields for every legacy kind', async () => {
   const cliRoot = mkdtempSync(path.join(os.tmpdir(), 'curator-migration-cli-first-'))
   const runtimeRoot = mkdtempSync(path.join(os.tmpdir(), 'curator-migration-runtime-first-'))
   const cli = writeLegacy(cliRoot)
@@ -135,7 +135,7 @@ test('CLI-first and runtime-first v1 migration persist byte-identical journal pa
   // Cross-check: CLI show and export also agree when runtime migrated first.
   assert.deepEqual(JSON.parse(runCli(runtimeRoot, ['show', sessionId])).payload, runtimePayload)
   const runtimeExport = path.join(runtimeRoot, 'runtime-export.json')
-  exportSessionMemory({ stateDir: runtimeRoot }, sessionId, runtimeExport)
+  await exportSessionMemory({ stateDir: runtimeRoot }, sessionId, runtimeExport)
   assert.deepEqual(JSON.parse(readFileSync(runtimeExport, 'utf8')).payload, runtimePayload)
 
   // Explicit field specification for every legacy record shape.

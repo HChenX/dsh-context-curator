@@ -7,6 +7,14 @@
  * unsupported and newer documents raise typed errors; they are never silently
  * treated as an empty store. Callers decide whether a cache may be rebuilt,
  * and must not overwrite a newer document.
+ *
+ * Every option that publishes or migrates a document holds a per-file
+ * cross-process bakery lock built from uniquely named contender records (no
+ * shared lock path is ever renamed away from a stale observation). The lock
+ * record is re-verified immediately before the atomic rename, the bytes we
+ * decided against are compare-and-swap checked, and the readback must equal
+ * the exact envelope this call wrote, so a concurrent writer (or a silent
+ * truncation) can neither be overwritten nor mistaken for success.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
@@ -23,6 +31,7 @@ export class StateStoreError extends Error {
     this.code = code
     this.reason = reason
     this.file = options.file
+    if (options.quarantine !== undefined) this.quarantine = options.quarantine
   }
 }
 
@@ -44,34 +53,67 @@ function ioOf(overrides) {
   return overrides === undefined ? DEFAULT_IO : { ...DEFAULT_IO, ...overrides }
 }
 
-/** Deterministic JSON representation with sorted object keys. */
-export function canonicalJson(value, seen = new WeakSet()) {
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function pause(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+function jsonPropertyValue(value, key) {
+  // Match JSON.stringify: call toJSON once with the property name (the root
+  // value uses the empty key), before deciding whether the value is omitted.
+  if (value !== null && (typeof value === 'object' || typeof value === 'bigint')) {
+    const toJSON = value.toJSON
+    if (typeof toJSON === 'function') return toJSON.call(value, key)
+  }
+  return value
+}
+
+function encodeCanonical(value, seen) {
   const omitted = value === undefined || typeof value === 'function' || typeof value === 'symbol'
   if (omitted) return 'null'
   if (value === null) return 'null'
   const type = typeof value
   if (type === 'string' || type === 'boolean') return JSON.stringify(value)
   if (type === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null'
-  if (type === 'undefined') return 'null'
   if (type === 'bigint') return `{"$bigint":${JSON.stringify(String(value))}}`
-  if (type === 'function' || type === 'symbol') return JSON.stringify(String(value))
   if (seen.has(value)) throw new TypeError('canonicalJson: circular value')
   seen.add(value)
   try {
-    if (Array.isArray(value)) return `[${value.map(item => canonicalJson(item, seen)).join(',')}]`
-    // Match JSON.stringify: object properties with undefined/function/symbol
-    // values disappear, whereas array slots become null. Integrity is computed
-    // over the bytes a fresh JSON.parse would observe.
-    const keys = Object.keys(value)
-      .filter(key => {
-        const type = typeof value[key]
-        return value[key] !== undefined && type !== 'function' && type !== 'symbol'
-      })
-      .sort()
-    return `{${keys.map(key => `${JSON.stringify(key)}:${canonicalJson(value[key], seen)}`).join(',')}}`
+    if (Array.isArray(value)) {
+      const items = []
+      for (let index = 0; index < value.length; index += 1) {
+        items.push(canonicalJson(value[index], seen, String(index)))
+      }
+      return `[${items.join(',')}]`
+    }
+    // Object properties whose effective value (after toJSON) is
+    // undefined/function/symbol disappear, exactly as JSON.stringify omits
+    // them. Integrity is computed over the bytes a fresh JSON.parse observes.
+    const entries = []
+    for (const childKey of Object.keys(value)) {
+      const child = jsonPropertyValue(value[childKey], childKey)
+      const childType = typeof child
+      if (child === undefined || childType === 'function' || childType === 'symbol') continue
+      entries.push([childKey, child])
+    }
+    entries.sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+    return `{${entries.map(([childKey, child]) => `${JSON.stringify(childKey)}:${encodeCanonical(child, seen)}`).join(',')}}`
   } finally {
     seen.delete(value)
   }
+}
+
+/**
+ * Deterministic JSON representation with sorted object keys. Mirrors the
+ * JSON.stringify value pipeline (including Date/custom toJSON, array holes and
+ * omitted properties), so the checksum always describes what a fresh
+ * JSON.parse of the written file will observe.
+ */
+export function canonicalJson(value, seen = new WeakSet(), key = '') {
+  return encodeCanonical(jsonPropertyValue(value, key), seen)
 }
 
 export function stateChecksum(kind, schemaVersion, payload) {
@@ -80,16 +122,52 @@ export function stateChecksum(kind, schemaVersion, payload) {
     .digest('hex')
 }
 
+/** Normalize a payload to the exact value JSON round-trips, or reject it. */
+function normalizeJsonPayload(payload) {
+  let text
+  try {
+    text = JSON.stringify(payload)
+  } catch (error) {
+    throw new StateStoreError(
+      'STATE_WRITE_FAILED',
+      'invalid-payload',
+      `context-curator: state payload is not JSON-serializable: ${errorMessage(error)}`,
+      { cause: error },
+    )
+  }
+  if (text === undefined) {
+    throw new StateStoreError(
+      'STATE_WRITE_FAILED',
+      'invalid-payload',
+      'context-curator: state payload is not JSON-serializable',
+    )
+  }
+  try {
+    return JSON.parse(text)
+  } catch (error) {
+    throw new StateStoreError(
+      'STATE_WRITE_FAILED',
+      'invalid-payload',
+      `context-curator: state payload cannot round-trip through JSON: ${errorMessage(error)}`,
+      { cause: error },
+    )
+  }
+}
+
 export function makeStateEnvelope(kind, payload, extra = {}) {
+  // Dates, custom toJSON objects, NaN, undefined properties and the like are
+  // normalized to what the file will contain, so the checksum and the stored
+  // payload always agree after JSON.stringify.
+  const normalized = normalizeJsonPayload(payload)
   const document = {
     format: STATE_FORMAT,
     kind,
     schemaVersion: STATE_SCHEMA_VERSION,
     createdAt: new Date().toISOString(),
     ...extra,
-    payload,
+    payload: normalized,
   }
-  document.integrity = stateChecksum(kind, document.schemaVersion, payload)
+  document.integrity = stateChecksum(kind, document.schemaVersion, normalized)
   return document
 }
 
@@ -111,6 +189,7 @@ function ensureDirectory(file, io) {
 /** Atomically write exact text, fsyncing the file before rename. */
 export function writeDurableText(file, text, options = {}) {
   const io = ioOf(options.io)
+  const beforeRename = typeof options.beforeRename === 'function' ? options.beforeRename : undefined
   ensureDirectory(file, io)
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   try {
@@ -120,15 +199,18 @@ export function writeDurableText(file, text, options = {}) {
     let lastError
     for (let attempt = 0; attempt < 9; attempt += 1) {
       try {
+        // Fencing point: never publish once another writer owns the lock.
+        if (beforeRename !== undefined) beforeRename()
         io.renameSync(temporary, file)
         lastError = undefined
         break
       } catch (error) {
+        if (error instanceof StateStoreError) throw error
         lastError = error
         const retryable = process.platform === 'win32'
           && ['EACCES', 'EBUSY', 'EPERM'].includes(error?.code)
         if (!retryable || attempt === 8) throw error
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * 2 ** Math.min(3, attempt))
+        pause(20 * 2 ** Math.min(3, attempt))
       }
     }
     if (lastError !== undefined) throw lastError
@@ -138,13 +220,277 @@ export function writeDurableText(file, text, options = {}) {
     throw new StateStoreError(
       'STATE_WRITE_FAILED',
       'write-failed',
-      `context-curator: cannot durably write ${path.basename(file)}: ${error instanceof Error ? error.message : String(error)}`,
+      `context-curator: cannot durably write ${path.basename(file)}: ${errorMessage(error)}`,
       { file, cause: error },
     )
   } finally {
     try { if (io.existsSync(temporary)) io.rmSync(temporary, { force: true }) } catch { /* temp is not authority */ }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Cross-process per-file lock
+// ---------------------------------------------------------------------------
+
+const LOCK_TIMEOUT_MS = 15_000
+const LOCK_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+function processIsAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  if (pid === process.pid) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+function lockContenderPrefix(file) {
+  return `${path.basename(file)}.lock.`
+}
+
+/** Every live or dead contender is a uniquely named file; there is no shared lock slot to rename. */
+function listLockContenders(file, io) {
+  let names
+  try {
+    names = io.readdirSync(path.dirname(file))
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+  const prefix = lockContenderPrefix(file)
+  const items = []
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue
+    const token = name.slice(prefix.length)
+    if (!LOCK_TOKEN_RE.test(token)) continue
+    items.push({ path: path.join(path.dirname(file), name), token })
+  }
+  return items
+}
+
+function readLockRecord(filePath, io, expectedToken) {
+  let raw
+  try {
+    raw = io.readFileSync(filePath, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { kind: 'missing' }
+    return { kind: 'invalid' }
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return { kind: 'invalid' }
+  }
+  if (!isRecord(parsed) || parsed.token !== expectedToken
+    || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) return { kind: 'invalid' }
+  if (parsed.released === true) return { kind: 'released', record: parsed }
+  if (Number.isSafeInteger(parsed.ticket) && parsed.ticket >= 0) return { kind: 'ready', record: parsed }
+  return { kind: 'choosing', record: parsed }
+}
+
+/**
+ * Publish a complete record at a unique name with write+rename. Other
+ * processes therefore never observe a half-written contender, and no process
+ * other than its unique owner ever renames or replaces this path.
+ */
+function publishLockRecord(ownerPath, record, io) {
+  const temporary = `${ownerPath}.tmp-${randomUUID()}`
+  try {
+    io.writeFileSync(temporary, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    io.renameSync(temporary, ownerPath)
+  } catch (error) {
+    try { io.rmSync(temporary, { force: true }) } catch { /* temp is not authority */ }
+    throw error
+  }
+}
+
+function removeDeadContender(item, io, hooks, record) {
+  // Safe GC: this random token path can never be republished by a live owner,
+  // so removing exactly this dead contender cannot steal a newer lock.
+  hooks?.beforeDeadContenderRemoved?.({ path: item.path, token: item.token, record })
+  try { io.rmSync(item.path, { force: true }) } catch { /* dead record may be removed later */ }
+}
+
+/**
+ * Synchronous Lamport-bakery gate for one state file. Each writer publishes a
+ * uniquely named contender (`<file>.lock.<uuid>`), takes a ticket above every
+ * visible ready ticket and enters only when no live contender holds a smaller
+ * (ticket, token) pair or is still choosing. Releasing removes only the
+ * caller's own unique record. Dead contenders are ignored and garbage-collected
+ * by their unique token path, never by moving a shared lock path: a live lock
+ * published after a dead observation has a different path and is untouched.
+ */
+function acquireFileLock(file, io, hooks = {}) {
+  try {
+    ensureDirectory(file, io)
+  } catch (error) {
+    throw errorFor(file, 'STATE_WRITE_FAILED', 'lock-failed', `cannot prepare the state directory: ${errorMessage(error)}`, error)
+  }
+  const token = randomUUID()
+  const ownerPath = `${file}.lock.${token}`
+  const baseRecord = { pid: process.pid, token, createdAt: new Date().toISOString() }
+  const deadlineStart = Date.now()
+  let published = false
+  let ticket
+  try {
+    hooks?.beforeContenderPublished?.({ file, path: ownerPath, token })
+    publishLockRecord(ownerPath, baseRecord, io)
+    published = true
+    hooks?.afterContenderPublished?.({ file, path: ownerPath, token })
+    hooks?.beforeTicketComputation?.({ file, path: ownerPath, token })
+    let maximum = 0
+    for (const item of listLockContenders(file, io)) {
+      if (item.path === ownerPath) continue
+      const entry = readLockRecord(item.path, io, item.token)
+      if (entry.kind === 'ready' && entry.record.ticket > maximum) maximum = entry.record.ticket
+    }
+    ticket = maximum + 1
+    publishLockRecord(ownerPath, { ...baseRecord, ticket }, io)
+    hooks?.afterTicketPublished?.({ file, path: ownerPath, token, ticket })
+    let waits = 0
+    for (;;) {
+      hooks?.beforeContentionCheck?.({ file, path: ownerPath, token, ticket, waits })
+      let blocked = false
+      for (const item of listLockContenders(file, io)) {
+        if (item.path === ownerPath) continue
+        const entry = readLockRecord(item.path, io, item.token)
+        if (entry.kind === 'missing') continue
+        if (entry.kind === 'released') {
+          try { io.rmSync(item.path, { force: true }) } catch { /* released marker may be removed later */ }
+          continue
+        }
+        if (entry.kind === 'invalid') {
+          // An uninspectable record cannot be proven dead. Fail closed by
+          // waiting until the deadline rather than stealing anything.
+          blocked = true
+          continue
+        }
+        if (!processIsAlive(entry.record.pid)) {
+          removeDeadContender(item, io, hooks, entry.record)
+          continue
+        }
+        if (entry.kind === 'choosing') {
+          blocked = true
+          continue
+        }
+        if (entry.record.ticket < ticket
+          || (entry.record.ticket === ticket && entry.record.token < token)) {
+          blocked = true
+        }
+      }
+      // The unique record is ours alone; if it vanished or changed, someone
+      // corrupted the gate and we must not enter.
+      const own = readLockRecord(ownerPath, io, token)
+      if (own.kind !== 'ready' || own.record.pid !== process.pid || own.record.ticket !== ticket) {
+        throw errorFor(file, 'STATE_BUSY', 'lock-lost', 'state write lock record was lost before entering the critical section')
+      }
+      if (!blocked) return { target: file, path: ownerPath, token, ticket }
+      if (Date.now() - deadlineStart >= LOCK_TIMEOUT_MS) {
+        throw errorFor(
+          file,
+          'STATE_BUSY',
+          'lock-timeout',
+          `timed out after ${LOCK_TIMEOUT_MS}ms waiting for another writer to release the state lock`,
+        )
+      }
+      hooks?.beforeLockWait?.({ file, path: ownerPath, token, ticket, waits })
+      pause(2 + Math.floor(Math.random() * 6))
+      waits += 1
+    }
+  } catch (error) {
+    if (published) releaseOwnLockRecord(ownerPath, io, { token, ticket })
+    if (error instanceof StateStoreError) throw error
+    throw errorFor(file, 'STATE_WRITE_FAILED', 'lock-failed', `cannot acquire the state write lock: ${errorMessage(error)}`, error)
+  }
+}
+
+function releaseOwnLockRecord(ownerPath, io, handle) {
+  // Publish a released marker first so a waiter never keeps treating this
+  // unique record as a live blocker while Windows finishes closing readers.
+  const released = {
+    pid: process.pid,
+    token: handle.token,
+    ticket: Number.isSafeInteger(handle.ticket) ? handle.ticket : 0,
+    released: true,
+  }
+  try {
+    publishLockRecord(ownerPath, released, io)
+  } catch {
+    try {
+      io.writeFileSync(ownerPath, `${JSON.stringify(released)}\n`, { encoding: 'utf8', mode: 0o600 })
+    } catch { /* fall through to deletion retries */ }
+  }
+  // Only this call's own unique path is ever removed. Short retries avoid
+  // blocking a process while another writer is reading the tiny record.
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    try {
+      io.rmSync(ownerPath, { force: true })
+      return
+    } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt === 24) return
+      pause(1 + (attempt % 3))
+    }
+  }
+}
+
+function releaseFileLock(handle, io) {
+  if (handle === undefined || handle === null) return
+  releaseOwnLockRecord(handle.path, io, handle)
+}
+
+function lockOwnedBy(handle, io) {
+  if (handle === undefined || handle === null) return false
+  const entry = readLockRecord(handle.path, io, handle.token)
+  return entry.kind === 'ready'
+    && entry.record.pid === process.pid
+    && entry.record.token === handle.token
+    && entry.record.ticket === handle.ticket
+}
+
+function assertLockHeld(handle, io) {
+  if (handle === undefined || handle === null) return
+  if (!lockOwnedBy(handle, io)) {
+    throw errorFor(
+      handle.target,
+      'STATE_BUSY',
+      'lock-lost',
+      'state write lock was lost before publishing; refusing to overwrite a possibly newer document',
+    )
+  }
+}
+
+function readCurrentText(file, io) {
+  try {
+    return io.readFileSync(file, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+/**
+ * Compare-and-swap check under the lock: the bytes we planned the write
+ * against must still be the live bytes. A non-cooperating writer that
+ * replaced the document after our decision is never overwritten.
+ */
+function assertExistingUnchanged(file, expectedText, io) {
+  const current = readCurrentText(file, io)
+  if (current !== expectedText) {
+    throw errorFor(
+      file,
+      'STATE_CONFLICT',
+      'concurrent-modification',
+      'state document changed while preparing the write; refusing to overwrite newer content',
+    )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Envelope validation
+// ---------------------------------------------------------------------------
 
 function backupBytes(file, text, suffix, io) {
   const backup = `${file}.${suffix}-${Date.now()}-${randomUUID().slice(0, 8)}.bak`
@@ -156,16 +502,28 @@ function errorFor(file, code, reason, message, cause) {
   return new StateStoreError(code, reason, `context-curator: ${message} at ${path.basename(file)}`, { file, cause })
 }
 
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key)
+}
+
+function hasEnvelopeHeader(parsed) {
+  return isRecord(parsed)
+    && (hasOwn(parsed, 'format') || hasOwn(parsed, 'kind') || hasOwn(parsed, 'schemaVersion'))
+}
+
 function verifyEnvelope(parsed, kind, file) {
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (!isRecord(parsed)) {
     throw errorFor(file, 'STATE_CORRUPT', 'not-envelope', 'state document is not an object')
   }
   if (parsed.format !== STATE_FORMAT) {
     throw errorFor(file, 'STATE_UNSUPPORTED', 'unknown-format', 'state document has an unknown format')
   }
-  if (parsed.kind !== kind) {
-    throw errorFor(file, 'STATE_CORRUPT', 'kind-mismatch', `state document kind does not match ${kind}`)
-  }
+  // Version is checked before kind: a newer or older schema is a schema
+  // compatibility fact, not a corrupt kind, and must never be downgraded.
   if (!Number.isSafeInteger(parsed.schemaVersion) || parsed.schemaVersion < 1) {
     throw errorFor(file, 'STATE_CORRUPT', 'invalid-version', 'state document has an invalid schemaVersion')
   }
@@ -179,6 +537,9 @@ function verifyEnvelope(parsed, kind, file) {
   }
   if (parsed.schemaVersion !== STATE_SCHEMA_VERSION) {
     throw errorFor(file, 'STATE_UNSUPPORTED', 'unsupported-old-envelope', `state document schemaVersion ${parsed.schemaVersion} has no forward migration`)
+  }
+  if (parsed.kind !== kind) {
+    throw errorFor(file, 'STATE_CORRUPT', 'kind-mismatch', `state document kind does not match ${kind}`)
   }
   const expected = stateChecksum(kind, parsed.schemaVersion, parsed.payload)
   if (typeof parsed.integrity !== 'string' || parsed.integrity !== expected) {
@@ -201,113 +562,267 @@ function parseExisting(file, kind, io) {
   } catch (error) {
     throw errorFor(file, 'STATE_CORRUPT', 'invalid-json', 'state document is not valid JSON', error)
   }
-  if (parsed?.format === STATE_FORMAT) return { text, parsed: verifyEnvelope(parsed, kind, file) }
-  return { text, legacy: parsed }
+  // Anything carrying an envelope marker is an envelope, even when its format
+  // is unknown or it is a future/foreign schema. Only a plain object without
+  // any marker can be a legacy raw payload. Non-object JSON is corrupt, never
+  // legacy.
+  if (isRecord(parsed) && !hasEnvelopeHeader(parsed)) return { text, legacy: parsed }
+  return { text, parsed: verifyEnvelope(parsed, kind, file) }
 }
+
+function samePublishedDocument(parsed, envelope, writtenText) {
+  try {
+    if (parsed?.integrity !== envelope.integrity) return false
+    const expected = JSON.parse(writtenText)
+    return canonicalJson(parsed) === canonicalJson(expected)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * After a failed readback, isolate a corrupt file this call just published.
+ * A valid but different envelope is somebody else's state: report the conflict
+ * and leave it untouched.
+ */
+function quarantineFailedReadback(file, kind, io) {
+  let current
+  try { current = io.readFileSync(file, 'utf8') } catch { return undefined }
+  let shouldQuarantine = false
+  try {
+    const parsed = JSON.parse(current)
+    try {
+      verifyEnvelope(parsed, kind, file)
+      shouldQuarantine = false
+    } catch (error) {
+      shouldQuarantine = error instanceof StateStoreError && error.code === 'STATE_CORRUPT'
+    }
+  } catch {
+    shouldQuarantine = true
+  }
+  if (!shouldQuarantine) return undefined
+  const target = `${file}.corrupt-${Date.now()}-${randomUUID().slice(0, 8)}.bak`
+  try {
+    io.renameSync(file, target)
+    return target
+  } catch {
+    return undefined
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Read / migrate / write
+// ---------------------------------------------------------------------------
 
 /**
  * Read a state document. Returns status 'missing' for ENOENT. A legacy raw
  * payload is passed to `migrate`; after a durable byte backup it is rewritten
- * as the current envelope. Any failure during migration leaves/restores the
- * original bytes and raises MIGRATION_FAILED.
+ * as the current envelope. Migration holds the per-file write lock and
+ * re-reads the live file inside it, so a document another process already
+ * migrated or replaced is never downgraded. Any failure during migration
+ * leaves/restores the original bytes and raises MIGRATION_FAILED.
  */
 export function readStateDocument(file, options) {
   const { kind, migrate } = options
   const io = ioOf(options.io)
-  const existing = parseExisting(file, kind, io)
-  if (existing.missing) return { status: 'missing', payload: undefined, file }
-  if (existing.parsed !== undefined) {
-    return { status: 'ok', payload: existing.parsed.payload, document: existing.parsed, file }
+  let initial = parseExisting(file, kind, io)
+  if (initial.missing) {
+    // A cooperative writer replaces the document with an atomic rename, which
+    // on Windows can briefly hide the destination while it is being replaced.
+    // Re-check under the gate before concluding that state really is absent;
+    // otherwise a concurrent first migration could be misreported as missing.
+    let probeLock
+    try {
+      try {
+        probeLock = acquireFileLock(file, io, options.lockHooks)
+      } catch (error) {
+        // The path cannot name a document (an ancestor is a file/absent, or
+        // the directory is not writable so no probe lock can be created). A
+        // missing read still means missing; only writes report an unavailable
+        // state directory, so read-only consumers and memory degradation work.
+        if (error instanceof StateStoreError && error.code === 'STATE_WRITE_FAILED'
+          && ['ENOENT', 'ENOTDIR', 'EEXIST', 'EACCES', 'EPERM'].includes(error.cause?.code)) {
+          return { status: 'missing', payload: undefined, file }
+        }
+        throw error
+      }
+      initial = parseExisting(file, kind, io)
+    } finally {
+      releaseFileLock(probeLock, io)
+    }
+    if (initial.missing) return { status: 'missing', payload: undefined, file }
+  }
+  if (initial.parsed !== undefined) {
+    return { status: 'ok', payload: initial.parsed.payload, document: initial.parsed, file }
   }
   if (typeof migrate !== 'function') {
     throw errorFor(file, 'STATE_UNSUPPORTED', 'no-migration', 'state document is legacy and has no declared migration')
   }
-  let migrated
+  let lock
   try {
-    migrated = migrate(existing.legacy)
-    if (migrated === null || typeof migrated !== 'object' || !('payload' in migrated)) {
-      throw new Error('migration did not return { payload, fromVersion }')
+    lock = acquireFileLock(file, io, options.lockHooks)
+    // Re-read under the lock: another process may have migrated, written a
+    // newer envelope or removed the document after our lock-free peek.
+    const current = parseExisting(file, kind, io)
+    if (current.missing) return { status: 'missing', payload: undefined, file }
+    if (current.parsed !== undefined) {
+      return { status: 'ok', payload: current.parsed.payload, document: current.parsed, file }
     }
-  } catch (error) {
-    if (error instanceof StateStoreError) throw error
-    throw errorFor(file, 'STATE_CORRUPT', 'migration-invalid', 'legacy state document cannot be migrated', error)
-  }
-  let backup
-  try {
-    backup = backupBytes(file, existing.text, `v${String(migrated.fromVersion ?? 'legacy')}`, io)
-    const envelope = makeStateEnvelope(kind, migrated.payload, {
-      migratedFrom: migrated.fromVersion ?? 1,
-      migrationBackup: path.basename(backup),
-      migratedAt: new Date().toISOString(),
-    })
+    let migrated
     try {
-      writeDurableText(file, `${JSON.stringify(envelope)}\n`, { io })
-      const check = JSON.parse(io.readFileSync(file, 'utf8'))
-      verifyEnvelope(check, kind, file)
+      migrated = migrate(current.legacy)
+      if (migrated === null || typeof migrated !== 'object' || !('payload' in migrated)) {
+        throw new Error('migration did not return { payload, fromVersion }')
+      }
     } catch (error) {
-      // Put the exact original bytes back if readback or rename verification
-      // failed after replacement. A crash before this point leaves the backup
-      // and either the old or fully checksummed new file.
-      try { writeDurableText(file, existing.text, { io }) } catch { /* operator can restore the backup */ }
+      if (error instanceof StateStoreError) throw error
+      throw errorFor(file, 'STATE_CORRUPT', 'migration-invalid', 'legacy state document cannot be migrated', error)
+    }
+    let backup
+    let envelope
+    let writtenText
+    try {
+      backup = backupBytes(file, current.text, `v${String(migrated.fromVersion ?? 'legacy')}`, io)
+      envelope = makeStateEnvelope(kind, migrated.payload, {
+        migratedFrom: migrated.fromVersion ?? 1,
+        migrationBackup: path.basename(backup),
+        migratedAt: new Date().toISOString(),
+      })
+      writtenText = `${JSON.stringify(envelope)}\n`
+    } catch (error) {
+      if (error instanceof StateStoreError && error.code === 'STATE_WRITE_FAILED') throw error
+      if (error instanceof StateStoreError) throw error
+      throw errorFor(file, 'STATE_WRITE_FAILED', 'migration-write-failed', `forward migration failed: ${errorMessage(error)}`, error)
+    }
+    try {
+      writeDurableText(file, writtenText, {
+        io,
+        beforeRename: () => {
+          assertLockHeld(lock, io)
+          assertExistingUnchanged(file, current.text, io)
+        },
+      })
+      const check = parseExisting(file, kind, io)
+      if (check.missing || check.parsed === undefined || !samePublishedDocument(check.parsed, envelope, writtenText)) {
+        throw errorFor(file, 'STATE_WRITE_FAILED', 'readback-failed', 'migrated state did not read back as the exact published envelope')
+      }
+    } catch (error) {
+      // Put the exact original bytes back only when the current content is
+      // ours or corrupt. A valid foreign/newer envelope is never clobbered.
+      let currentText
+      try { currentText = io.readFileSync(file, 'utf8') } catch { currentText = undefined }
+      if (currentText !== undefined && currentText !== current.text) {
+        let safeToRestore = currentText === writtenText
+        if (!safeToRestore) {
+          try {
+            const parsedCurrent = JSON.parse(currentText)
+            try {
+              verifyEnvelope(parsedCurrent, kind, file)
+              safeToRestore = false
+            } catch (verifyError) {
+              safeToRestore = verifyError instanceof StateStoreError && verifyError.code === 'STATE_CORRUPT'
+            }
+          } catch {
+            safeToRestore = true
+          }
+        }
+        if (safeToRestore) {
+          try {
+            writeDurableText(file, current.text, { io, beforeRename: () => assertLockHeld(lock, io) })
+          } catch { /* operator can restore the backup */ }
+        }
+      }
       throw error
     }
-    return { status: 'migrated', payload: migrated.payload, document: envelope, backup, file }
+    return { status: 'migrated', payload: envelope.payload, document: envelope, backup, file }
   } catch (error) {
     if (error instanceof StateStoreError && error.code === 'STATE_WRITE_FAILED') {
       throw errorFor(file, 'STATE_MIGRATION_FAILED', 'migration-write-failed', 'forward migration failed and the original state was preserved', error)
     }
     if (error instanceof StateStoreError) throw error
     throw errorFor(file, 'STATE_MIGRATION_FAILED', 'migration-write-failed', 'forward migration failed and the original state was preserved', error)
+  } finally {
+    releaseFileLock(lock, io)
   }
 }
 
 /**
- * Atomically publish a new envelope. Never overwrites a newer schema. Corrupt
- * or legacy bytes are backed up first when `backupExisting` is true (cache
- * rebuilds); otherwise corrupt files are refused.
+ * Atomically publish a new envelope under the per-file write lock. Never
+ * overwrites a newer, unknown-format, older-envelope or other-kind document.
+ * Corrupt or legacy bytes are backed up and rebuilt only when the caller
+ * explicitly passes `backupExisting: true` (cache rebuilds); by default they
+ * are refused. A failed readback of this call's own corrupt write is isolated
+ * to a `.corrupt-*.bak` file; a valid newer foreign envelope is left alone.
  */
 export function writeStateDocument(file, payload, options) {
   const { kind } = options
   const io = ioOf(options.io)
+  let envelope
+  try {
+    envelope = makeStateEnvelope(kind, payload, options.meta)
+  } catch (error) {
+    if (error instanceof StateStoreError) throw error
+    throw errorFor(file, 'STATE_WRITE_FAILED', 'invalid-payload', `state payload cannot be written as JSON: ${errorMessage(error)}`, error)
+  }
+  const writtenText = `${JSON.stringify(envelope)}\n`
+  const lock = acquireFileLock(file, io, options.lockHooks)
   let backup
-  if (io.existsSync(file)) {
+  try {
+    let existing
+    let observedText
     try {
-      const existing = parseExisting(file, kind, io)
-      if (existing.parsed !== undefined) {
-        if (existing.parsed.schemaVersion > STATE_SCHEMA_VERSION) {
-          throw errorFor(file, 'STATE_NEWER', 'newer-schema', 'refusing to overwrite a newer state document')
-        }
-      } else if (existing.legacy !== undefined) {
-        if (options.backupExisting === false) {
+      existing = parseExisting(file, kind, io)
+      if (!existing.missing) observedText = existing.text
+    } catch (error) {
+      if (!(error instanceof StateStoreError)) throw error
+      const protectedReasons = new Set(['newer-schema', 'unknown-format', 'kind-mismatch', 'unsupported-old-envelope'])
+      if (protectedReasons.has(error.reason)) throw error
+      if (error.code !== 'STATE_CORRUPT' || options.backupExisting !== true) throw error
+      // Never synthesize an empty backup when the existing bytes cannot be
+      // read: refuse the overwrite instead.
+      let raw
+      try {
+        raw = io.readFileSync(file, 'utf8')
+      } catch (readError) {
+        throw errorFor(file, 'STATE_WRITE_FAILED', 'backup-read-failed', 'cannot read the existing state document for backup; refusing to overwrite', readError)
+      }
+      observedText = raw
+      backup = backupBytes(file, raw, 'corrupt', io)
+    }
+    if (existing !== undefined && !existing.missing) {
+      if (existing.legacy !== undefined) {
+        if (options.backupExisting !== true) {
           throw errorFor(file, 'STATE_UNSUPPORTED', 'legacy-existing', 'legacy state document must be migrated before overwrite')
         }
         backup = backupBytes(file, existing.text, 'legacy', io)
       }
-    } catch (error) {
-      if (error instanceof StateStoreError && error.code === 'STATE_NEWER') throw error
-      if (error instanceof StateStoreError && error.reason === 'integrity-mismatch') {
-        if (options.backupExisting === false) throw error
-        let corruptText
-        try { corruptText = io.readFileSync(file, 'utf8') } catch { corruptText = '' }
-        backup = backupBytes(file, corruptText, 'corrupt', io)
-      } else if (options.backupExisting === true) {
-        let corruptText
-        try { corruptText = io.readFileSync(file, 'utf8') } catch { corruptText = '' }
-        backup = backupBytes(file, corruptText, error?.code === 'STATE_CORRUPT' ? 'corrupt' : 'unreadable', io)
-      } else {
-        throw error
-      }
+      // existing.parsed is a verified current-version same-kind envelope:
+      // a normal atomic replacement of our own document.
     }
+    writeDurableText(file, writtenText, {
+      io,
+      beforeRename: () => {
+        assertLockHeld(lock, io)
+        assertExistingUnchanged(file, observedText, io)
+      },
+    })
+    try {
+      const verified = parseExisting(file, kind, io)
+      if (verified.missing || verified.parsed === undefined || !samePublishedDocument(verified.parsed, envelope, writtenText)) {
+        throw errorFor(file, 'STATE_WRITE_FAILED', 'readback-failed', 'written state did not read back as the exact published envelope')
+      }
+    } catch (caught) {
+      const quarantine = quarantineFailedReadback(file, kind, io)
+      const error = caught instanceof StateStoreError && caught.code === 'STATE_WRITE_FAILED'
+        ? caught
+        : errorFor(file, 'STATE_WRITE_FAILED', 'readback-failed', `written state failed readback verification: ${errorMessage(caught)}`, caught)
+      if (quarantine !== undefined) error.quarantine = quarantine
+      throw error
+    }
+    return { document: envelope, backup, file }
+  } finally {
+    releaseFileLock(lock, io)
   }
-  const envelope = makeStateEnvelope(kind, payload, options.meta)
-  writeDurableText(file, `${JSON.stringify(envelope)}\n`, { io })
-  // Readback catches a silently truncated or replaced file before returning a
-  // success to the caller.
-  const verified = parseExisting(file, kind, io)
-  if (verified.parsed === undefined) {
-    throw errorFor(file, 'STATE_WRITE_FAILED', 'readback-failed', 'written state was not readable as its envelope')
-  }
-  return { document: envelope, backup, file }
 }
 
 export function stateFileExists(file) {

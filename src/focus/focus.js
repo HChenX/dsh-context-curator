@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto'
 import { parseArgs } from '../compaction/evidence.js'
 import { projectContent } from '../memory/memory.js'
 import { actionTarget, clipInstruction, renderFocus } from './focus-render.js'
-import { readFocusSnapshot } from './focus-store.js'
+import { FOCUS_SNAPSHOT_LIMITS, isValidFocusSnapshot, readFocusSnapshot } from './focus-store.js'
 
 export const FOCUS_OPTIONS = Object.freeze({
   order: 230,
@@ -27,10 +27,10 @@ export const FOCUS_OPTIONS = Object.freeze({
 
 /** Weak per-session projections: no ended session is retained by the plugin. */
 const PROJECTIONS = new WeakMap()
-const MAX_RECENT_ACTIONS = 24
-const MAX_PENDING = 256
-const MAX_INTERRUPTED = 64
-const MAX_TODO_ITEMS = 50
+const MAX_RECENT_ACTIONS = FOCUS_SNAPSHOT_LIMITS.recentActions
+const MAX_PENDING = FOCUS_SNAPSHOT_LIMITS.pending
+const MAX_INTERRUPTED = FOCUS_SNAPSHOT_LIMITS.interrupted
+const MAX_TODO_ITEMS = FOCUS_SNAPSHOT_LIMITS.todos
 
 function objectArgs(value) {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value
@@ -236,31 +236,26 @@ export function captureFocusSnapshot(session) {
 
 /** Install a snapshot only when it still names the same committed log point. */
 export function restoreFocusSnapshot(session, snapshot) {
-  if (snapshot === null || typeof snapshot !== 'object' || snapshot.version !== 1) return false
+  // Validate every field before touching PROJECTIONS: a malformed cache must
+  // be a clean miss so the caller replays the committed log, never a poisoned
+  // projection that renders once and then disappears.
+  if (!isValidFocusSnapshot(snapshot, { strict: true })) return false
   const cursor = snapshot.cursor
-  if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > Number(session.seq)) return false
+  if (cursor > Number(session.seq)) return false
   if (snapshot.tailDigest !== tailDigest(session, cursor)) return false
-  if (!Array.isArray(snapshot.recentActions) || !Array.isArray(snapshot.pending)
-    || !Array.isArray(snapshot.files)) return false
-  if (snapshot.interruptedActions !== undefined && !Array.isArray(snapshot.interruptedActions)) return false
   const pending = new Map()
   for (const entry of snapshot.pending) {
-    if (entry === null || typeof entry !== 'object' || typeof entry.key !== 'string'
-      || entry.action === null || typeof entry.action !== 'object') return false
     pending.set(entry.key, entry.action)
   }
   const recentActions = snapshot.recentActions.map(action => {
-    if (action === null || typeof action !== 'object') return action
     const key = pendingKey(action.source, action.callId)
     return pending.get(key) ?? action
   })
-  const interruptedActions = (snapshot.interruptedActions ?? [])
-    .filter(action => action !== null && typeof action === 'object')
   PROJECTIONS.set(session, {
     cursor,
     recentActions,
     pending,
-    interruptedActions,
+    interruptedActions: snapshot.interruptedActions ?? [],
     files: snapshot.files,
     todos: snapshot.todos ?? null,
     lastInstruction: snapshot.lastInstruction ?? null,

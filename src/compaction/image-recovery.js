@@ -7,6 +7,8 @@
  * the append-only log; only the active projection marks them offloaded.
  */
 
+import { freezeMessage } from '@deepseek-ai/dsh-llm'
+
 const isIndex = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
 const isRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value)
 
@@ -32,7 +34,12 @@ export function offloadMessageImages(message, indexes) {
   }
   const content = visit(Array.isArray(message.content) ? message.content : [])
   if (selected !== indexes.length) throw new Error(`image/offload: image index ${indexes[selected]} does not exist`)
-  return { ...message, content }
+  // A message projection must publish an immutable copy (DSH's message
+  // contract). Freeze a detached clone so the returned message and every
+  // nested block are deeply frozen without freezing or otherwise mutating the
+  // source message that remains in the log, and without sharing mutable
+  // nested objects that a cache would expose to later writers.
+  return freezeMessage({ ...message, content })
 }
 
 export const imageOffloadProjection = {

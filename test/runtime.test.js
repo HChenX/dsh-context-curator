@@ -959,3 +959,343 @@ for (const restoreTo of ['original', 'applied']) {
     assert.deepEqual(entry.options.config, original)
   })
 }
+
+test('R01: a preset appearing while the root fallback mounts releases the root before binding and reports the final preset state', async () => {
+  const fixture = hostFixture({ presets: [], compositions: [] })
+  const { runtime, ctx } = runtimeWith(fixture)
+  let disposed = 0
+  const fiber = Promise.resolve()
+  fiber.dispose = async () => { disposed += 1 }
+  ctx.plugin = () => fiber
+  const baseAwait = fixture.loader.await.bind(fixture.loader)
+  let armed = false
+  let added = false
+  fixture.loader.await = async () => {
+    await baseAwait()
+    if (armed && !added) {
+      added = true
+      // The preset is installed while the root fallback is being mounted,
+      // after hasPresets was sampled as false.
+      fixture.store['preset-late'] = {
+        options: {
+          id: 'preset-late',
+          name: '@deepseek-ai/dsh-agent-preset',
+          config: presetConfig('late'),
+        },
+      }
+    }
+  }
+  const baseWait = runtime.waitForLoaderStartup.bind(runtime)
+  runtime.waitForLoaderStartup = async (loader) => {
+    const result = await baseWait(loader)
+    armed = true
+    return result
+  }
+  await runtime.bindModes()
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'complete')
+  assert.equal(modes.complete, true)
+  assert.equal(modes.rootMode, 'preset')
+  assert.equal(runtime.rootEngineActive, false, 'the root fallback must not stay active beside a preset engine')
+  assert.equal(runtime.rootEngineFiber, undefined)
+  assert.equal(disposed, 1, 'the mounted root fallback is disposed before the preset is bound')
+  assert.equal(fixture.store['preset-late'].options.config.plugins[0].config[0].name, CURATOR_ENGINE)
+  assert.equal(modes.root.ok, true)
+  assert.equal(modes.failClosed, true)
+  assert.deepEqual(modes.capabilities.rootEngine, { supported: true, mounted: false, mode: 'preset' })
+  assert.equal(runtime.capabilities.rootEngine.mounted, false)
+  await runtime.teardown()
+  assert.equal(fixture.store['preset-late'].options.config.plugins[0].config[0].name, BASIC_ENGINE)
+})
+
+test('R01: the last preset disappearing during binding is reconciled to a complete root fallback', async () => {
+  const fixture = hostFixture({ presets: ['standard'], compositions: [] })
+  const { runtime, ctx } = runtimeWith(fixture)
+  const fiber = Promise.resolve()
+  let disposed = 0
+  fiber.dispose = async () => { disposed += 1 }
+  ctx.plugin = () => fiber
+  let armed = false
+  const baseWait = runtime.waitForLoaderStartup.bind(runtime)
+  runtime.waitForLoaderStartup = async (loader) => {
+    const result = await baseWait(loader)
+    armed = true
+    return result
+  }
+  const baseAwait = fixture.loader.await.bind(fixture.loader)
+  fixture.loader.await = async () => {
+    await baseAwait()
+    if (armed) fixture.store['preset-standard'].options.disabled = true
+  }
+  await runtime.bindModes()
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.phase, 'complete')
+  assert.equal(modes.complete, true)
+  assert.equal(modes.reason, null)
+  assert.equal(modes.rootMode, 'root')
+  assert.equal(modes.rootEngineActive, true)
+  assert.equal(runtime.rootEngineFiber, fiber)
+  assert.equal(disposed, 0)
+  assert.deepEqual(modes.capabilities.rootEngine, { supported: true, mounted: true, mode: 'root' })
+  await runtime.teardown()
+  assert.equal(disposed, 1)
+})
+
+test('R02: teardown fails closed when modeBindings are not covered by restore results', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const { runtime } = runtimeWith(fixture)
+  await runtime.bindModes()
+  assert.equal(runtime.modeBindings.size, 1)
+  const entry = fixture.store['preset-standard']
+  const applied = entry.options.config
+  const reports = []
+  const warn = runtime.ctx.logger.warn
+  runtime.ctx.logger.warn = (...args) => {
+    reports.push(args.map(String).join(' '))
+    warn?.(...args)
+  }
+  // restoreLoadedPresets cannot inspect this loader and returns empty lists.
+  fixture.loader.store = null
+  await assert.rejects(() => runtime.teardown(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+      && error.reason === 'teardown-restore-failed'
+      && error.teardownResult?.ok === false
+      && error.teardownResult.unreleased.uncovered.includes('preset-standard')
+      && error.teardownResult.errors.length > 0
+  ))
+  assert.equal(runtime.modeBindings.has('preset-standard'), true, 'uncovered ownership is retained')
+  assert.equal(entry.options.config, applied, 'the declaration was not falsely reported as restored')
+  assert.equal(runtime.health.has('modes'), true, 'failed teardown keeps health')
+  assert.equal(runtime.modeState.phase, 'error')
+  assert.equal(runtime.modeState.reason, 'teardown-restore-failed')
+  assert.deepEqual(runtime.modeState.rollbackIncomplete, ['preset-standard'])
+  assert.equal(runtime._restoring, false)
+  assert.equal(runtime.teardownResult.ok, false)
+  assert.equal(reports.some(line => /teardown-restore-incomplete/.test(line)), true)
+})
+
+test('R03: a restore exception still releases the root engine, clears restoring state and returns a structured failure', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const { runtime } = runtimeWith(fixture)
+  await runtime.bindModes()
+  assert.equal(runtime.modeBindings.size, 1)
+  const fiber = Promise.resolve()
+  let disposeCalls = 0
+  fiber.dispose = async () => { disposeCalls += 1 }
+  // Residual root state, e.g. left by a failed activation/disposal retry.
+  runtime.rootEngineFiber = fiber
+  runtime.rootEngineActive = true
+  // Enumeration throws outside restoreLoadedPresets' per-entry handling.
+  fixture.loader.entries = () => { throw new Error('injected restore enumeration failure') }
+  await assert.rejects(() => runtime.teardown(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+      && error.reason === 'teardown-restore-failed'
+      && /injected restore enumeration failure/.test(error.message)
+      && error.teardownResult?.ok === false
+      && error.teardownResult.unreleased.uncovered.includes('preset-standard')
+      && error.teardownResult.errors.some(line => /injected restore enumeration failure/.test(line))
+  ))
+  assert.equal(disposeCalls, 1, 'the root engine is released even though restore threw')
+  assert.equal(runtime.rootEngineFiber, undefined)
+  assert.equal(runtime.rootEngineActive, false)
+  assert.equal(runtime._restoring, false)
+  assert.equal(runtime._presetBaselineDigests.size, 0)
+  assert.equal(runtime._ownUpdateIds.size, 0)
+  assert.equal(runtime.modeBindings.has('preset-standard'), true)
+  assert.equal(runtime.health.has('modes'), true)
+  assert.equal(runtime.modeState.phase, 'error')
+  assert.equal(runtime.modeState.errorCode, 'CURATOR_TAKEOVER_ROLLBACK_FAILED')
+  assert.deepEqual(runtime.modeState.rollbackIncomplete, ['preset-standard'])
+  assert.equal(runtime.teardownResult.ok, false)
+  assert.match(runtime.teardownResult.restoreError, /injected restore enumeration failure/)
+})
+
+test('R03: restore and root-dispose failures are aggregated while the residual root handle is retained', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const { runtime } = runtimeWith(fixture)
+  await runtime.bindModes()
+  const fiber = Promise.resolve()
+  let disposeCalls = 0
+  fiber.dispose = async () => {
+    disposeCalls += 1
+    throw new Error('injected root dispose failure')
+  }
+  runtime.rootEngineFiber = fiber
+  runtime.rootEngineActive = true
+  fixture.loader.entries = () => { throw new Error('injected restore enumeration failure') }
+  await assert.rejects(() => runtime.teardown(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+      && error.reason === 'teardown-restore-failed'
+      && /injected restore enumeration failure/.test(error.message)
+      && /injected root dispose failure/.test(error.message)
+      && error.teardownResult?.rootEngineResidual === true
+      && error.teardownResult.rootEngineError.includes('injected root dispose failure')
+      && error.teardownResult.restoreError.includes('injected restore enumeration failure')
+      && error.teardownResult.errors.length === 2
+  ))
+  assert.equal(disposeCalls, 1)
+  assert.equal(runtime.rootEngineFiber, fiber, 'failed dispose keeps the residual handle')
+  assert.equal(runtime.rootEngineActive, true)
+  assert.equal(runtime._restoring, false)
+  assert.equal(runtime.modeState.rootEngineResidual, true)
+  assert.match(runtime.modeState.rootEngineDisposeError, /injected root dispose failure/)
+  assert.equal(runtime.health.has('modes'), true)
+})
+
+test('R04: partial takeover keeps both owned and leftover handles and marks external leftover edits as conflicts', async () => {
+  const thirdParty = presetConfig('first')
+  thirdParty.plugins[0].name = '@third-party/persona'
+  let failed = false
+  const fixture = hostFixture({
+    compositions: [],
+    presets: ['first', 'second'],
+    updateHook: async ({ entry, options }) => {
+      entry.options.config = options.config
+      if (entry.options.id !== 'preset-second' || failed) return
+      failed = true
+      fixture.store['preset-first'].options.config = thirdParty
+      throw new Error('injected failure after first ownership changed externally')
+    },
+  })
+  const { runtime } = runtimeWith(fixture)
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+      && error.reason === 'rollback-incomplete'
+      && error.bindings instanceof Map && error.bindings.size > 0
+      && error.leftovers instanceof Map && error.leftovers.size > 0
+  ))
+  assert.equal(runtime.modeBindings.has('preset-first'), true, 'the externally modified leftover handle is kept')
+  assert.equal(runtime.modeBindings.has('preset-second'), true, 'the disarmed owned handle is kept')
+  assert.equal(runtime.externalConflicts.has('preset-first'), true,
+    'leftover external modification is marked on the conflict track immediately')
+  assert.equal(fixture.store['preset-first'].options.config, thirdParty)
+  // Retrying must report the conflict instead of overwriting third-party content.
+  await assert.rejects(() => runtime.bindModes(), error => (
+    error.code === 'CURATOR_TAKEOVER_INCOMPATIBLE' && error.reason === 'binding-modified-externally'
+  ))
+  assert.equal(fixture.store['preset-first'].options.config, thirdParty)
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.complete, false)
+  assert.ok(modes.lostBindings.includes('preset-first'))
+  await assert.rejects(() => runtime.teardown(), error => (
+    (error.code === 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE' || error.code === 'CURATOR_TAKEOVER_ROLLBACK_FAILED')
+      && error.teardownResult?.unreleased?.entries?.includes('preset-first')
+  ))
+  assert.equal(fixture.store['preset-first'].options.config, thirdParty,
+    'teardown never overwrites the third-party leftover')
+})
+
+test('F6: retryTakeover observes the raw failure of an in-flight background bind', async () => {
+  let releaseUpdate
+  const updateGate = new Promise(resolve => { releaseUpdate = resolve })
+  let enteredUpdate
+  const updateEntered = new Promise(resolve => { enteredUpdate = resolve })
+  let firstUpdate = true
+  const fixture = hostFixture({
+    compositions: [],
+    updateHook: async () => {
+      if (!firstUpdate) return
+      firstUpdate = false
+      enteredUpdate()
+      await updateGate
+      throw new Error('injected background bind failure')
+    },
+  })
+  const { runtime } = runtimeWith(fixture)
+  const background = runtime.enqueueBind()
+  await updateEntered
+  const retrying = runtime.retryTakeover()
+  releaseUpdate()
+  const result = await retrying
+  assert.equal(result.ok, false, 'an in-flight background failure must not be reported as success')
+  assert.equal(result.code, 'CURATOR_TAKEOVER_UPDATE_FAILED')
+  assert.match(result.error, /injected background bind failure/)
+  assert.equal(result.modes.phase, 'error')
+  assert.equal(result.modes.complete, false)
+  const outcome = await background.then(() => 'fulfilled', error => error)
+  assert.equal(outcome instanceof Error, true, 'the background promise still rejects for its raw observers')
+  await runtime.teardown()
+  assert.equal(fixture.store['preset-standard'].options.config.plugins[0].config[0].name, BASIC_ENGINE)
+})
+
+test('F6: retryTakeover after dispose is an observable failure, not success', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const { runtime } = runtimeWith(fixture)
+  await runtime.bindModes()
+  assert.equal(runtime.snapshot().modes.complete, true)
+  const tornDown = await runtime.teardown()
+  assert.equal(tornDown.ok, true)
+  const result = await runtime.retryTakeover()
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'CURATOR_RUNTIME_DISPOSED')
+  assert.equal(result.reason, 'runtime-disposed')
+  assert.match(result.error, /disposed/)
+  assert.equal(fixture.store['preset-standard'].options.config.plugins[0].config[0].name, BASIC_ENGINE,
+    'a disposed runtime performs no declaration update')
+})
+
+test('F7: capabilities.rootEngine reflects the current lifecycle after mount and release', async () => {
+  const fixture = hostFixture({ presets: [], compositions: [], registry: false })
+  const { runtime, ctx } = runtimeWith(fixture, { registry: false })
+  assert.deepEqual(runtime.capabilities.rootEngine, { supported: true, mounted: false, mode: 'root' })
+  const fiber = Promise.resolve()
+  let disposed = 0
+  fiber.dispose = async () => { disposed += 1 }
+  ctx.plugin = () => fiber
+  await runtime.bindModes()
+  assert.deepEqual(runtime.capabilities.rootEngine, { supported: true, mounted: true, mode: 'root' },
+    'stored capabilities are refreshed after the root engine mounts')
+  assert.deepEqual(runtime.snapshot().modes.capabilities.rootEngine, { supported: true, mounted: true, mode: 'root' })
+  assert.equal(runtime.snapshot().modes.rootEngineActive, true)
+  await runtime.teardown()
+  assert.equal(disposed, 1)
+  assert.equal(runtime.capabilities.rootEngine.mounted, false,
+    'stored capabilities are refreshed after the root engine is released')
+  assert.equal(runtime.snapshot().modes.capabilities.rootEngine.mounted, false)
+})
+
+test('N2: a disarm-only inactive preset stays inactive, never reports Curator takeover, and is restored by teardown', async () => {
+  const fixture = hostFixture({ compositions: [] })
+  const original = presetConfig('standard')
+  const originalGroup = original.plugins.find(row => row.id === 'compaction')
+  originalGroup.config.find(row => row.name === BASIC_ENGINE).disabled = true
+  fixture.store['preset-standard'].options.config = original
+  const { runtime } = runtimeWith(fixture)
+  const result = await runtime.bindModes()
+  assert.equal(result.loaded, 1)
+  assert.equal(result.applied, 1, 'the inactive declaration was edited only to disarm active native mutators')
+  assert.equal(result.inactive, 1)
+  assert.deepEqual(result.disarmedOnly, ['preset-standard'])
+  const modes = runtime.snapshot().modes
+  assert.equal(modes.complete, false, 'inactive preset must not be reported as complete Curator ownership')
+  assert.equal(modes.phase, 'degraded')
+  assert.equal(modes.reason, 'preset-without-active-compaction')
+  assert.deepEqual(modes.bound, [])
+  assert.deepEqual(modes.boundModes, [])
+  assert.equal(modes.coverage.length, 1)
+  assert.equal(modes.coverage[0].entry, 'preset-standard')
+  assert.equal(modes.coverage[0].state, 'inactive')
+  assert.equal(modes.coverage[0].disarmOnly, true)
+  assert.equal(modes.failClosed, true)
+  assert.ok(modes.applied.includes('preset-standard'), 'disarm-only binding is tracked for teardown')
+  const live = fixture.store['preset-standard'].options.config
+  const liveGroup = live.plugins.find(row => row.id === 'compaction')
+  const liveBasic = liveGroup.config.find(row => row.name === BASIC_ENGINE)
+  assert.equal(liveBasic.disabled, true, 'the deliberately disabled native provider stays disabled')
+  assert.equal(liveBasic.name, BASIC_ENGINE, 'no Curator provider is injected into an inactive preset')
+  assert.equal(liveGroup.config.some(row => row.name === CURATOR_ENGINE), false)
+  assert.equal(liveGroup.config.find(row => row.name === PRUNER_ENGINE).disabled, true,
+    'the active native pruner was disarmed')
+  const binding = runtime.modeBindings.get('preset-standard')
+  assert.equal(binding?.disarmOnly, true)
+  assert.equal(fixture.getUpdates(), 1)
+  const tornDown = await runtime.teardown()
+  assert.equal(tornDown.ok, true)
+  assert.equal(runtime.modeBindings.size, 0)
+  const restored = fixture.store['preset-standard'].options.config
+  assert.deepEqual(restored, original)
+  const restoredGroup = restored.plugins.find(row => row.id === 'compaction')
+  assert.equal(restoredGroup.config.find(row => row.name === BASIC_ENGINE).disabled, true)
+  assert.equal(restoredGroup.config.find(row => row.name === PRUNER_ENGINE).disabled, undefined,
+    'teardown restores the disarm-only edit')
+})

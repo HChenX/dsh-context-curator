@@ -438,8 +438,10 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
       {
         provider: 'small',
         model: 'small',
-        triggerPercent: 55,
-        targetPercent: 50,
+        // A checkpoint may carry a durable memory ledger, so keep the small
+        // route's trigger comfortably below the post-checkpoint measurement.
+        triggerPercent: 50,
+        targetPercent: 49,
         retainPercent: 5,
         minShadowPercent: 1,
       },
@@ -473,7 +475,11 @@ test('the pre-step hook owns a real summarization, replacement, close and flush 
     assert.ok(session.surface.nodes.length < before.length, 'the oldest messages were replaced by a checkpoint')
     const checkpointData = session.eventAt(session.surface.nodes[1]).data
     assert.match(JSON.stringify(checkpointData), /context-ledger/)
-    const committedLedger = extractLedgerFromMessages([{ role: 'user', content: checkpointData.content }])
+    const committedLedger = extractLedgerFromMessages([{
+      role: 'user',
+      content: checkpointData.content,
+      source: { kind: 'compact-checkpoint' },
+    }])
     assert.ok(committedLedger?.items.some(item => item.kind === 'directive'), 'committed ledger framing remains parseable')
     assert.equal(session.events.at(-1).type, 'compaction/end')
     assert.equal(session.events.at(-1).data.error, undefined)
@@ -561,7 +567,9 @@ test('emergency summarization reports an unavailable memory store instead of wed
   }
   await assert.rejects(
     engine.summarizeRegion(input, { session, options: {} }, signal),
-    error => ['ENOTDIR', 'EEXIST', 'EACCES', 'EPERM'].includes(error?.code),
+    error => ['ENOTDIR', 'EEXIST', 'EACCES', 'EPERM'].includes(error?.code)
+      || (error?.code === 'STATE_WRITE_FAILED'
+        && ['ENOTDIR', 'EEXIST', 'EACCES', 'EPERM'].includes(error?.cause?.code)),
   )
   const result = await engine.summarizeRegion(input, { session, options: {} }, signal, undefined, true)
   assert.match(result.summary.map(block => block.text).join('\n'), /context-memory-unavailable/)

@@ -35,9 +35,64 @@ function stateRoot(config) {
 }
 
 const TERMINAL_STATES = new Set(['committed', 'failed'])
+const KNOWN_STATES = new Set([
+  'intent', 'summary_started', 'summary_ready', 'committing', 'committed', 'failed', 'uncertain',
+])
+// Explicit forward-only transition table. Same-state updates are allowed for
+// idempotent metadata writes. `summary_ready`/`committing` -> `failed` is
+// allowed only through the coordinator's explicit unpublished-rollback option;
+// `failed` -> `summary_ready` is the explicit reopen path used after a failure
+// whose log proved nothing was published. Every other backward or unknown
+// transition is rejected before any terminal witness is touched.
+const ALLOWED_STATE_TRANSITIONS = Object.freeze({
+  intent: new Set(['intent', 'summary_started', 'summary_ready', 'committing', 'committed', 'failed', 'uncertain']),
+  summary_started: new Set(['summary_started', 'summary_ready', 'failed', 'uncertain']),
+  summary_ready: new Set(['summary_ready', 'committing', 'committed']),
+  committing: new Set(['committing', 'committed']),
+  committed: new Set(['committed']),
+  failed: new Set(['failed', 'summary_ready']),
+  uncertain: new Set(['uncertain']),
+})
+const UNPUBLISHED_ROLLBACK_STATES = new Set(['summary_ready', 'committing'])
+// Identity, schema and bookkeeping fields are owned by the store. A patch may
+// never rewrite them, even to the value they already hold.
+const IMMUTABLE_PATCH_FIELDS = Object.freeze([
+  'version', 'txnId', 'sessionId', 'revision', 'createdAt', 'updatedAt',
+])
+// Transaction ids are the log compactionId and are used as a file name. Only a
+// conservative single-segment slug or UUID is accepted: no separators, no
+// `..`, no leading/trailing dots and no Windows device names.
+const TRANSACTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$/
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
 const TERMINAL_INDEX_KIND = 'compaction-transaction-terminal'
 export const DEFAULT_TERMINAL_KEEP = 64
 export const DEFAULT_TERMINAL_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
+
+export function isValidTransactionId(txnId) {
+  if (typeof txnId !== 'string'
+    || txnId.length === 0
+    || txnId.length > 128
+    || !TRANSACTION_ID_PATTERN.test(txnId)
+    || txnId.includes('..')) return false
+  // Windows reserves device names even when an extension or trailing
+  // spaces/dots follow them: `con.foo`, `nul.txt`, `com1.log` and `CON.x.y`
+  // are all the same device as `CON`. Check the stem before the first dot.
+  const stem = txnId.split('.', 1)[0].replace(/[ .]+$/u, '')
+  return !WINDOWS_RESERVED_NAME.test(stem)
+}
+
+function invalidTransactionId(txnId) {
+  return new StateStoreError(
+    'STATE_CORRUPT',
+    'invalid-transaction-id',
+    `context-curator: invalid transaction id ${JSON.stringify(txnId)}`,
+  )
+}
+
+function assertTransactionId(txnId) {
+  if (!isValidTransactionId(txnId)) throw invalidTransactionId(txnId)
+  return txnId
+}
 
 export function transactionDirectory(config, sessionId) {
   const hash = createHash('sha256').update(String(sessionId ?? 'session')).digest('hex').slice(0, 24)
@@ -45,7 +100,15 @@ export function transactionDirectory(config, sessionId) {
 }
 
 export function transactionFile(config, sessionId, txnId) {
-  return path.join(transactionDirectory(config, sessionId), `${txnId}.json`)
+  assertTransactionId(txnId)
+  const directory = path.resolve(transactionDirectory(config, sessionId))
+  const file = path.resolve(directory, `${txnId}.json`)
+  // Defense in depth: after the character-set check the resolved file must
+  // still be a direct child of this session's transaction directory.
+  if (path.dirname(file) !== directory || path.basename(file) !== `${txnId}.json`) {
+    throw invalidTransactionId(txnId)
+  }
+  return file
 }
 
 function terminalIndexFile(config, sessionId, txnId) {
@@ -98,29 +161,90 @@ function migrateLegacy(parsed) {
   throw new Error('unsupported legacy transaction document')
 }
 
-function validate(payload, file) {
-  if (payload === null || typeof payload !== 'object' || payload.version !== 2
+function corruptTransaction(file, reason, detail = 'invalid transaction document') {
+  return new StateStoreError(
+    'STATE_CORRUPT',
+    reason,
+    `context-curator: ${detail} ${path.basename(file)}`,
+    { file },
+  )
+}
+
+function validate(payload, file, expected = {}) {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)
+    || payload.version !== 2
     || typeof payload.txnId !== 'string' || typeof payload.sessionId !== 'string'
     || typeof payload.state !== 'string') {
-    throw new StateStoreError('STATE_CORRUPT', 'invalid-transaction', `context-curator: invalid transaction document ${path.basename(file)}`, { file })
+    throw corruptTransaction(file, 'invalid-transaction')
+  }
+  const nameTxnId = expected.txnId ?? path.basename(file, '.json')
+  if (!isValidTransactionId(nameTxnId) || payload.txnId !== nameTxnId) {
+    throw corruptTransaction(file, 'transaction-id-mismatch', 'transaction id does not match its file name:')
+  }
+  if (expected.sessionId !== undefined && String(payload.sessionId) !== String(expected.sessionId)) {
+    throw corruptTransaction(file, 'transaction-session-mismatch', 'transaction session does not match its directory:')
+  }
+  if (!KNOWN_STATES.has(payload.state)) {
+    throw corruptTransaction(
+      file,
+      'invalid-transaction-state',
+      `transaction has unknown state ${JSON.stringify(payload.state)}:`,
+    )
+  }
+  if (!Number.isSafeInteger(payload.revision) || payload.revision < 0
+    || typeof payload.createdAt !== 'string' || typeof payload.updatedAt !== 'string') {
+    throw corruptTransaction(file, 'invalid-transaction-revision')
   }
   return payload
 }
 
+function recoveryConflict(message) {
+  const error = new Error(`context-curator: ${message}`)
+  error.code = 'CURATION_RECOVERY_REQUIRED'
+  return error
+}
+
 export function beginTransaction(config, record) {
-  if (readJournalTombstone(config, { id: String(record?.sessionId ?? 'session') }) !== null) {
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) {
+    throw new StateStoreError(
+      'STATE_CORRUPT', 'invalid-transaction', 'context-curator: transaction record must be an object',
+    )
+  }
+  if (readJournalTombstone(config, { id: String(record.sessionId ?? 'session') }) !== null) {
     throw memoryDeletedError('context-curator: that session was forgotten; transactions cannot be created')
   }
+  const txnId = assertTransactionId(record.txnId)
+  const sessionId = record.sessionId
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    throw new StateStoreError(
+      'STATE_CORRUPT', 'invalid-transaction-session', 'context-curator: transaction sessionId must be a non-empty string',
+    )
+  }
+  const now = new Date().toISOString()
+  // Reserved fields are written after the caller payload so a record can never
+  // pin its own schema version, state, revision or identity.
   const payload = {
-    version: 2,
     ...record,
+    version: 2,
+    txnId,
+    sessionId,
     state: 'intent',
     revision: 0,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: now,
+    updatedAt: now,
   }
-  const file = transactionFile(config, payload.sessionId, payload.txnId)
-  if (existsSync(file)) removeTerminalIndex(config, payload.sessionId, payload.txnId)
+  const file = transactionFile(config, sessionId, txnId)
+  if (existsSync(file)) {
+    // Never overwrite an existing transaction: it may be a live intent or a
+    // terminal record whose terminal index is evidence. `begin` is create-only.
+    const error = new Error(`context-curator: transaction ${txnId} already exists`)
+    error.code = 'CURATION_TRANSACTION_EXISTS'
+    throw error
+  }
+  // A new id cannot have a terminal witness. Any orphan index under this id
+  // belongs to deleted bytes and must not be able to quarantine a future
+  // corrupt pending revision of the new record.
+  removeTerminalIndex(config, sessionId, txnId)
   writeStateDocument(file, payload, { kind: 'compaction-transaction' })
   return payload
 }
@@ -132,47 +256,67 @@ export function readTransaction(config, sessionId, txnId) {
   const file = transactionFile(config, sessionId, txnId)
   const result = readStateDocument(file, { kind: 'compaction-transaction', migrate: migrateLegacy })
   if (result.status === 'missing') return null
-  return validate(result.payload, file)
+  return validate(result.payload, file, { sessionId, txnId })
 }
 
 export function updateTransaction(config, sessionId, txnId, patch, options = {}) {
   if (readJournalTombstone(config, { id: String(sessionId) }) !== null) {
     throw memoryDeletedError('context-curator: that session was forgotten; transactions cannot be written')
   }
+  assertTransactionId(txnId)
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new StateStoreError(
+      'STATE_CORRUPT', 'invalid-transaction-patch', 'context-curator: transaction patch must be an object',
+    )
+  }
+  for (const field of IMMUTABLE_PATCH_FIELDS) {
+    if (Object.hasOwn(patch, field)) {
+      throw recoveryConflict(`refusing to modify immutable field ${field} of transaction ${txnId}`)
+    }
+  }
   const current = readTransaction(config, sessionId, txnId)
   if (current === null) {
-    const error = new Error('context-curator: transaction intent is missing')
-    error.code = 'CURATION_RECOVERY_REQUIRED'
-    throw error
+    throw recoveryConflict('transaction intent is missing')
   }
-  // A summary that was already durably published is higher state than any
-  // failure diagnostic. Error paths must never downgrade it to uncertain or
-  // failed after a partial write/fault injection.
-  // A published summary may only be dismissed through the explicit recovery
-  // path after the log proves no summary/replacement marker ever landed.
-  const unpublishedRollback = options.allowUnpublishedRollback === true
-    && ['summary_ready', 'committing'].includes(current.state)
-    && patch.state === 'failed'
-  if (['summary_ready', 'committing', 'committed'].includes(current.state)
-    && ['intent', 'summary_started', 'uncertain', 'failed'].includes(patch.state)
-    && !unpublishedRollback) {
-    const error = new Error(
-      `context-curator: refusing to downgrade transaction ${txnId} from ${current.state} to ${patch.state}`,
+  // State is a strict, explicit transition table. A published summary or a
+  // terminal record is never downgraded by an error path; only the explicit
+  // unpublished-rollback recovery may dismiss summary_ready/committing after
+  // the log proves no summary or replacement marker ever landed.
+  const requestedState = patch.state === undefined ? current.state : patch.state
+  if (typeof requestedState !== 'string' || !KNOWN_STATES.has(requestedState)) {
+    throw recoveryConflict(
+      `refusing unknown transaction state ${JSON.stringify(requestedState)} for transaction ${txnId}`,
     )
-    error.code = 'CURATION_RECOVERY_REQUIRED'
-    throw error
+  }
+  const unpublishedRollback = options.allowUnpublishedRollback === true
+    && UNPUBLISHED_ROLLBACK_STATES.has(current.state)
+    && requestedState === 'failed'
+  const allowed = ALLOWED_STATE_TRANSITIONS[current.state]
+  if (allowed === undefined) {
+    throw recoveryConflict(`transaction ${txnId} has unknown stored state ${JSON.stringify(current.state)}`)
+  }
+  if (!allowed.has(requestedState) && !unpublishedRollback) {
+    throw recoveryConflict(
+      `refusing to downgrade transaction ${txnId} from ${current.state} to ${requestedState}`,
+    )
   }
   const next = {
     ...current,
     ...patch,
+    version: current.version,
+    txnId: current.txnId,
+    sessionId: current.sessionId,
+    state: requestedState,
     revision: (Number.isSafeInteger(current.revision) ? current.revision : 0) + 1,
     updatedAt: new Date().toISOString(),
   }
   const nextIsTerminal = TERMINAL_STATES.has(next.state)
-  // Any update after a terminal record invalidates its old witness before the
-  // new bytes are published. Reopening to a pending state must not leave an
-  // old terminal index able to quarantine corrupt pending evidence.
-  if (TERMINAL_STATES.has(current.state)) {
+  // Moving from a terminal state to a pending one invalidates the old witness
+  // before the pending bytes are published (the existing reopen path). A
+  // same-state terminal metadata update keeps the old witness in place until
+  // the new record and refreshed witness are both durable, so a failed write
+  // cannot orphan terminal evidence.
+  if (TERMINAL_STATES.has(current.state) && !nextIsTerminal) {
     removeTerminalIndex(config, sessionId, txnId)
   }
   writeStateDocument(transactionFile(config, sessionId, txnId), next, { kind: 'compaction-transaction' })
@@ -378,8 +522,7 @@ export function listTransactions(config, sessionId) {
     try {
       const result = readStateDocument(file, { kind: 'compaction-transaction', migrate: migrateLegacy })
       if (result.status === 'missing') continue
-      const record = validate(result.payload, file)
-      if (record.sessionId !== String(sessionId)) continue
+      const record = validate(result.payload, file, { sessionId })
       if (TERMINAL_STATES.has(record.state)) {
         const existing = readTerminalIndex(config, sessionId, record.txnId)
         if (!terminalIndexMatches(existing, record)) {
@@ -479,8 +622,8 @@ export function pruneTerminalTransactions(config, sessionId, options = {}) {
     try {
       const result = readStateDocument(file, { kind: 'compaction-transaction', migrate: migrateLegacy })
       if (result.status === 'missing') continue
-      const record = validate(result.payload, file)
-      if (record.sessionId !== String(sessionId) || !TERMINAL_STATES.has(record.state)) continue
+      const record = validate(result.payload, file, { sessionId })
+      if (!TERMINAL_STATES.has(record.state)) continue
       const existing = readTerminalIndex(config, sessionId, record.txnId)
       if (!terminalIndexMatches(existing, record)) {
         try {

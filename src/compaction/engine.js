@@ -71,6 +71,29 @@ function isPersistenceFailure(error) {
   return typeof code === 'string' && code.startsWith('CURATION_PERSISTENCE_')
 }
 
+/**
+ * Normalize any host flush rejection into the curator's persistence class.
+ * A host error may already carry its own code (`ENOSPC`, `EIO`, a session
+ * publication code, ...); that code and the original error are retained as
+ * `hostCode`/`cause` evidence while the top-level code states what the
+ * failure means for the curator: durability was not confirmed.
+ */
+function hostPersistenceFailure(error, context = 'host flush') {
+  if (isPersistenceFailure(error)) return error
+  const hostCode = error !== null && typeof error === 'object'
+    && typeof error.code === 'string' && error.code.length > 0
+    ? error.code
+    : undefined
+  const detail = error instanceof Error ? error.message : String(error)
+  const failure = new Error(
+    `context-curator: ${context} failed${hostCode === undefined ? '' : ` (${hostCode})`}: ${detail}`,
+    { cause: error },
+  )
+  failure.code = 'CURATION_PERSISTENCE_UNCERTAIN'
+  if (hostCode !== undefined) failure.hostCode = hostCode
+  return failure
+}
+
 function isRecoveryFailure(error) {
   const code = error !== null && typeof error === 'object' ? error.code : undefined
   return code === 'CURATION_RECOVERY_REQUIRED'
@@ -442,6 +465,12 @@ export class CuratorEngine extends CompactionEngine {
         ...patch,
         updatedAt: new Date().toISOString(),
       }
+      // A patch value of `undefined` retires a field (for example a stale
+      // retryAt/degradedReason after a successful recovery) instead of only
+      // overwriting it with a value that still serializes as present.
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === undefined) delete next[key]
+      }
       this.sessionHealth.delete(id)
       this.sessionHealth.set(id, next)
       while (this.sessionHealth.size > 32) {
@@ -511,7 +540,14 @@ export class CuratorEngine extends CompactionEngine {
       error.code = 'CURATION_PERSISTENCE_UNCERTAIN'
       throw error
     }
-    await confirmFlush(() => this.ctx.sessions.flush(session), this.flushTimeoutMs)
+    try {
+      await confirmFlush(() => this.ctx.sessions.flush(session), this.flushTimeoutMs)
+    } catch (error) {
+      // confirmFlush preserves a host error that already carries a code. Wrap
+      // every non-persistence code here so direct flush callers and the
+      // committedFlush barrier agree that durability is unconfirmed.
+      throw hostPersistenceFailure(error, 'host flush')
+    }
   }
 
   persistFocus(session, config) {
@@ -549,22 +585,32 @@ export class CuratorEngine extends CompactionEngine {
       try {
         await this.flushSession(session)
         this.unsettledCommits.delete(session)
-        this.publishHealth(session, { persistenceUnknown: false, lastHostFlushAt: new Date().toISOString() })
+        const current = this.sessionHealth?.get?.(String(session.id ?? 'session'))
+        this.publishHealth(session, {
+          persistenceUnknown: false,
+          lastHostFlushAt: new Date().toISOString(),
+          ...(current?.degradedReason === 'host-persistence-unconfirmed'
+            ? { degradedReason: undefined }
+            : {}),
+        })
       } catch (error) {
         this.unsettledCommits.add(session)
-        if (error !== null && typeof error === 'object' && error.code === undefined) {
-          error.code = 'CURATION_PERSISTENCE_UNCERTAIN'
-        }
+        const failure = hostPersistenceFailure(error, 'host flush')
+        const hostCode = failure.hostCode
+          ?? (typeof failure.cause?.code === 'string' && failure.cause.code.length > 0
+            ? failure.cause.code
+            : undefined)
         this.publishHealth(session, {
           persistenceUnknown: true,
           degradedReason: 'host-persistence-unconfirmed',
           lastFailure: {
             at: new Date().toISOString(),
-            code: error?.code ?? 'CURATION_PERSISTENCE_UNCERTAIN',
-            message: error instanceof Error ? error.message : String(error),
+            code: failure.code,
+            message: failure.message,
+            ...(hostCode === undefined ? {} : { hostCode }),
           },
         })
-        throw error
+        throw failure
       }
     }
   }
@@ -618,6 +664,13 @@ export class CuratorEngine extends CompactionEngine {
     if (this.unsettledCommits.has(session)) {
       await this.flushSession(session)
       this.unsettledCommits.delete(session)
+      const current = this.sessionHealth?.get?.(sessionId)
+      this.publishHealth(session, {
+        persistenceUnknown: false,
+        ...(current?.degradedReason === 'host-persistence-unconfirmed'
+          ? { degradedReason: undefined }
+          : {}),
+      })
     }
     const records = listTransactions(config, sessionId)
     if (records.warnings.length > 0) {
@@ -954,35 +1007,56 @@ export class CuratorEngine extends CompactionEngine {
           throw error
         }
         if (range === null) {
-          if (last === null) {
-            if (ignoreTrigger) {
-              const reduction = reduceOversizedResults(this.ctx, session, measurement.nodes)
-              if (reduction !== null) {
-                await this.committedFlush(session)
-                measurement = effective()
-                this.log('emergency-reduction', {
+          // A provider-confirmed overflow may still be repairable after a
+          // checkpoint already committed in this run: when no balanced span
+          // remains, try emergency reduction on every round, not only before
+          // the first checkpoint.
+          if (ignoreTrigger) {
+            const reduction = reduceOversizedResults(this.ctx, session, measurement.nodes)
+            if (reduction !== null) {
+              try {
+                // committedFlush(session) returns the durability barrier
+                // closure; it must be invoked and its failure must propagate.
+                await this.committedFlush(session)()
+              } catch (error) {
+                this.log('emergency-reduction-failed', {
                   transactionId: reduction.transactionId,
                   replaced: reduction.replaced,
-                  savedTokens: reduction.savedTokens,
                   total: measurement.totalTokens,
                   admission: policy.admission,
+                  error: error instanceof Error ? error.message : String(error),
+                  errorCode: error?.code,
                 })
-                if (measurement.totalTokens <= policy.admission) {
-                  this.publishHealth(session, {
-                    phase: 'idle',
-                    totalTokens: measurement.totalTokens,
-                    lastEmergencyReduction: reduction,
-                  })
-                  return { emergencyReduction: reduction }
-                }
-                continue
+                throw error
               }
+              measurement = effective()
+              this.log('emergency-reduction', {
+                transactionId: reduction.transactionId,
+                replaced: reduction.replaced,
+                savedTokens: reduction.savedTokens,
+                total: measurement.totalTokens,
+                admission: policy.admission,
+              })
+              if (measurement.totalTokens <= policy.admission) {
+                this.publishHealth(session, {
+                  phase: 'idle',
+                  totalTokens: measurement.totalTokens,
+                  lastEmergencyReduction: reduction,
+                  lastFailure: null,
+                  retryAt: undefined,
+                  degradedReason: undefined,
+                })
+                return { emergencyReduction: reduction }
+              }
+              continue
             }
-            if (measurement.totalTokens > policy.admission || ignoreTrigger) {
-              const error = new Error('no safe balanced range can reduce the current context')
-              error.code = 'NO_BALANCED_RANGE'
-              throw error
-            }
+          }
+          if (measurement.totalTokens > policy.admission || (ignoreTrigger && last === null)) {
+            const error = new Error('no safe balanced range can reduce the current context')
+            error.code = 'NO_BALANCED_RANGE'
+            throw error
+          }
+          if (last === null) {
             // The request is still inside the hard safety envelope. Failing to
             // obtain the proactive target must not make a healthy request fail.
             this.log('pressure-deferred', {
@@ -1057,6 +1131,11 @@ export class CuratorEngine extends CompactionEngine {
             durationMs: Date.now() - roundStartedAt,
           },
           lastFailure: null,
+          // A committed checkpoint is a successful recovery: stale backoff and
+          // degradation left by earlier failures must not stay published
+          // beside an idle/no-failure health entry.
+          retryAt: undefined,
+          degradedReason: undefined,
         })
         if (measurement.totalTokens <= policy.target) break
         if (measurement.totalTokens < policy.trigger) break
@@ -1085,7 +1164,13 @@ export class CuratorEngine extends CompactionEngine {
         throw error
       }
       if (recordBackoff) this.failureBackoff.delete(session)
-      this.publishHealth(session, { phase: 'idle', totalTokens: final.totalTokens })
+      this.publishHealth(session, {
+        phase: 'idle',
+        totalTokens: final.totalTokens,
+        lastFailure: null,
+        retryAt: undefined,
+        degradedReason: undefined,
+      })
       return last
     } catch (error) {
       this.publishHealth(session, {
@@ -1094,6 +1179,9 @@ export class CuratorEngine extends CompactionEngine {
           at: new Date().toISOString(),
           code: error?.code,
           message: error instanceof Error ? error.message : String(error),
+          ...(typeof error?.hostCode === 'string' && error.hostCode.length > 0
+            ? { hostCode: error.hostCode }
+            : {}),
         },
       })
       if (recordBackoff && signal?.aborted !== true && !isMemoryDeletedFailure(error)) {
@@ -1123,47 +1211,52 @@ export class CuratorEngine extends CompactionEngine {
     if (readJournalTombstone(this.effective(), session) !== null) {
       throw memoryDeletedError('context-curator: that session was forgotten; compaction is permanently disabled for it')
     }
-    return this.serializer.run(session, async () => {
-      if (trigger === 'context-overflow') {
+    try {
+      return await this.serializer.run(session, async () => {
+        if (trigger === 'context-overflow') {
+          return this.pressure(agent, session.requestHeader(), signal, {
+            ignoreTrigger: true,
+            pendingTokens: options.pendingTokens ?? 0,
+          })
+        }
         return this.pressure(agent, session.requestHeader(), signal, {
-          ignoreTrigger: true,
-          pendingTokens: options.pendingTokens ?? 0,
-        })
-      }
-      try {
-        return await this.pressure(agent, session.requestHeader(), signal, {
           recordBackoff: true,
           pendingTokens: options.pendingTokens ?? 0,
         })
-      } catch (error) {
-        if (signal?.aborted) throw error
-        if (isMemoryDeletedFailure(error)) throw error
-        if (isFatalCompactionFailure(error)) throw error
-        // A failed proactive rewrite is a degraded state, not proof that the
-        // current request is unsafe. Admit it only after a fresh measurement
-        // against the hard envelope; the failure and retry time remain visible.
-        let safety = null
-        try {
-          safety = await this.withinAdmission(session, session.requestHeader(), signal, options.pendingTokens ?? 0)
-        } catch {
-          safety = null
-        }
-        if (safety?.safe === true) {
-          this.log('pressure-deferred', {
-            reason: 'attempt-failed-inside-safety-envelope',
-            total: safety.total,
-            trigger: safety.policy?.trigger ?? null,
-            admission: safety.admission,
-            error: error instanceof Error ? error.message : String(error),
-            errorCode: error?.code,
-            provider: safety.target.provider,
-            model: safety.target.model,
-          })
-          return null
-        }
-        throw error
+      })
+    } catch (error) {
+      // The serializer acquires the local lease before invoking the task, so a
+      // COMPACTION_BUSY lease conflict also lands here. Automatic pre-step
+      // curation must classify that exactly like any other transient rewrite
+      // failure: defer only when the request is proven to fit admission.
+      if (signal?.aborted) throw error
+      if (isMemoryDeletedFailure(error)) throw error
+      if (trigger !== 'pressure') throw error
+      if (isFatalCompactionFailure(error)) throw error
+      // A failed proactive rewrite is a degraded state, not proof that the
+      // current request is unsafe. Admit it only after a fresh measurement
+      // against the hard envelope; the failure and retry time remain visible.
+      let safety = null
+      try {
+        safety = await this.withinAdmission(session, session.requestHeader(), signal, options.pendingTokens ?? 0)
+      } catch {
+        safety = null
       }
-    })
+      if (safety?.safe === true) {
+        this.log('pressure-deferred', {
+          reason: 'attempt-failed-inside-safety-envelope',
+          total: safety.total,
+          trigger: safety.policy?.trigger ?? null,
+          admission: safety.admission,
+          error: error instanceof Error ? error.message : String(error),
+          errorCode: error?.code,
+          provider: safety.target.provider,
+          model: safety.target.model,
+        })
+        return null
+      }
+      throw error
+    }
   }
 
   async overflow(agent, signal) {
@@ -1289,7 +1382,7 @@ export class CuratorEngine extends CompactionEngine {
       return await maintenance
     } catch (error) {
       if (signal.aborted || error instanceof ManualCompactionError || isMemoryDeletedFailure(error)) throw error
-      if (errorCode(error, 'CURATION_BUSY')) {
+      if (errorCode(error, 'CURATION_BUSY') || errorCode(error, 'COMPACTION_BUSY')) {
         throw new ManualCompactionError('busy', 'context curation is already active for this session', { cause: error })
       }
       if (isPersistenceFailure(error)) {

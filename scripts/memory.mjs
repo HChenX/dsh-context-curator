@@ -39,9 +39,9 @@ try {
   if (command === 'list') {
     for (const session of listStoredSessions(config)) console.log(JSON.stringify(session))
   } else if (command === 'show' && sessionId !== undefined) {
-    console.log(JSON.stringify(showSessionMemory(config, sessionId), null, 2))
+    console.log(JSON.stringify(await showSessionMemory(config, sessionId), null, 2))
   } else if (command === 'export' && sessionId !== undefined && destination !== undefined) {
-    const result = exportSessionMemory(config, sessionId, destination)
+    const result = await exportSessionMemory(config, sessionId, destination)
     console.log(JSON.stringify(result))
   } else if (command === 'delete' && sessionId !== undefined && args.includes('--yes')) {
     const result = await deleteSessionMemory(config, sessionId)
@@ -67,7 +67,7 @@ try {
     }, { actor: 'model' })
     console.log(JSON.stringify({ sessionId, ...result }))
   } else if (command === 'audit' && sessionId !== undefined) {
-    console.log(JSON.stringify(auditSessionMemory(config, sessionId), null, 2))
+    console.log(JSON.stringify(await auditSessionMemory(config, sessionId), null, 2))
   } else {
     usage()
     process.exitCode = command === undefined ? 0 : 2

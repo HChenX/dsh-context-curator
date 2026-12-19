@@ -1244,6 +1244,8 @@ test('multiple derived-note clips record only their own batch provenance instead
     'repeated clips must not each carry the full source range')
   const visible = result.summary.map(block => block.text).join('\n')
   assert.match(visible, /OMISSION MANIFEST/)
+  assert.ok(result.summary.some(block => /^\n\n---\n\n# Omission Manifest\n\nOMISSION MANIFEST/.test(block.text)),
+    'the machine-maintained omission manifest must start its own ruled top-level section')
   assert.ok(result.meta.manifest.pages >= 1)
 })
 
@@ -1265,9 +1267,11 @@ test('model text is escaped at the source while deterministic ledger framing sta
   assert.match(modelText, /<\\context-ledger>/)
   assert.equal(modelText.includes('</compacted-summary>'), false)
   const ledgerBlock = result.summary.at(-1).text
-  assert.match(ledgerBlock, /^<context-ledger>\n/)
+  assert.match(ledgerBlock, /^\n\n---\n\n# Durable Context Data\n\n<context-ledger>\n/)
   assert.match(ledgerBlock, /\n<\/context-ledger>$/)
-  const extracted = extractLedgerFromMessages([{ role: 'user', content: result.summary }])
+  const extracted = extractLedgerFromMessages([{
+    role: 'user', source: { kind: 'compact-checkpoint' }, content: result.summary,
+  }])
   assert.ok(extracted && Array.isArray(extracted.items))
   assert.equal(extracted.items.some(item => item.id === 'FAKE'), false)
   assert.ok(extracted.items.some(item => item.text?.includes('Keep the public API stable.')))
@@ -1287,7 +1291,9 @@ test('an external memory block keeps its exact ledger framing in the returned su
     memoryBlock: external,
   }, { session, options: {} })
   assert.ok(result.summary.at(-1).text.endsWith(`\n\n${external}`))
-  const extracted = extractLedgerFromMessages([{ role: 'user', content: result.summary }])
+  const extracted = extractLedgerFromMessages([{
+    role: 'user', source: { kind: 'compact-checkpoint' }, content: result.summary,
+  }])
   assert.equal(extracted?.items?.[0]?.id, 'D-1')
 })
 

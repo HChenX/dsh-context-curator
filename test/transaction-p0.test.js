@@ -357,20 +357,38 @@ test('recovery rejects contradictory, duplicate and unknown transaction evidence
         sourceEventSeqs: [...inputs[1][2].sourceEventSeqs],
       })
     } else {
-      updateTransaction(config, session.id, txnId, { state: 'mystery-future-state' })
+      // updateTransaction now rejects unknown target states. Write the unknown
+      // state directly into an otherwise valid envelope to prove that readers
+      // and recovery still fail closed on unknown evidence on disk.
+      const file = transactionFile(config, session.id, txnId)
+      const document = readStateDocument(file, { kind: 'compaction-transaction' }).document
+      writeStateDocument(file, { ...document.payload, state: 'mystery-future-state' }, {
+        kind: 'compaction-transaction',
+      })
     }
     const before = session.events.map(event => structuredClone(event))
     const flush = countingFlush()
-    await assert.rejects(() => recoverSavedTransaction({
+    await assert.rejects(async () => recoverSavedTransaction({
       ctx,
       session,
       txn: readTransaction(config, session.id, txnId),
       flush: flush.flush,
       config,
-    }), error => error.code === 'CURATION_RECOVERY_REQUIRED')
+    }), error => (
+      kind === 'unknown-state'
+        ? ['CURATION_RECOVERY_REQUIRED', 'STATE_CORRUPT'].includes(error.code)
+        : error.code === 'CURATION_RECOVERY_REQUIRED'
+    ))
     assert.deepEqual(session.events, before)
     assert.equal(flush.calls(), 0)
-    assert.notEqual(readTransaction(config, session.id, txnId).state, 'committed')
+    if (kind === 'unknown-state') {
+      assert.throws(
+        () => readTransaction(config, session.id, txnId),
+        error => error.code === 'STATE_CORRUPT',
+      )
+    } else {
+      assert.notEqual(readTransaction(config, session.id, txnId).state, 'committed')
+    }
   }
 })
 

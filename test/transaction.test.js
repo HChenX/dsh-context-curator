@@ -127,6 +127,7 @@ function engineFor(config) {
   engine.modelInfo = new Map()
   engine.log = () => {}
   engine.unsettledCommits = new WeakSet()
+  engine.sessionHealth = new Map()
   engine.ctx = {
     get() { return undefined },
     tokenMeter: {

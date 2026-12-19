@@ -397,14 +397,14 @@ export class CuratorRuntime extends Service {
       ownershipWithoutPlugin: false,
       rootEngine: {
         supported: typeof this.ctx.plugin === 'function',
-        mounted: this.rootEngineActive,
+        mounted: this.rootEngineActive === true,
         mode: this.hasActivePresetDeclarations() ? 'preset' : 'root',
       },
     }
   }
 
   refreshCapabilities() {
-    this.capabilities = { ...this.capabilities, ...this.probeCapabilities() }
+    this.capabilities = { ...(this.capabilities ?? {}), ...this.probeCapabilities() }
   }
 
   currentConfig() {
@@ -529,8 +529,13 @@ export class CuratorRuntime extends Service {
 
   enqueueBind() {
     if (this.disposed) return Promise.resolve(undefined)
-    this.bindPromise = this.bindModes().catch(() => undefined)
-    return this.bindPromise
+    // Background reconciliation is fire-and-forget: mark rejections handled so
+    // Node does not report an unhandled rejection, but keep the raw promise as
+    // bindPromise so retryTakeover()/teardown() observe the original outcome.
+    const run = this.bindModes()
+    this.bindPromise = run
+    run.catch(() => undefined)
+    return run
   }
 
   scheduleRetryIfAllowed(error) {
@@ -673,6 +678,7 @@ export class CuratorRuntime extends Service {
         if (this.rootEngineFiber === fiber) {
           this.rootEngineFiber = undefined
           this.rootEngineActive = false
+          this.refreshCapabilities()
         }
       } else if (this.rootEngineActive) {
         throw new TakeoverError(
@@ -706,6 +712,7 @@ export class CuratorRuntime extends Service {
       if (this.rootEngineFiber === residual) {
         this.rootEngineFiber = undefined
         this.rootEngineActive = false
+        this.refreshCapabilities()
       }
     }
     if (typeof this.ctx.plugin !== 'function') {
@@ -720,8 +727,10 @@ export class CuratorRuntime extends Service {
     try {
       await fiber
       this.rootEngineActive = true
+      this.refreshCapabilities()
     } catch (error) {
       this.rootEngineActive = false
+      this.refreshCapabilities()
       let disposeError
       try {
         await fiber?.dispose?.()
@@ -754,6 +763,7 @@ export class CuratorRuntime extends Service {
       if (this.rootEngineFiber === fiber) {
         this.rootEngineFiber = undefined
         this.rootEngineActive = false
+        this.refreshCapabilities()
       }
       throw new TakeoverError(
         'CURATOR_TAKEOVER_UPDATE_FAILED',
@@ -763,6 +773,7 @@ export class CuratorRuntime extends Service {
       )
     }
     await this.modeLoader?.await?.()
+    this.refreshCapabilities()
     return true
   }
 
@@ -776,7 +787,9 @@ export class CuratorRuntime extends Service {
     view.boundModes = [...(this.modeState.boundModes ?? [])]
     view.applied = [...this.modeBindings.keys()]
     view.legacyNativeRevisions = [...(view.legacyNativeRevisions ?? [])]
-    view.capabilities = structuredClone(this.capabilities)
+    // Probe capabilities after the current lifecycle state instead of exposing
+    // the snapshot captured at the start of the previous binding attempt.
+    view.capabilities = structuredClone(this.probeCapabilities())
 
     if (this.modeLoader !== undefined) {
       const hasPresets = this.hasActivePresetDeclarations()
@@ -939,27 +952,73 @@ export class CuratorRuntime extends Service {
           runtime: this,
         }, () => undefined)
       }
-      hasPresets = this.hasActivePresetDeclarations()
-      await this.ensureRootEngine(hasPresets)
-      root = probeRootOwnership(loader, {
-        expectRootEngine: !hasPresets,
-        mountedRootEngine: this.rootEngineActive,
-      })
-      if (!root.ok) {
-        throw new TakeoverError(root.code, root.reason, root.message, { root })
+      // The active preset set can change during every await below (loader
+      // startup, root engine mount/dispose, declaration verification). Never
+      // keep a hasPresets sample across an await: reconcile the root engine to
+      // the freshly read set, bind, then re-read and repeat until the state
+      // observed after binding is the state the result is computed from.
+      const MAX_RECONCILE_ROUNDS = 4
+      let result = null
+      let stable = false
+      for (let round = 1; round <= MAX_RECONCILE_ROUNDS; round += 1) {
+        hasPresets = this.hasActivePresetDeclarations()
+        await this.ensureRootEngine(hasPresets)
+        this.refreshCapabilities()
+        // The root lifecycle awaits the engine fiber and the loader; a preset
+        // may have appeared or disappeared meanwhile. Reconcile before doing
+        // any declaration edit or reporting a mode.
+        if (this.hasActivePresetDeclarations() !== hasPresets) continue
+        root = probeRootOwnership(loader, {
+          expectRootEngine: !hasPresets,
+          mountedRootEngine: this.rootEngineActive,
+        })
+        if (!root.ok) {
+          throw new TakeoverError(root.code, root.reason, root.message, { root })
+        }
+        if (!hasPresets) {
+          // Root-only profile: there is no preset declaration to plan or
+          // update here. If one appears later, the re-read below starts a new
+          // round that disposes the root engine before that preset is written.
+          result = { bindings: new Map(), coverage: [], loaded: 0, applied: 0, alreadyOwned: 0, inactive: 0 }
+          if (this.hasActivePresetDeclarations()) continue
+          stable = true
+          break
+        }
+        this._presetBaselineDigests = this.capturePresetDigests(loader)
+        const roundResult = await bindLoadedPresetsDetailed(loader, (event, fields) => this.report(event, fields), {
+          snapshot: () => this.compositionSnapshot(),
+          verify: (plan, before) => this.verifyPresetRevision(plan, before),
+          baselines: this.modeBindings,
+          onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
+          onUpdateEnd: id => this.endOwnUpdate(id),
+        })
+        result = roundResult
+        // Remember what this round actually wrote before any later await, so
+        // a failure in a following round still owns every successful edit.
+        for (const [id, saved] of roundResult.bindings) this.modeBindings.set(id, saved)
+        if (this.hasActivePresetDeclarations() !== hasPresets) continue
+        // A preset that appeared while binding a preset profile is handled by
+        // the next round; a root engine left behind by a lifecycle race is
+        // corrected the same way.
+        if ((this.rootEngineFiber !== undefined || this.rootEngineActive) !== !hasPresets) continue
+        stable = true
+        break
       }
-
-      this._presetBaselineDigests = this.capturePresetDigests(loader)
-      const result = await bindLoadedPresetsDetailed(loader, (event, fields) => this.report(event, fields), {
-        snapshot: () => this.compositionSnapshot(),
-        verify: (plan, before) => this.verifyPresetRevision(plan, before),
-        baselines: this.modeBindings,
-        onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
-        onUpdateEnd: id => this.endOwnUpdate(id),
-      })
-
+      if (!stable) {
+        // Do not leave the fallback engine mounted while presets exist even
+        // when the active set keeps flapping beyond the bounded rounds.
+        if (this.hasActivePresetDeclarations()
+          && (this.rootEngineFiber !== undefined || this.rootEngineActive)) {
+          await this.ensureRootEngine(true)
+        }
+        throw new TakeoverError(
+          'CURATOR_TAKEOVER_UPDATE_FAILED',
+          'preset-declarations-changed-during-takeover',
+          'context-curator: the active preset declarations kept changing during takeover; retry reconciliation',
+          { rounds: MAX_RECONCILE_ROUNDS },
+        )
+      }
       const nextBindings = new Map(this.modeBindings)
-      for (const [id, saved] of result.bindings) nextBindings.set(id, saved)
       const conflicts = []
       for (const [id, saved] of nextBindings) {
         const live = findEntry(loader, id)
@@ -978,10 +1037,22 @@ export class CuratorRuntime extends Service {
           { lost: conflicts },
         )
       }
-      coverage = result.coverage.map(item => ({
-        ...item,
-        state: nextBindings.has(item.entry) && item.state !== 'curator' ? 'curator' : item.state,
-      }))
+      // Only an actual Curator provider may be reported as a Curator takeover.
+      // Disarm-only bindings (the native provider was deliberately inactive
+      // and only active native mutators were disabled) are still tracked in
+      // modeBindings for teardown, but remain 'inactive' in coverage so they
+      // never satisfy presetCoverageComplete or appear in boundModes.
+      coverage = result.coverage.map(item => {
+        const binding = nextBindings.get(item.entry)
+        const disarmOnly = item.disarmOnly === true || binding?.disarmOnly === true
+        if (item.state === 'inactive' || disarmOnly) {
+          return { ...item, state: 'inactive', ...(disarmOnly ? { disarmOnly: true } : {}) }
+        }
+        if (binding !== undefined && item.state !== 'curator') {
+          return { ...item, state: 'curator' }
+        }
+        return item
+      })
 
       const rootAfter = probeRootOwnership(loader, {
         expectRootEngine: !hasPresets,
@@ -1060,10 +1131,28 @@ export class CuratorRuntime extends Service {
         )
       const ownedNow = error?.bindings instanceof Map ? error.bindings : null
       const leftovers = error?.leftovers instanceof Map ? error.leftovers : null
-      if (ownedNow !== null && ownedNow.size > 0) {
-        this.modeBindings = new Map([...this.modeBindings, ...ownedNow])
-      } else if (leftovers !== null && leftovers.size > 0) {
-        this.modeBindings = new Map([...this.modeBindings, ...leftovers])
+      // A partial takeover can report BOTH successfully disarmed bindings and
+      // leftovers it could not roll back. Never drop one set because the other
+      // is non-empty: keep every ownership handle this runtime wrote.
+      if ((ownedNow?.size ?? 0) > 0 || (leftovers?.size ?? 0) > 0) {
+        const merged = new Map(this.modeBindings)
+        for (const [id, saved] of leftovers ?? []) merged.set(id, saved)
+        for (const [id, saved] of ownedNow ?? []) merged.set(id, saved)
+        this.modeBindings = merged
+      }
+      // A leftover handle whose live declaration is no longer the exact
+      // applied content is an external modification. Mark it on the conflict
+      // track so later reconciliation and teardown preserve third-party edits.
+      if (leftovers !== null) {
+        for (const [id, saved] of leftovers) {
+          const live = findEntry(this.modeLoader, id)
+          const digest = live === undefined ? null : fingerprint(live?.options?.config)
+          if (live === undefined || saved === undefined || digest !== saved.appliedDigest) {
+            if (!this.externalConflicts.has(id)) {
+              this.externalConflicts.set(id, { digest, binding: saved ?? null })
+            }
+          }
+        }
       }
       for (const id of takeover.externallyModified ?? takeover.details?.externallyModified ?? []) {
         const live = findEntry(this.modeLoader, id)
@@ -1175,6 +1264,7 @@ export class CuratorRuntime extends Service {
       throw takeover
     } finally {
       this._binding = false
+      this.refreshCapabilities()
       this._ownUpdateIds.clear()
       this._ownUpdateDepth = 0
       this._presetBaselineDigests.clear()
@@ -1186,13 +1276,39 @@ export class CuratorRuntime extends Service {
 
   /** Explicit bounded retry; automatic retries only cover transient failures. */
   async retryTakeover() {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: 'CURATOR_RUNTIME_DISPOSED',
+        reason: 'runtime-disposed',
+        error: 'context-curator: runtime is disposed; takeover cannot be retried',
+        modes: this.snapshot().modes,
+      }
+    }
     this.clearTimer(this.retryTimer)
     this.retryTimer = undefined
     try {
-      await this.bindModes()
+      // bindModes() returns the raw in-flight promise (not the handled
+      // background promise), so awaiting it observes the original failure.
+      const result = await this.bindModes()
+      if (this.disposed || result === null || result === undefined) {
+        return {
+          ok: false,
+          code: 'CURATOR_RUNTIME_DISPOSED',
+          reason: 'runtime-disposed',
+          error: 'context-curator: runtime was disposed during takeover',
+          modes: this.snapshot().modes,
+        }
+      }
       return { ok: true, modes: this.snapshot().modes }
     } catch (error) {
-      return { ok: false, error: errorMessage(error), modes: this.snapshot().modes }
+      return {
+        ok: false,
+        code: error?.code ?? null,
+        reason: error?.reason ?? null,
+        error: errorMessage(error),
+        modes: this.snapshot().modes,
+      }
     }
   }
 
@@ -1213,99 +1329,170 @@ export class CuratorRuntime extends Service {
     this._presetBaselineDigests = this.capturePresetDigests(this.modeLoader)
     let rollback = null
     let unreleased = null
-    if (this.modeBindings.size > 0) {
-      rollback = await restoreLoadedPresets(
-        this.modeLoader,
-        this.modeBindings,
-        (event, fields) => this.report(event, fields),
-        {
-          onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
-          onUpdateEnd: id => this.endOwnUpdate(id),
-        },
-      )
-      if (rollback.restored.length > 0) this.modeBindings = new Map([...this.modeBindings].filter(([id]) => !rollback.restored.includes(id)))
-      // Skipped entries are still external content; retain the ownership
-      // handle so teardown diagnostics and later recovery keep their evidence.
-      unreleased = {
-        skipped: [...rollback.skipped],
-        failed: [...rollback.failed],
-        entries: [...new Set([...rollback.failed, ...rollback.skipped])],
+    let restoreError = null
+    let rootDisposeError = null
+    try {
+      if (this.modeBindings.size > 0) {
+        const ownedIds = [...this.modeBindings.keys()]
+        try {
+          rollback = await restoreLoadedPresets(
+            this.modeLoader,
+            this.modeBindings,
+            (event, fields) => this.report(event, fields),
+            {
+              onUpdateStart: (id, digests) => this.beginOwnUpdate(id, digests),
+              onUpdateEnd: id => this.endOwnUpdate(id),
+            },
+          )
+          const restoredIds = new Set(Array.isArray(rollback?.restored) ? rollback.restored : [])
+          const skipped = Array.isArray(rollback?.skipped) ? [...rollback.skipped] : []
+          const failed = Array.isArray(rollback?.failed) ? [...rollback.failed] : []
+          // Coverage check: every ownership record we asked to restore must
+          // be accounted for as restored, skipped or failed. A loader/store
+          // that cannot be inspected makes restoreLoadedPresets return empty
+          // lists; those uncovered records are never a silent success.
+          const accounted = new Set([...restoredIds, ...skipped, ...failed])
+          const uncovered = ownedIds.filter(id => !accounted.has(id))
+          if (restoredIds.size > 0) {
+            this.modeBindings = new Map([...this.modeBindings].filter(([id]) => !restoredIds.has(id)))
+          }
+          // Skipped entries are still external content; retain the ownership
+          // handle so teardown diagnostics and later recovery keep their evidence.
+          unreleased = {
+            skipped,
+            failed,
+            uncovered,
+            entries: [...new Set([...failed, ...uncovered, ...skipped])],
+          }
+          this.report('teardown', {
+            restored: [...restoredIds],
+            skipped,
+            failed,
+            uncovered,
+          })
+          if (unreleased.entries.length > 0) {
+            this.reportWarning('teardown-restore-incomplete', {
+              unreleased: unreleased.entries,
+              skipped,
+              failed,
+              uncovered,
+            })
+          }
+        } catch (error) {
+          // Enumeration/read/update threw outside restoreLoadedPresets'
+          // per-entry handling. Fail the teardown structurally, keep every
+          // ownership handle and still release the root engine below.
+          restoreError = error
+          rollback = { restored: [], skipped: [], failed: [], error: errorMessage(error) }
+          unreleased = {
+            skipped: [],
+            failed: [],
+            uncovered: ownedIds,
+            entries: ownedIds,
+            restoreError: errorMessage(error),
+          }
+          this.reportWarning('teardown-restore-exception', {
+            error: errorMessage(error),
+            unreleased: ownedIds,
+          })
+        }
       }
-      this.report('teardown', {
-        restored: rollback.restored,
-        skipped: rollback.skipped,
-        failed: rollback.failed,
-      })
-      if (unreleased.entries.length > 0) {
-        this.reportWarning('teardown-restore-incomplete', {
-          unreleased: unreleased.entries,
-          skipped: unreleased.skipped,
-          failed: unreleased.failed,
-        })
-      }
-    }
-    if (this.rootEngineFiber !== undefined) {
-      const fiber = this.rootEngineFiber
+    } finally {
+      // The root release and state cleanup run even when preset restore
+      // throws; otherwise a residual root engine and _restoring=true leak.
       try {
-        await fiber.dispose?.()
-        if (this.rootEngineFiber === fiber) {
-          this.rootEngineFiber = undefined
-          this.rootEngineActive = false
+        if (this.rootEngineFiber !== undefined) {
+          const fiber = this.rootEngineFiber
+          try {
+            await fiber.dispose?.()
+            if (this.rootEngineFiber === fiber) {
+              this.rootEngineFiber = undefined
+              this.rootEngineActive = false
+            }
+          } catch (error) {
+            rootDisposeError = error
+            this.reportWarning('root-engine-dispose-failed', { error: errorMessage(error) })
+          }
         }
-      } catch (error) {
-        this.reportWarning('root-engine-dispose-failed', { error: errorMessage(error) })
-        this.teardownResult = {
-          ok: false,
-          rollback,
-          unreleased,
-          rootEngineError: errorMessage(error),
-          rootEngineResidual: true,
-        }
-        this.modeState = {
-          ...this.modeState,
-          phase: 'degraded',
-          complete: false,
-          reason: 'root-engine-dispose-failed',
-          error: errorMessage(error),
-          errorCode: 'CURATOR_TAKEOVER_UPDATE_FAILED',
-          rootEngineResidual: true,
-          rootEngineDisposeError: errorMessage(error),
-        }
-        this.health.set('modes', this.modeState)
+      } finally {
         this._restoring = false
         this._ownUpdateIds.clear()
+        this._ownUpdateDepth = 0
         this._presetBaselineDigests.clear()
-        if (error !== null && typeof error === 'object') error.teardownResult = this.teardownResult
-        throw error
+        this.refreshCapabilities()
       }
     }
-    this._restoring = false
-    this._ownUpdateIds.clear()
-    this._presetBaselineDigests.clear()
-    if (unreleased !== null && unreleased.entries.length > 0) {
-      const failed = unreleased.failed.length > 0
-      const message = `context-curator: preset teardown left ${unreleased.entries.length} unreleased ownership record(s): `
-        + `skipped=[${unreleased.skipped.join(', ')}] failed=[${unreleased.failed.join(', ')}]`
+    const uncovered = unreleased?.uncovered ?? []
+    const restoreFailed = restoreError !== null
+      || (unreleased !== null && (unreleased.failed.length > 0 || uncovered.length > 0))
+    const restoreIncomplete = unreleased !== null && unreleased.skipped.length > 0
+    const rootFailed = rootDisposeError !== null
+    if (restoreFailed || restoreIncomplete || rootFailed) {
+      const parts = []
+      if (restoreError !== null) parts.push(`restore raised: ${errorMessage(restoreError)}`)
+      if (unreleased !== null && (unreleased.failed.length > 0 || uncovered.length > 0)) {
+        parts.push(`failed=[${unreleased.failed.join(', ')}] uncovered=[${uncovered.join(', ')}]`)
+      }
+      if (unreleased !== null && unreleased.skipped.length > 0) parts.push(`skipped=[${unreleased.skipped.join(', ')}]`)
+      if (rootFailed) parts.push(`root-engine-dispose-failed: ${errorMessage(rootDisposeError)}`)
+      const ownedCount = unreleased?.entries?.length ?? 0
+      const message = restoreFailed || restoreIncomplete
+        ? `context-curator: preset teardown left ${ownedCount} unreleased ownership record(s): ${parts.join('; ')}`
+        : `context-curator: the root fallback engine could not be released: ${errorMessage(rootDisposeError)}`
+      const code = restoreFailed
+        ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED'
+        : restoreIncomplete
+          ? 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE'
+          : 'CURATOR_TAKEOVER_UPDATE_FAILED'
+      const reason = restoreFailed
+        ? 'teardown-restore-failed'
+        : restoreIncomplete
+          ? 'teardown-restore-incomplete'
+          : 'root-engine-dispose-failed'
+      const phase = restoreFailed ? 'error' : 'degraded'
       this.modeState = {
         ...this.modeState,
-        phase: failed ? 'error' : 'degraded',
+        phase,
         complete: false,
-        reason: failed ? 'teardown-restore-failed' : 'teardown-restore-incomplete',
-        errorCode: failed ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED' : 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE',
+        reason,
         error: message,
+        errorCode: code,
         rollback,
-        rollbackIncomplete: [...unreleased.entries],
+        rollbackIncomplete: unreleased === null ? [] : [...unreleased.entries],
+        ...(rootFailed ? {
+          rootEngineResidual: true,
+          rootEngineDisposeError: errorMessage(rootDisposeError),
+        } : {}),
       }
       this.health.set('modes', this.modeState)
-      this.teardownResult = { ok: false, rollback, unreleased }
-      // Both failed and skipped-only unreleased ownership are observable
-      // failures, never a resolved "success" on a log line alone.
-      const error = new TakeoverError(
-        failed ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED' : 'CURATOR_TAKEOVER_ROLLBACK_INCOMPLETE',
-        failed ? 'teardown-restore-failed' : 'teardown-restore-incomplete',
-        message,
-        { rollback, unreleased },
-      )
+      const aggregate = [
+        ...(restoreError !== null ? [`restore: ${errorMessage(restoreError)}`] : []),
+        ...(restoreFailed && restoreError === null
+          ? [`restore: incomplete coverage ${[...(unreleased?.failed ?? []), ...uncovered].join(', ')}`]
+          : []),
+        ...(restoreIncomplete ? [`restore: skipped ${unreleased.skipped.join(', ')}`] : []),
+        ...(rootFailed ? [`root: ${errorMessage(rootDisposeError)}`] : []),
+      ]
+      this.teardownResult = {
+        ok: false,
+        rollback,
+        unreleased,
+        ...(restoreError !== null ? { restoreError: errorMessage(restoreError) } : {}),
+        ...(rootFailed ? {
+          rootEngineError: errorMessage(rootDisposeError),
+          rootEngineResidual: true,
+        } : {}),
+        errors: aggregate,
+      }
+      // Both failed/uncovered/skipped ownership and a residual root engine are
+      // observable teardown failures, aggregated into one structured result.
+      const error = new TakeoverError(code, reason, message, {
+        rollback,
+        unreleased,
+        errors: aggregate,
+      })
+      if (restoreError !== null) error.cause = restoreError
+      if (rootFailed) error.rootEngineError = rootDisposeError
       error.teardownResult = this.teardownResult
       throw error
     }

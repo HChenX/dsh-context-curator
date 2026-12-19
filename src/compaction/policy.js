@@ -35,6 +35,18 @@ export function resolveAdmission(info, header) {
   return { contextWindow, reserved, safety, admission }
 }
 
+/** Shared token budget used by runtime policy and settings validation. */
+export function checkpointBudgetTokens(targetTokens, memoryEnabled) {
+  const target = Number.isFinite(targetTokens) && targetTokens > 0 ? Math.floor(targetTokens) : 0
+  const summaryTokens = Math.max(128, Math.floor(target * DERIVED.summary))
+  const memoryTokens = Math.max(384, Math.floor(target * DERIVED.memory))
+  const checkpointOverheadTokens = Math.min(CHECKPOINT_OVERHEAD_TOKENS, Math.floor(target * 0.02))
+  const checkpointReserveTokens = summaryTokens
+    + (memoryEnabled === true ? memoryTokens : 0)
+    + checkpointOverheadTokens
+  return { summaryTokens, memoryTokens, checkpointOverheadTokens, checkpointReserveTokens }
+}
+
 /**
  * Convert model capacity and user factors into concrete token budgets.
  * @param config - factor config, optionally with a route override.
@@ -64,12 +76,8 @@ export function resolvePolicy(config, info, header) {
       + `the trigger-to-target gap (${trigger - target} tokens) for this model`,
     )
   }
-  const summaryTokens = Math.max(128, Math.floor(target * DERIVED.summary))
-  const memoryTokens = Math.max(384, Math.floor(target * DERIVED.memory))
-  const checkpointOverheadTokens = Math.min(CHECKPOINT_OVERHEAD_TOKENS, Math.floor(target * 0.02))
-  const checkpointReserveTokens = summaryTokens
-    + (config.memory?.enabled === true ? memoryTokens : 0)
-    + checkpointOverheadTokens
+  const budget = checkpointBudgetTokens(target, config.memory?.enabled === true)
+  const { summaryTokens, memoryTokens, checkpointOverheadTokens, checkpointReserveTokens } = budget
   if (retain + checkpointReserveTokens > target) {
     throw new Error(
       `context-curator: retain budget ${retain} plus checkpoint budget ${checkpointReserveTokens} `
@@ -128,21 +136,34 @@ export function selectRange(input) {
     if (boundary >= nodes.length) boundary = nodes.length - 1
 
     if (typeof input.isToolResult === 'function') {
-      let protectedTokens = 0
+      // Tool results share the same total retention budget as the ordinary
+      // recent tail. Pricing them against a separate bucket stacked two full
+      // retain budgets in the tail and made the checkpoint overshoot its
+      // target. The newest tool result is a protected block: it is always
+      // kept whole, even when it alone exceeds the floor. Older results are
+      // added only when the whole retained tail still fits the budget.
       let first = true
       for (let index = surface.length - 1; index >= firstIdx; index -= 1) {
         if (!input.isToolResult(surface[index])) continue
-        const resultTokens = nodes[index].tokens
-        if (!first && protectedTokens + resultTokens > input.retainTokens) break
-        protectedTokens += resultTokens
-        first = false
+        if (first) {
+          first = false
+          boundary = Math.min(boundary, index)
+          continue
+        }
+        if (price(index, nodes.length) > minimumTailTokens) break
         boundary = Math.min(boundary, index)
       }
     }
 
-    if (input.protectedIndex !== null && input.protectedIndex < boundary) {
+    if (input.protectedIndex !== null && input.protectedIndex !== undefined) {
       const candidate = input.protectedIndex
-      if (candidate > firstIdx && price(firstIdx, candidate) >= minShadowTokens) boundary = candidate
+      if (Number.isInteger(candidate) && candidate >= firstIdx) {
+        // The latest real user instruction is a hard constraint: the retained
+        // tail must start at or before it even when the span before it is too
+        // small to summarize. Callers return null rather than fall back past
+        // this point.
+        boundary = Math.min(boundary, candidate)
+      }
     }
     while (boundary > firstIdx && !isBalancedBefore(surface[boundary])) boundary -= 1
     return boundary

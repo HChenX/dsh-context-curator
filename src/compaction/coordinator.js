@@ -212,21 +212,38 @@ export function recoverCompactionState(session) {
   if (entry.latestSeed !== undefined && entry.latestSeed > entry.unmatchedStart.seq) return null
   const start = entry.unmatchedStart
   const compactionId = start.data?.compactionId
-  let replaced = false
-  for (let seq = Number(start.seq) + 1; seq < Number(session.seq); seq += 1) {
-    const event = session.eventAt(SessionSeq(seq))
-    if (event?.type !== 'user/message') continue
-    if (event.data?.source?.kind === 'compact-checkpoint'
-      && event.data?.source?.compactionId === compactionId
-      && event.sourceEventSeqs?.includes(start.seq)) {
-      replaced = true
-      break
-    }
-  }
   const lifecycle = {
     compactionId,
     ...(start.data?.sourceCommandId === undefined ? {} : { sourceCommandId: start.data.sourceCommandId }),
     turn: start.data?.turn ?? null,
+  }
+  // A replacement only proves a commit when the complete start/summary/
+  // replacement lifecycle validates: ordered and adjacent markers, matching
+  // lifecycle, summary content/range/recomputed provenance and the exact
+  // replacement payload. A malformed or reordered log is closed as failed
+  // rather than reported as a successful checkpoint.
+  let replaced = false
+  if (typeof compactionId === 'string' && compactionId.length > 0) {
+    const log = inspectLogTransaction(session, compactionId)
+    if (!log.duplicate && log.start !== undefined
+      && Number(log.start.seq) === Number(start.seq)
+      && log.summary !== undefined && log.replacement !== undefined) {
+      try {
+        const turn = log.start.data?.turn
+        const txnLike = {
+          txnId: compactionId,
+          kind: turn === null ? 'manual' : 'automatic',
+          ...(log.start.data?.sourceCommandId === undefined
+            ? {}
+            : { sourceCommandId: log.start.data.sourceCommandId }),
+          turn: turn ?? null,
+        }
+        validateLogOnlyCheckpoint(session, log, txnLike)
+        replaced = true
+      } catch {
+        replaced = false
+      }
+    }
   }
   session.append('compaction/end', replaced
     ? lifecycle
@@ -241,40 +258,65 @@ export function recoverCompactionState(session) {
  */
 export function committedForCommand(session, sourceCommandId) {
   if (typeof sourceCommandId !== 'string' || sourceCommandId.length === 0) return null
+  let targetEnd
   for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
     const end = eventAt(session, seq)
     if (end?.type !== 'compaction/end' || end.data?.error !== undefined
       || end.data?.sourceCommandId !== sourceCommandId) continue
-    const compactionId = end.data?.compactionId
-    let startSeq
-    let summary
-    let summarySeq
-    for (let earlier = seq - 1; earlier >= 0; earlier -= 1) {
-      const event = eventAt(session, earlier)
-      if (event?.data?.compactionId !== compactionId) continue
-      if (event.type === 'compaction/summary') {
-        summary = event.data
-        summarySeq = event.seq
-      } else if (event.type === 'compaction/start') {
-        startSeq = event.seq
-        break
-      }
+    if (targetEnd === undefined) {
+      targetEnd = end
+      continue
     }
-    if (startSeq === undefined || summary === undefined || summarySeq === undefined) continue
-    return {
-      compactionId,
-      sourceCommandId,
-      startSeq,
-      summarySeq,
-      endSeq: end.seq,
-      summary: summary.summary,
-      shadowedRange: summary.shadowedRange,
-      shadowedSeqs: summary.shadowedSeqs,
-      shadowedTokenCount: summary.shadowedTokenCount,
-      ...(summary.provenance === undefined ? {} : { provenance: summary.provenance }),
+    // Two distinct checkpoints claiming the same manual command is not a
+    // harmless retry: only operator review can decide which one is real.
+    if (end.data?.compactionId !== targetEnd.data?.compactionId) {
+      throw recoveryRequired('multiple successful compactions claim the same manual command id')
     }
   }
-  return null
+  if (targetEnd === undefined) return null
+  const compactionId = targetEnd.data?.compactionId
+  if (typeof compactionId !== 'string' || compactionId.length === 0) {
+    throw recoveryRequired('a successful manual compaction end has no compaction id')
+  }
+  const log = inspectLogTransaction(session, compactionId)
+  if (log.duplicate) {
+    throw recoveryRequired('duplicate compaction markers for the manual command require operator review')
+  }
+  if (log.start === undefined || log.summary === undefined
+    || log.replacement === undefined || log.end === undefined) {
+    throw recoveryRequired('the successful manual compaction log is incomplete')
+  }
+  // The start/end lifecycle must agree with the selected end marker. A
+  // source-command commit normally runs outside a turn, but the lifecycle is
+  // validated against the start marker itself rather than assumed. The shared
+  // strict validation then checks marker ordering/adjacency, summary content
+  // and range, recomputed provenance and the exact replacement payload.
+  const turn = log.start.data?.turn
+  const txnLike = {
+    txnId: compactionId,
+    kind: turn === null ? 'manual' : 'automatic',
+    sourceCommandId,
+    turn: turn ?? null,
+  }
+  const { lifecycle } = validateLogOnlyCheckpoint(session, log, txnLike)
+  if (!isDeepStrictEqual(targetEnd.data, lifecycle)) {
+    throw recoveryRequired('the successful manual compaction end marker contradicts its lifecycle')
+  }
+  const summaryData = log.summary.data
+  const preconditions = validatedSummaryPreconditions(summaryData)
+  return {
+    compactionId,
+    sourceCommandId,
+    startSeq: Number(log.start.seq),
+    summarySeq: Number(log.summary.seq),
+    endSeq: Number(targetEnd.seq),
+    summary: summaryData.summary,
+    shadowedRange: { start: preconditions.start, end: preconditions.end },
+    shadowedSeqs: [...preconditions.shadowedSeqs],
+    shadowedTokenCount: preconditions.shadowedTokenCount,
+    provenance: summaryData.provenance,
+    ...(summaryData.summaryMeta === undefined ? {} : { summaryMeta: summaryData.summaryMeta }),
+  }
 }
 
 function validateRegion(session, start, end) {
@@ -296,6 +338,57 @@ function validateRegion(session, start, end) {
   return { startIdx, endIdx, shadowedSeqs: nodes.slice(startIdx, endIdx + 1) }
 }
 
+/**
+ * Tool call ids that own the selected surface nodes. A run_code call's
+ * log-only PTC dispatch events never appear on the surface; they are linked
+ * to the selected result/assistant nodes by the DSH call ids, not by their
+ * seq position. After a historical checkpoint replacement the surface seq
+ * order is not monotonic, so scanning every seq between the minimum and
+ * maximum selected seq would include retained calls that are not shadowed.
+ */
+function selectedToolCallIds(session, seqs) {
+  const ids = new Set()
+  const add = value => {
+    if (typeof value === 'string' && value.length > 0) ids.add(value)
+  }
+  for (const seq of seqs) {
+    const event = eventAt(session, seq)
+    if (event === undefined || event === null) continue
+    const data = event.data
+    if (data === null || typeof data !== 'object') continue
+    if (event.type === 'tool/result') {
+      add(data.message?.source?.callId)
+      add(data.message?.toolCallId)
+      add(data.callId)
+      add(data.toolCallId)
+    } else if (event.type === 'tool/call') {
+      add(data.callId)
+    } else if (event.type === 'assistant/message') {
+      const content = data.message?.content
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (block?.type === 'tool-call' || block?.type === 'tool_call' || block?.type === 'toolCall') {
+            add(block.id)
+            add(block.callId)
+            add(block.toolCallId)
+          }
+        }
+      }
+      if (Array.isArray(data.message?.toolCalls)) {
+        for (const block of data.message.toolCalls) {
+          add(block?.id)
+          add(block?.callId)
+        }
+      }
+    } else if (event.type === 'tool/ptc-dispatch' || event.type === 'tool/ptc-dispatch-start') {
+      add(data.subCallId)
+      add(data.parentCallId)
+      add(data.rootCallId)
+    }
+  }
+  return ids
+}
+
 function buildInput(session, shadowedSeqs) {
   const header = session.requestHeader()
   const head = systemHead(session)
@@ -305,9 +398,13 @@ function buildInput(session, shadowedSeqs) {
     .filter(entry => entry.message !== null && entry.message !== undefined)
   let ptcEvidence = ''
   try {
-    const firstSeq = Math.min(...shadowedSeqs)
-    const lastSeq = Math.max(...shadowedSeqs)
-    ptcEvidence = renderPtcEvidence(collectPtcFacts(session, { startSeq: firstSeq, endSeq: lastSeq }))
+    const callIds = selectedToolCallIds(session, shadowedSeqs)
+    if (callIds.size > 0) {
+      // Filter PTC facts by the calls that own the selected surface nodes.
+      // Scanning only the shadowed min..max seq range mixes in retained calls
+      // whose dispatch events happen to fall between two selected seqs.
+      ptcEvidence = renderPtcEvidence(collectPtcFacts(session, { callIds }))
+    }
   } catch {
     // PTC evidence is additive. A malformed log must not make the core
     // checkpoint impossible; the selected messages remain authoritative.
@@ -642,10 +739,43 @@ function validateLogOrder(log) {
 }
 
 /**
- * Validate a complete start/summary/replacement/end log without replaying a
- * private summary copy. The append-only log is the authority once the full
- * lifecycle landed; provider/raw-output fields in the sidecar are only needed
- * when a missing marker still has to be appended from that sidecar.
+ * Extract and validate the frozen range description carried by a summary
+ * event. Surface seqs are positional: after a historical checkpoint
+ * replacement the selected nodes may have non-monotonic seqs (a late
+ * checkpoint seq followed by older retained nodes), so only the endpoints and
+ * uniqueness are invariant here.
+ */
+function validatedSummaryPreconditions(summaryData) {
+  if (summaryData === null || typeof summaryData !== 'object' || Array.isArray(summaryData)) {
+    throw recoveryRequired('the existing summary event has no structured payload')
+  }
+  const range = summaryData.shadowedRange
+  const seqs = summaryData.shadowedSeqs
+  if (range === null || typeof range !== 'object' || Array.isArray(range)
+    || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end)
+    || !Array.isArray(seqs) || seqs.length === 0
+    || seqs.some(seq => !Number.isSafeInteger(seq))
+    || seqs[0] !== range.start || seqs.at(-1) !== range.end
+    || new Set(seqs).size !== seqs.length
+    || (summaryData.shadowedTokenCount !== undefined && !Number.isFinite(summaryData.shadowedTokenCount))) {
+    throw recoveryRequired('the existing summary event does not describe a valid shadowed surface range')
+  }
+  return {
+    start: range.start,
+    end: range.end,
+    shadowedSeqs: [...seqs],
+    ...(summaryData.shadowedTokenCount === undefined
+      ? {}
+      : { shadowedTokenCount: summaryData.shadowedTokenCount }),
+  }
+}
+
+/**
+ * Validate a start/summary/replacement log (with an optional closing marker)
+ * without replaying a private summary copy. The append-only log is the
+ * authority once the lifecycle landed; provider/raw-output fields in the
+ * sidecar are only needed when a missing marker still has to be appended from
+ * that sidecar.
  */
 function validateStandingCheckpointLog(session, log, txn, preconditions) {
   validateLogOrder(log)
@@ -657,10 +787,16 @@ function validateStandingCheckpointLog(session, log, txn, preconditions) {
       : { sourceCommandId: log.start.data.sourceCommandId }),
     turn: log.start.data?.turn ?? null,
   }
-  if (!isDeepStrictEqual(log.end.data, lifecycle)) {
+  if (log.end !== undefined && !isDeepStrictEqual(log.end.data, lifecycle)) {
     throw recoveryRequired('the existing successful end marker contradicts the transaction lifecycle')
   }
-  const summaryData = log.summary?.data
+  if (log.summary === undefined) {
+    throw recoveryRequired('the transaction has no summary event in its log')
+  }
+  if (log.replacement === undefined) {
+    throw recoveryRequired('the transaction has no checkpoint replacement in its log')
+  }
+  const summaryData = log.summary.data
   if (summaryData === null || typeof summaryData !== 'object' || Array.isArray(summaryData)) {
     throw recoveryRequired('the existing summary event has no structured payload')
   }
@@ -685,6 +821,16 @@ function validateStandingCheckpointLog(session, log, txn, preconditions) {
   )) {
     throw recoveryRequired('the existing summary provenance does not match the selected history range')
   }
+  // Every shadowed seq must still be a model-visible surface event in the
+  // append-only log. A forged range must not point at log-only dispatch
+  // events or at seqs that never existed.
+  const eventCount = Number(session.seq)
+  for (const seq of preconditions.shadowedSeqs) {
+    if (!Number.isSafeInteger(seq) || seq < 0 || seq >= eventCount
+      || !isSurfaceEligibleType(eventAt(session, seq)?.type)) {
+      throw recoveryRequired('the saved checkpoint range does not match model-visible surface events in the log')
+    }
+  }
   const expectedCheckpointMessage = createUserMessage({
     content: frameCheckpoint(summaryData.summary),
     source: compactCheckpointSource(txn.txnId, log.start.data?.sourceCommandId),
@@ -705,6 +851,40 @@ function validateStandingCheckpointLog(session, log, txn, preconditions) {
     throw recoveryRequired('the existing checkpoint replacement contradicts its summary log')
   }
   return { lifecycle, expectedCheckpointMessage }
+}
+
+/**
+ * Sidecar preconditions are frozen at begin/summary time. Validate their
+ * shape and the digest of the exact history they name before trusting any
+ * marker (including the read-only already-committed fast path).
+ */
+function validateSidecarPreconditions(session, txn) {
+  const preconditions = txn.preconditions
+  if (preconditions === null || typeof preconditions !== 'object' || Array.isArray(preconditions)
+    || !Array.isArray(preconditions.shadowedSeqs)
+    || preconditions.shadowedSeqs.length === 0
+    || preconditions.shadowedSeqs.some(seq => !Number.isSafeInteger(seq))
+    || !Number.isSafeInteger(preconditions.start) || !Number.isSafeInteger(preconditions.end)
+    || typeof preconditions.shadowedDigest !== 'string') {
+    throw recoveryRequired('transaction preconditions are missing or invalid')
+  }
+  if (shadowedDigest(session, preconditions.shadowedSeqs) !== preconditions.shadowedDigest) {
+    throw recoveryRequired('saved summary no longer matches the selected history range')
+  }
+  return preconditions
+}
+
+/**
+ * Validate a log-only committed checkpoint (no trusted sidecar preconditions)
+ * against the range frozen in its own summary event. Used by the legacy
+ * synchronous helpers, which must never report a malformed or reordered log
+ * as a successful commit.
+ */
+function validateLogOnlyCheckpoint(session, log, txnLike) {
+  validateLogOrder(log)
+  validateStartAgainstSidecar(log, txnLike)
+  const preconditions = validatedSummaryPreconditions(log.summary?.data)
+  return validateStandingCheckpointLog(session, log, txnLike, preconditions)
 }
 
 /**
@@ -733,6 +913,12 @@ export async function recoverSavedTransaction(options) {
     if (!log.committed) {
       throw recoveryRequired('the transaction sidecar says committed but its log is incomplete')
     }
+    // The marker shape alone is not enough: a committed sidecar is trusted
+    // only when the whole checkpoint log still validates against the frozen
+    // preconditions and summary provenance. This fast path is strictly
+    // read-only: no append, no flush and no sidecar write.
+    const preconditions = validateSidecarPreconditions(session, txn)
+    validateStandingCheckpointLog(session, log, txn, preconditions)
     return { status: 'already-committed', compactionId: txn.txnId }
   }
   if (txn.state !== 'summary_ready' && txn.state !== 'committing') {
@@ -800,15 +986,7 @@ export async function recoverSavedTransaction(options) {
     throw recoveryRequired('transaction has no recoverable start/summary pair')
   }
   validateStartAgainstSidecar(log, txn)
-  const preconditions = txn.preconditions
-  if (preconditions === null || typeof preconditions !== 'object'
-    || !Array.isArray(preconditions.shadowedSeqs)
-    || !Number.isSafeInteger(preconditions.start) || !Number.isSafeInteger(preconditions.end)) {
-    throw recoveryRequired('transaction preconditions are missing')
-  }
-  if (shadowedDigest(session, preconditions.shadowedSeqs) !== preconditions.shadowedDigest) {
-    throw recoveryRequired('saved summary no longer matches the selected history range')
-  }
+  const preconditions = validateSidecarPreconditions(session, txn)
   if (log.committed) {
     validateStandingCheckpointLog(session, log, txn, preconditions)
     // The complete log is already authoritative. Confirm host durability and

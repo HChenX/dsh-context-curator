@@ -52,7 +52,7 @@ test('operator listing, export and deletion never touch a session while its loca
   assert.doesNotMatch(JSON.stringify(listed), /private API/)
 
   const destination = path.join(root, 'export', 'session.json')
-  const exported = exportSessionMemory(config, session.id, destination)
+  const exported = await exportSessionMemory(config, session.id, destination)
   assert.equal(exported.entries, 1)
   assert.match(readFileSync(destination, 'utf8'), /private API stable/)
 

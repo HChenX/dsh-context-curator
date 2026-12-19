@@ -210,15 +210,24 @@ function planCompactionGroup(group, topLevelIndex) {
     if (basicIndex !== -1 || basicDisabled) {
       throw incompatible('mixed-compaction-providers', 'a preset declares both the native provider and Curator')
     }
-    return { state: 'already-owned', changed: false, topLevelIndex, index: curatorIndex }
+    // A preset that already names Curator can still carry active native
+    // pruner/image-offload rows. Their disables were computed above and must
+    // be published instead of being dropped (which would never converge).
+    return changed
+      ? { state: 'already-owned', changed: true, topLevelIndex, index: curatorIndex, nextChildren }
+      : { state: 'already-owned', changed: false, topLevelIndex, index: curatorIndex }
   }
   if (basicIndex === -1) {
     throw incompatible('missing-compaction-provider', 'the compaction group has no recognised compaction provider')
   }
   if (basicDisabled) {
     // A deliberately disabled compaction realm has nothing to take over. Do
-    // not silently resurrect or rewrite a disabled feature.
-    return { state: 'inactive', changed: false, reason: 'native-backend-disabled' }
+    // not silently resurrect or rewrite the disabled provider, but still
+    // publish the disables computed for active native mutators so repeated
+    // binding reaches a fixed point and no native pruner/image-offload remains.
+    return changed
+      ? { state: 'inactive', changed: true, reason: 'native-backend-disabled', topLevelIndex, index: basicIndex, nextChildren }
+      : { state: 'inactive', changed: false, reason: 'native-backend-disabled' }
   }
 
   // Replace at the same position so command ordering in the group stays
@@ -299,6 +308,7 @@ export function planPresetConfig(config) {
     changed: true,
     config: { ...config, plugins },
     presetId: config.id,
+    ...(planned.reason === undefined ? {} : { reason: planned.reason }),
   }
 }
 
@@ -325,7 +335,10 @@ export function disarmPresetConfig(config) {
     const next = rows.map(row => {
       if (!isRecord(row)) return row
       let result = row
-      if (Array.isArray(row.config)) {
+      // Only a real cordis group carries child plugin rows. A normal plugin's
+      // config array is its own data (tool lists, allowed paths, ...) and must
+      // never be rewritten into plugin declarations.
+      if (row.group === true && Array.isArray(row.config)) {
         const children = walk(row.config)
         if (children.changed) {
           result = { ...result, config: children.rows }
@@ -635,6 +648,45 @@ async function rollbackApplied(loader, bindings, report = () => {}, options = {}
 }
 
 /**
+ * Content-free scan of every enabled preset declaration for native compaction
+ * backends that would still run. Returns null when the loader cannot be
+ * inspected, which callers must treat as "not verified fail-closed".
+ */
+function scanPresetNativeResiduals(loader) {
+  let entries
+  try {
+    entries = loaderEntries(loader)
+  } catch {
+    return null
+  }
+  const residual = []
+  for (const entry of entries) {
+    if (entry?.options?.name !== PRESET_ENGINE) continue
+    let disabled
+    try {
+      disabled = entry.disabled !== undefined ? Boolean(entry.disabled) : entry.options?.disabled === true
+    } catch {
+      disabled = false
+    }
+    if (disabled) continue
+    const live = entry.options?.config
+    try {
+      const disarmed = disarmPresetConfig(live)
+      if (disarmed.changed && disarmed.native.length > 0) {
+        residual.push({
+          entry: entryKey(entry),
+          preset: typeof live?.id === 'string' ? live.id : null,
+          native: disarmed.native,
+        })
+      }
+    } catch {
+      return null
+    }
+  }
+  return residual
+}
+
+/**
  * Bind every loaded preset, or none. `options.snapshot` and `options.verify`
  * let the runtime audit the host's newly mounted preset revisions.
  */
@@ -644,6 +696,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
   const plans = planLoadedPresets(loader, options.baselines)
   const bindings = new Map()
   const coverage = []
+  const disarmedOnly = []
   let appliedCount = 0
 
   for (const plan of plans) {
@@ -653,6 +706,31 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         preset: plan.presetId,
         state: plan.state === 'already-owned' ? 'external-curator' : 'inactive',
         reason: plan.reason,
+      })
+      continue
+    }
+    const appliedState = plan.state === 'already-owned'
+      ? 'external-curator'
+      : plan.state === 'inactive' ? 'inactive' : 'curator'
+    // A remembered baseline can name an original whose already-disarmed edit
+    // is the live content. There is nothing to write; report the true state.
+    if (plan.appliedDigest === plan.liveDigest) {
+      if (appliedState === 'inactive') {
+        disarmedOnly.push(plan.entryId)
+        // Hand the remembered ownership back to callers that supplied it:
+        // runtime rounds replace/merge modeBindings from result.bindings, and
+        // teardown must still be able to restore the original native mutators.
+        const saved = options.baselines instanceof Map ? options.baselines.get(plan.entryId) : undefined
+        if (saved !== undefined && saved.originalDigest === plan.originalDigest
+          && saved.appliedDigest === plan.appliedDigest) {
+          bindings.set(plan.entryId, { ...saved, disarmOnly: true })
+        }
+      }
+      coverage.push({
+        entry: plan.entryId,
+        preset: plan.presetId,
+        state: appliedState,
+        ...(plan.reason === undefined ? {} : { reason: plan.reason }),
       })
       continue
     }
@@ -707,6 +785,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
           appliedDigest: plan.appliedDigest,
           entryId: plan.entryId,
           presetId: plan.presetId,
+          ...(appliedState === 'inactive' ? { disarmOnly: true } : {}),
         })
       }
       const disarmCandidates = new Map(bindings)
@@ -718,6 +797,7 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
           appliedDigest: plan.originalDigest,
           entryId: plan.entryId,
           presetId: plan.presetId,
+          ...(appliedState === 'inactive' ? { disarmOnly: true } : {}),
         })
       }
       const externallyModified = updateAttempted
@@ -740,6 +820,17 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
       const cause = error instanceof Error ? error.message : String(error)
       const conflict = error?.code === 'CURATOR_TAKEOVER_CONFLICT'
       const incompleteRollback = rollback.failed.length > 0 || rollback.skipped.length > 0
+      // failClosed describes the actual resulting state of every loaded preset
+      // declaration, not merely whether rollback reported success. A conflict
+      // before any write can leave a third-party declaration with active native
+      // compaction untouched, which is not fail-closed.
+      const residualNative = scanPresetNativeResiduals(loader)
+      const failClosed = residualNative !== null && residualNative.length === 0
+      const residualNote = failClosed
+        ? ''
+        : residualNative === null
+          ? '; fail-closed state could not be verified (declarations uninspectable)'
+          : `; native compaction is still active in ${residualNative.map(item => `${item.entry}(${item.native.join('+')})`).join(', ')}`
       const wrapped = new TakeoverError(
         incompleteRollback ? 'CURATOR_TAKEOVER_ROLLBACK_FAILED' : 'CURATOR_TAKEOVER_UPDATE_FAILED',
         incompleteRollback
@@ -748,7 +839,8 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
         `context-curator: preset takeover failed for ${plan.entryId}: ${cause}`
           + (incompleteRollback
             ? `; fail-closed disarm incomplete (skipped: ${rollback.skipped.join(', ') || 'none'}; failed: ${rollback.failed.join(', ') || 'none'})`
-            : ''),
+            : '')
+          + residualNote,
         {
           entry: plan.entryId,
           preset: plan.presetId,
@@ -756,36 +848,63 @@ export async function bindLoadedPresetsDetailed(loader, report = () => {}, optio
           cause,
           originalDigest: plan.originalDigest,
           appliedDigest: plan.appliedDigest,
-          failClosed: !incompleteRollback,
+          failClosed,
+          residualNative: residualNative ?? [],
+          residualInspection: residualNative !== null,
         },
       )
       wrapped.leftovers = leftovers
       wrapped.bindings = ownedNow
       wrapped.cause = error
+      wrapped.residualNative = residualNative
       if (externallyModified.length > 0) wrapped.externallyModified = externallyModified
       report('mode-bind-failed', {
         entry: plan.entryId,
-        disarmed: !incompleteRollback,
+        disarmed: failClosed,
         error: cause,
       })
       throw wrapped
     }
-    bindings.set(plan.entryId, {
-      original: plan.original,
-      originalDigest: plan.originalDigest,
-      applied: plan.applied,
-      appliedDigest: plan.appliedDigest,
-      entryId: plan.entryId,
-      presetId: plan.presetId,
+    if (appliedState === 'inactive') {
+      // The native provider is deliberately disabled and no Curator engine was
+      // installed. Active native mutators were still rewritten, so the exact
+      // original stays tracked as an owner binding that teardown can restore.
+      // `disarmOnly` keeps this from being reported as a Curator takeover.
+      disarmedOnly.push(plan.entryId)
+      bindings.set(plan.entryId, {
+        original: plan.original,
+        originalDigest: plan.originalDigest,
+        applied: plan.applied,
+        appliedDigest: plan.appliedDigest,
+        entryId: plan.entryId,
+        presetId: plan.presetId,
+        disarmOnly: true,
+      })
+      appliedCount += 1
+    } else {
+      bindings.set(plan.entryId, {
+        original: plan.original,
+        originalDigest: plan.originalDigest,
+        applied: plan.applied,
+        appliedDigest: plan.appliedDigest,
+        entryId: plan.entryId,
+        presetId: plan.presetId,
+      })
+      appliedCount += 1
+    }
+    coverage.push({
+      entry: plan.entryId,
+      preset: plan.presetId,
+      state: appliedState,
+      ...(plan.reason === undefined ? {} : { reason: plan.reason }),
     })
-    coverage.push({ entry: plan.entryId, preset: plan.presetId, state: 'curator' })
-    appliedCount += 1
     report('mode-bound', { entry: plan.entryId, preset: plan.presetId })
   }
 
   return {
     bindings,
     coverage,
+    disarmedOnly,
     loaded: plans.length,
     applied: appliedCount,
     alreadyOwned: coverage.filter(item => item.state === 'external-curator').length,
@@ -798,11 +917,80 @@ export async function bindLoadedPresets(loader, report = () => {}, options = {})
   return (await bindLoadedPresetsDetailed(loader, report, options)).bindings
 }
 
+const COMPACTION_SERVICE_NAMES = new Set(['compaction', 'toolResultPruner'])
+const UNKNOWN_COMPACTION_TOKENS = new Set([
+  'compaction', 'compactions', 'compactor', 'compactors',
+  'compress', 'compresses', 'compressing', 'compression', 'compressions', 'compressor', 'compressors',
+  'summarize', 'summarizes', 'summarise', 'summarises',
+  'summarizer', 'summarizers', 'summariser', 'summarisers', 'summarization', 'summarisation',
+  'pruner', 'pruners', 'pruning',
+  'offload', 'offloads', 'offloader', 'offloaders', 'offloading',
+  'shrinker', 'shrinkers', 'shrinking', 'truncator', 'truncators',
+])
+
+/** Service implementations registered by this loader row's fiber, if observable. */
+function providedServiceNames(entry) {
+  const names = new Set()
+  try {
+    const provisions = entry?.fiber?.provisions
+    if (provisions !== null && provisions !== undefined && typeof provisions[Symbol.iterator] === 'function') {
+      for (const implementation of provisions) {
+        if (typeof implementation?.name === 'string') names.add(implementation.name)
+      }
+    }
+  } catch {
+    // Detached or partial loader doubles may not expose fiber internals.
+  }
+  return names
+}
+
+/**
+ * Whether a Curator root row is actually running. A row without a fiber (failed
+ * or unfinished import) or with a non-ACTIVE fiber is not an owner. Loader
+ * doubles that have no `fiber` property at all predate fiber reporting and are
+ * still treated as their declared enabled row implies.
+ */
+function curatorRowIsActive(entry) {
+  if (entry === null || typeof entry !== 'object') return false
+  let hasFiberSlot = false
+  try { hasFiberSlot = 'fiber' in entry } catch { hasFiberSlot = false }
+  if (!hasFiberSlot) return true
+  let fiber
+  try { fiber = entry.fiber } catch { return false }
+  if (fiber === null || fiber === undefined) return false
+  let state
+  try { state = fiber.state } catch { return false }
+  if (state === 2) return true
+  if (typeof state === 'string') return state.toLowerCase() === 'active'
+  if (state !== null && typeof state === 'object') {
+    const name = state.name ?? state.label ?? state.key
+    if (typeof name === 'string') return name.toLowerCase() === 'active'
+  }
+  return false
+}
+
+function looksLikeUnknownCompaction(name) {
+  if (ROOT_ALLOWED_COMPACTION_NAMES.has(name)) return false
+  if (/compaction/i.test(name)) return true
+  const tokens = name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (UNKNOWN_COMPACTION_TOKENS.has(tokens[index])) return true
+    if (['context', 'window', 'prompt', 'session', 'history'].includes(tokens[index])
+      && ['compact', 'compactor', 'compressor', 'compression', 'shrink', 'shrinker', 'shrinking', 'trimmer', 'truncator', 'offload', 'offloader', 'summarizer'].includes(tokens[index + 1])) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * Root-level ownership probe. The bundle patch is expected to have disabled
  * every native root provider and inserted one active Curator engine. User
  * overrides or unknown compaction plugins are reported instead of assumed
- * harmless.
+ * harmless. Compaction providers are recognised by the context services they
+ * actually provide, with a conservative name fallback for rows whose fiber is
+ * not observable, so a differently named provider cannot slip through while
+ * unrelated plugins stay unflagged.
  */
 export function probeRootOwnership(loader, options = {}) {
   const expectRootEngine = options.expectRootEngine !== false
@@ -858,10 +1046,23 @@ export function probeRootOwnership(loader, options = {}) {
     if (name === CURATOR_ENGINE) {
       // A real loader also exposes the fiber. A row that failed activation is
       // not a working Curator owner, even if its declaration is enabled.
-      if (entry.fiber === undefined || entry.fiber?.state === 2) result.curatorEngines += 1
+      if (curatorRowIsActive(entry)) result.curatorEngines += 1
       continue
     }
-    if (/compaction/i.test(name) && !ROOT_ALLOWED_COMPACTION_NAMES.has(name)) {
+    if (ROOT_ALLOWED_COMPACTION_NAMES.has(name)) continue
+    const services = providedServiceNames(entry)
+    let providesCompaction = false
+    for (const serviceName of services) {
+      if (COMPACTION_SERVICE_NAMES.has(serviceName)) providesCompaction = true
+    }
+    let runtimeName
+    try {
+      runtimeName = typeof entry?.fiber?.runtime?.name === 'string' ? entry.fiber.runtime.name : undefined
+    } catch {
+      runtimeName = undefined
+    }
+    if (providesCompaction || looksLikeUnknownCompaction(name)
+      || (runtimeName !== undefined && looksLikeUnknownCompaction(runtimeName))) {
       result.unknownActive.push(name)
     }
   }

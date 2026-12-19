@@ -169,7 +169,7 @@ test('ledger blocks round-trip untrusted text and preserve protected IDs across 
   const block = renderLedgerBlock(merged)
   const messages = [{
     role: 'user',
-    source: { kind: 'compaction' },
+    source: { kind: 'compact-checkpoint' },
     content: [{ type: 'text', text: `summary\n${block}` }],
   }]
   const parsed = extractLedgerFromMessages(messages)
@@ -190,7 +190,9 @@ test('protected directives survive repeated checkpoint merges without growing du
     ledger = mergeLedger(ledger, facts, { available: false, goal: null })
   }
   const block = renderLedgerBlock(ledger)
-  const parsed = extractLedgerFromMessages([{ role: 'user', content: [{ type: 'text', text: block }] }])
+  const parsed = extractLedgerFromMessages([{
+    role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: block }],
+  }])
   assert.deepEqual(parsed.items.map(item => item.id), ['U-0', 'U-1', 'U-2', 'U-3', 'U-4', 'U-5'])
 })
 

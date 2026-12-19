@@ -1,6 +1,21 @@
 /** Defaults, validation, factor normalization and per-route overrides. */
 
-import { DERIVED } from '../compaction/policy.js'
+import { checkpointBudgetTokens, DERIVED, SAFETY_RATIO } from '../compaction/policy.js'
+
+export { checkpointBudgetTokens } from '../compaction/policy.js'
+
+/**
+ * The smallest context window the static settings validation models. Token
+ * floors (summary 128, memory 384) and the fixed checkpoint overhead do not
+ * scale with percentages, so percent-only arithmetic accepts budgets that can
+ * never fit a real window. Settings are global while the window belongs to the
+ * routed model, so static validation rejects a combination only when it fails
+ * the concrete budget at BOTH this common small window and a large official
+ * window horizon. A configuration that is legal only for large windows stays
+ * saveable; the exact per-route/window check remains authoritative at runtime.
+ */
+export const STATIC_REFERENCE_CONTEXT_WINDOW = 32768
+export const STATIC_FEASIBILITY_HORIZON = 4_194_304
 
 export const READ_ONLY_TOOLS = Object.freeze(['read', 'grep', 'glob'])
 // Only tools whose successful result is a replaceable snapshot of the target.
@@ -16,7 +31,7 @@ export const DEFAULTS = Object.freeze({
   stateDir: '',
   modelPolicies: [],
   clear: Object.freeze({ enabled: false }),
-  summary: Object.freeze({ language: 'auto' }),
+  summary: Object.freeze({ language: 'en' }),
   memory: Object.freeze({ enabled: true, maxArchived: 2000 }),
   focus: Object.freeze({ enabled: true }),
 })
@@ -40,7 +55,100 @@ function boolean(value, name) {
   return value
 }
 
-function factorProblem(config) {
+/**
+ * Concrete token budgets and feasibility for one context window. The arithmetic
+ * is the same contract resolvePolicy() enforces at runtime (including the
+ * safety/output admission envelope and every token floor); settings validation
+ * uses it for the reference window so a saved configuration cannot be one that
+ * only fits on paper.
+ */
+export function contextWindowFeasibility(config, contextWindow, options = {}) {
+  const reserved = options.reservedTokens ?? options.reserved ?? 0
+  const memoryEnabled = config.memory?.enabled === true
+  const result = {
+    feasible: false,
+    contextWindow,
+    reserved,
+    safety: 0,
+    admission: 0,
+    trigger: 0,
+    target: 0,
+    retain: 0,
+    minShadowTokens: 0,
+    summaryTokens: 0,
+    memoryTokens: 0,
+    checkpointOverheadTokens: 0,
+    checkpointReserveTokens: 0,
+    issues: [],
+  }
+  const issue = (code, message) => { result.issues.push({ code, message }) }
+  if (!Number.isSafeInteger(contextWindow) || contextWindow <= 0) {
+    issue('invalid-window', 'the routed model declares no positive integer contextWindow')
+    return result
+  }
+  if (!Number.isSafeInteger(reserved) || reserved < 0) {
+    issue('invalid-reservation', 'the routed output reservation must be a non-negative integer')
+    return result
+  }
+  const safety = Math.floor(contextWindow * SAFETY_RATIO)
+  const admission = contextWindow - reserved - safety
+  const pct = value => Math.floor(contextWindow * value / 100)
+  const trigger = pct(config.triggerPercent)
+  const target = pct(config.targetPercent)
+  const retain = pct(config.retainPercent)
+  const minShadowTokens = pct(config.minShadowPercent)
+  // Never clamp: negative or non-finite percentages are invalid configuration.
+  const percentagesValid = [config.triggerPercent, config.targetPercent, config.retainPercent, config.minShadowPercent]
+    .every(value => Number.isFinite(value) && value > 0)
+  Object.assign(result, {
+    safety,
+    admission,
+    trigger,
+    target,
+    retain,
+    minShadowTokens,
+  })
+  if (!percentagesValid) {
+    issue('invalid-percent', 'factor percentages must be positive numbers')
+    return result
+  }
+  if (admission <= 0) {
+    issue('admission-exhausted',
+      `a ${contextWindow}-token window minus ${reserved} reserved output and ${safety} safety margin leaves no working budget`)
+  } else if (trigger <= target || target <= retain) {
+    issue('factor-order', 'factor shares do not produce valid token budgets for this model')
+  } else if (trigger > admission) {
+    issue('trigger-admission',
+      `triggerPercent ${config.triggerPercent}% of ${contextWindow} is ${trigger} tokens, `
+      + `above the ${admission}-token admission budget after ${reserved} reserved output and ${safety} safety margin; `
+      + 'lower triggerPercent or the request output reservation')
+  }
+  if (result.issues.length === 0 && minShadowTokens > trigger - target) {
+    issue('min-shadow',
+      `minShadowPercent ${config.minShadowPercent}% (${minShadowTokens} tokens) exceeds `
+      + `the trigger-to-target gap (${trigger - target} tokens) for this model`)
+  }
+  const budget = checkpointBudgetTokens(target, memoryEnabled)
+  Object.assign(result, budget)
+  if (result.issues.length === 0 && retain + budget.checkpointReserveTokens > target) {
+    issue('checkpoint-budget',
+      `retain budget ${retain} plus checkpoint budget ${budget.checkpointReserveTokens} `
+      + `exceeds target ${target}; raise targetPercent or lower retainPercent`)
+  }
+  result.feasible = result.issues.length === 0
+  return result
+}
+
+/** Throw the first concrete runtime-style problem for a config/window pair. */
+export function assertContextWindowFeasible(config, contextWindow, options = {}) {
+  const feasibility = contextWindowFeasibility(config, contextWindow, options)
+  if (!feasibility.feasible) {
+    throw new Error(`context-curator: ${feasibility.issues[0]?.message ?? 'context budget is infeasible'}`)
+  }
+  return feasibility
+}
+
+export function factorProblem(config) {
   if (config.targetPercent >= config.triggerPercent) {
     return 'targetPercent must be below triggerPercent'
   }
@@ -50,11 +158,27 @@ function factorProblem(config) {
   if (config.minShadowPercent > config.triggerPercent - config.targetPercent) {
     return 'minShadowPercent must not exceed triggerPercent - targetPercent'
   }
-  const checkpointShare = DERIVED.summary + (config.memory?.enabled === false ? 0 : DERIVED.memory)
-  if (config.retainPercent + Math.ceil(config.targetPercent * checkpointShare) > config.targetPercent) {
+  // Percent-only arithmetic ignores the token floors and framing overhead.
+  // Validate the same concrete budget the runtime derives. A combination is
+  // statically impossible only when it cannot fit either the common 32768
+  // reference window or a large official-window horizon; configurations that
+  // are legal only for large windows must remain backwards compatible. The
+  // exact model window is still checked at runtime by resolvePolicy().
+  const atReference = contextWindowFeasibility(config, STATIC_REFERENCE_CONTEXT_WINDOW, { reservedTokens: 0 })
+  if (atReference.feasible) return undefined
+  const atHorizon = contextWindowFeasibility(config, STATIC_FEASIBILITY_HORIZON, { reservedTokens: 0 })
+  if (atHorizon.feasible) return undefined
+  const codes = new Set([...atReference.issues, ...atHorizon.issues].map(item => item.code))
+  if (codes.has('checkpoint-budget')) {
     return 'retainPercent plus the checkpoint budget must fit within targetPercent'
   }
-  return undefined
+  if (codes.has('min-shadow')) {
+    return 'minShadowPercent must not exceed triggerPercent - targetPercent'
+  }
+  if (codes.has('trigger-admission') || codes.has('admission-exhausted')) {
+    return 'triggerPercent must fit inside the admission budget after the safety margin'
+  }
+  return atHorizon.issues[0]?.message ?? atReference.issues[0]?.message ?? 'factor shares do not produce valid token budgets'
 }
 
 function resolveTarget(table, memoryEnabled = true) {
@@ -118,7 +242,13 @@ export function resolveConfig(raw = {}) {
   const config = structuredClone(DEFAULTS)
   for (const key of FACTORS) if (raw[key] !== undefined) config[key] = raw[key]
   config.stateDir = raw.stateDir ?? config.stateDir
-  config.modelPolicies = raw.modelPolicies ?? []
+  // null/objects/strings are configuration errors, not "no policies".
+  if (raw.modelPolicies !== undefined) {
+    if (!Array.isArray(raw.modelPolicies)) {
+      throw new Error('context-curator: modelPolicies must be an array')
+    }
+    config.modelPolicies = raw.modelPolicies
+  }
   if (raw.clear !== undefined) {
     if (raw.clear === null || typeof raw.clear !== 'object' || Array.isArray(raw.clear)) {
       throw new Error('context-curator: clear must be an object')
@@ -209,9 +339,16 @@ export function mergeSettings(base, settings) {
     }
     config.summary.language = settings.summaryLanguage
   }
-  if (Array.isArray(settings.modelPolicies)) {
-    config.modelPolicies = validatePolicies(settings.modelPolicies, config.memory.enabled !== false)
+  if (settings.modelPolicies !== undefined && !Array.isArray(settings.modelPolicies)) {
+    throw new Error('context-curator: modelPolicies must be an array')
   }
+  // Revalidate retained policies even when only memoryEnabled changed: turning
+  // memory on adds its reserve, and a policy that was legal without memory must
+  // not silently become one that fails every later compaction.
+  config.modelPolicies = validatePolicies(
+    settings.modelPolicies !== undefined ? settings.modelPolicies : config.modelPolicies,
+    config.memory.enabled !== false,
+  )
   return deepFreeze(config)
 }
 

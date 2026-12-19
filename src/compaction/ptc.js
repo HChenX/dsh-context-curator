@@ -39,6 +39,29 @@ function argsOf(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null
 }
 
+/** Normalize an optional iterable of call ids without accepting a bare string. */
+function idSetOf(value) {
+  if (value === undefined || value === null) return null
+  const ids = new Set()
+  if (typeof value === 'string') return ids
+  for (const id of value) {
+    if (typeof id === 'string' && id.length > 0) ids.add(id)
+  }
+  return ids
+}
+
+/** Normalize an optional iterable of safe non-negative event seqs. */
+function seqSetOf(value) {
+  if (value === undefined || value === null) return null
+  const seqs = new Set()
+  if (typeof value === 'string') return seqs
+  for (const item of value) {
+    const seq = Number(item)
+    if (Number.isSafeInteger(seq) && seq >= 0) seqs.add(seq)
+  }
+  return seqs
+}
+
 /** Tool-call arguments arrive as a JSON string; dispatch arguments as objects. */
 function toolArgs(value) {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value
@@ -87,11 +110,24 @@ export function isPtcSession(session) {
  * @param session - live session.
  * @param options.startSeq - inclusive first seq, defaults 0.
  * @param options.endSeq - inclusive last seq, defaults session.seq - 1.
+ * @param options.callIds - optional iterable of owning tool call ids. When
+ *   provided, only facts whose `subCallId`, `parentCallId` or `rootCallId`
+ *   matches one of those ids are returned. Filtering happens after start and
+ *   settle pairing, so an event sequence that is merely between two selected
+ *   seqs can never pull in (or split) another call's facts.
+ * @param options.seqs - optional iterable of dispatch event seqs. A fact is
+ *   kept when its start or settle seq is in the set; its paired events are
+ *   kept together.
+ * @param options.predicate - optional `(call) => boolean` applied to the
+ *   paired facts for callers that need a custom exact selection.
  * @returns bounded dispatch facts, ordered oldest to newest.
  */
 export function collectPtcFacts(session, options = {}) {
   const first = Math.max(0, Number(options.startSeq ?? 0))
   const last = Math.min(Number(session?.seq ?? 0) - 1, Number(options.endSeq ?? Number(session?.seq ?? 0) - 1))
+  const callIds = idSetOf(options.callIds)
+  const seqs = seqSetOf(options.seqs)
+  const predicate = typeof options.predicate === 'function' ? options.predicate : null
   const calls = new Map()
   for (let seq = first; seq <= last; seq += 1) {
     const event = eventAt(session, seq)
@@ -117,13 +153,26 @@ export function collectPtcFacts(session, options = {}) {
     if (argsOf(data.arguments) !== null) current.args = data.arguments
     if (event.type === 'tool/ptc-dispatch') {
       current.settled = true
+      current.settleSeq = Number(event.seq)
       current.isError = data.isError === true
       current.text = textOf(data.content)
     }
     calls.set(subCallId, current)
   }
 
-  const ordered = [...calls.values()].sort((left, right) => left.seq - right.seq)
+  let ordered = [...calls.values()].sort((left, right) => left.seq - right.seq)
+  if (callIds !== null) {
+    ordered = ordered.filter(call => (
+      (typeof call.subCallId === 'string' && callIds.has(call.subCallId))
+      || (typeof call.parentCallId === 'string' && callIds.has(call.parentCallId))
+      || (typeof call.rootCallId === 'string' && callIds.has(call.rootCallId))
+    ))
+  }
+  if (seqs !== null) {
+    ordered = ordered.filter(call => seqs.has(call.seq)
+      || (typeof call.settleSeq === 'number' && seqs.has(call.settleSeq)))
+  }
+  if (predicate !== null) ordered = ordered.filter(call => predicate(call) === true)
   const files = []
   const fileLedger = new Map()
   const commands = []
@@ -133,7 +182,10 @@ export function collectPtcFacts(session, options = {}) {
 
   for (const call of ordered) {
     const args = call.args
-    if (args === null) continue
+    // A failed or unsettled dispatch is a fact even when its arguments were
+    // missing or not an object (for example `read(null)`): error reporting
+    // must not depend on the argument shape. Only argument-derived
+    // extraction needs a parsed object.
     if (call.isError) {
       const reason = call.text.trim().length > 0 ? clip(call.text, 220) : '(failed without diagnostic text)'
       errors.push({ name: call.name, text: reason, seq: call.seq })
@@ -143,6 +195,7 @@ export function collectPtcFacts(session, options = {}) {
       errors.push({ name: call.name, text: '(dispatch did not settle)', seq: call.seq })
       continue
     }
+    if (args === null) continue
     if ((call.name === 'read' || call.name === 'edit' || call.name === 'write')
       && typeof args.file_path === 'string') {
       const path = args.file_path

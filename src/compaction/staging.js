@@ -2,10 +2,12 @@
  * Private, bounded-lifetime cache for intermediate hierarchical summary notes.
  *
  * The cache is keyed by everything that determines the staged notes: the
- * session, exact replayed messages, summary instruction/route/budgets and the
- * staging algorithm version. A retry may reuse completed batches when the
- * source is unchanged. A final successful checkpoint removes the cache after
- * commit; expired caches are pruned. Nothing here commits a surface replacement.
+ * session, exact replayed messages, summary instruction/route/budgets, the
+ * model context window and derived input/output allowances that decide the
+ * batch boundaries, and the staging algorithm version. A retry may reuse
+ * completed batches when all of those are unchanged. A final successful
+ * checkpoint removes the cache after commit; expired caches are pruned.
+ * Nothing here commits a surface replacement.
  */
 
 import { createHash } from 'node:crypto'
@@ -21,18 +23,30 @@ import { readStateDocument, writeStateDocument } from '../runtime/state-store.js
 // Bump whenever structured clipping, identity-field rendering or staged prompt
 // serialization changes. The algorithm tag also participates in the key so an
 // older cache can never be reused merely because the batch count still fits.
-const VERSION = 3
+//
+// Version 4 decouples `consumed` (how many source batches are folded into the
+// cached notes) from `notes.length`: a successful reduction round merges many
+// notes into fewer while still covering every consumed batch. Each covered
+// batch also carries a digest so the loader can verify that the cached
+// coverage still matches the batch boundaries of the current request.
+const VERSION = 4
 const ALGORITHM = 'structured-identity-headtail-v1'
 const LEGACY_VERSION = 1
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_NOTES = 10_000
 const MAX_NOTE_CHARS = 200_000
+const MAX_CONSUMED = 1_000_000
+const BASE_KEY_FIELDS = new Set(['sessionId', 'target', 'messages', 'tools', 'instruction', 'budgets'])
 
 function stagingDirectory(config) {
   return path.join(journalDirectory(config), '..', 'staging')
 }
 
-export function stagingKey(input) {
+function emptyStaging() {
+  return { notes: [], consumed: 0 }
+}
+
+export function stagingKey(input = {}) {
   const hash = createHash('sha256')
   hash.update(`curator-stage-v${VERSION}\u0000${ALGORITHM}\u0000`)
   hash.update(String(input.sessionId ?? '') + '\u0000')
@@ -40,8 +54,24 @@ export function stagingKey(input) {
   hash.update(JSON.stringify(input.messages ?? null) + '\u0000')
   hash.update(JSON.stringify(input.tools ?? null) + '\u0000')
   hash.update(String(input.instruction ?? '') + '\u0000')
-  hash.update(JSON.stringify(input.budgets ?? null))
+  hash.update(JSON.stringify(input.budgets ?? null) + '\u0000')
+  // Every additional input participates as well. In particular the caller
+  // passes the summary model's context window and the derived input/output
+  // allowances that decide how messages are split into batches: a retry on a
+  // route with a different window must never reuse coverage recorded under
+  // the old batch boundaries.
+  const extra = {}
+  for (const key of Object.keys(input).sort()) {
+    if (BASE_KEY_FIELDS.has(key) || input[key] === undefined) continue
+    extra[key] = input[key]
+  }
+  hash.update(JSON.stringify(extra))
   return hash.digest('hex')
+}
+
+/** Fingerprint one computed batch so cached coverage is pinned to its boundaries. */
+export function stagingBatchDigest(messages) {
+  return createHash('sha256').update(JSON.stringify(messages ?? null)).digest('hex')
 }
 
 function cachePath(config, sessionId, key) {
@@ -77,9 +107,20 @@ function migrateLegacy(parsed) {
   return { fromVersion: LEGACY_VERSION, payload: { ...parsed, version: VERSION } }
 }
 
-export function loadStagingNotes(config, sessionId, key) {
+function validSources(sources, noteCount) {
+  if (!Array.isArray(sources) || sources.length !== noteCount) return null
+  if (sources.some(entry => !Array.isArray(entry) || !entry.every(Number.isSafeInteger))) return null
+  return sources.map(entry => [...entry])
+}
+
+function validDigests(digests) {
+  return Array.isArray(digests)
+    && digests.every(digest => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest))
+}
+
+export function loadStagingNotes(config, sessionId, key, options = {}) {
   if (readJournalTombstone(config, { id: String(sessionId) }) !== null) {
-    return { notes: [], consumed: 0 }
+    return emptyStaging()
   }
   const file = cachePath(config, sessionId, key)
   let result
@@ -89,48 +130,70 @@ export function loadStagingNotes(config, sessionId, key) {
     // Staged notes are an optimisation and are recomputed from the current
     // input. A newer/corrupt file is not deleted here; save will refuse newer
     // and backs up corrupt bytes before a replacement.
-    return { notes: [], consumed: 0 }
+    return emptyStaging()
   }
-  if (result.status === 'missing') return { notes: [], consumed: 0 }
+  if (result.status === 'missing') return emptyStaging()
   const parsed = result.payload
   if (parsed?.version !== VERSION || parsed.key !== key || !Array.isArray(parsed.notes)) {
-    return { notes: [], consumed: 0 }
+    return emptyStaging()
   }
-  if (parsed.notes.length > MAX_NOTES || !Number.isSafeInteger(parsed.consumed) || parsed.consumed < 0
-    || parsed.consumed > parsed.notes.length) {
-    return { notes: [], consumed: 0 }
+  if (parsed.notes.length === 0 || parsed.notes.length > MAX_NOTES) return emptyStaging()
+  if (!Number.isSafeInteger(parsed.consumed) || parsed.consumed < 0 || parsed.consumed > MAX_CONSUMED) {
+    return emptyStaging()
   }
   if (parsed.notes.some(note => typeof note !== 'string' || note.length > MAX_NOTE_CHARS)) {
-    return { notes: [], consumed: 0 }
+    return emptyStaging()
   }
   // `sources` is optional so caches written before note provenance was added
   // still load. Unknown provenance stays null and the caller decides how
   // conservatively to attribute it.
   let sources = null
   if (parsed.sources !== undefined) {
-    if (!Array.isArray(parsed.sources) || parsed.sources.length !== parsed.notes.length) {
-      return { notes: [], consumed: 0 }
-    }
-    if (parsed.sources.some(entry => !Array.isArray(entry) || !entry.every(Number.isSafeInteger))) {
-      return { notes: [], consumed: 0 }
-    }
-    sources = parsed.sources.map(entry => [...entry])
+    sources = validSources(parsed.sources, parsed.notes.length)
+    if (sources === null) return emptyStaging()
   }
-  return { notes: parsed.notes, consumed: parsed.consumed, sources }
+  let batchDigests
+  if (parsed.batchDigests !== undefined) {
+    if (!validDigests(parsed.batchDigests) || parsed.batchDigests.length !== parsed.consumed) {
+      return emptyStaging()
+    }
+    batchDigests = [...parsed.batchDigests]
+  }
+  // When the caller supplies the current batch digests, the cached coverage
+  // must match that exact prefix. A different window or budget layout produces
+  // different batches and therefore a cache miss instead of silently reusing
+  // consumed coverage under new boundaries.
+  const expected = options?.batchDigests
+  if (expected !== undefined) {
+    if (!validDigests(expected)) return emptyStaging()
+    if (batchDigests === undefined) {
+      if (parsed.consumed > 0) return emptyStaging()
+      batchDigests = []
+    }
+    if (parsed.consumed > expected.length) return emptyStaging()
+    for (let index = 0; index < parsed.consumed; index += 1) {
+      if (batchDigests[index] !== expected[index]) return emptyStaging()
+    }
+  }
+  return { notes: [...parsed.notes], consumed: parsed.consumed, sources }
 }
 
-export function saveStagingNotes(config, sessionId, key, notes, consumed, sources = undefined) {
+export function saveStagingNotes(config, sessionId, key, notes, consumed, sources = undefined, batchDigests = undefined) {
   if (readJournalTombstone(config, { id: String(sessionId) }) !== null) {
     throw memoryDeletedError('context-curator: that session was forgotten; staged notes cannot be recreated')
   }
   if (!Array.isArray(notes) || notes.length === 0 || notes.length > MAX_NOTES) return
   if (notes.some(note => typeof note !== 'string' || note.length > MAX_NOTE_CHARS)) return
-  if (!Number.isSafeInteger(consumed) || consumed < 0 || consumed > notes.length) return
+  if (!Number.isSafeInteger(consumed) || consumed < 0 || consumed > MAX_CONSUMED) return
   let noteSources
   if (sources !== undefined) {
-    if (!Array.isArray(sources) || sources.length !== notes.length) return
-    if (sources.some(entry => !Array.isArray(entry) || !entry.every(Number.isSafeInteger))) return
-    noteSources = sources.map(entry => [...entry])
+    noteSources = validSources(sources, notes.length)
+    if (noteSources === null) return
+  }
+  let digests
+  if (batchDigests !== undefined) {
+    if (!validDigests(batchDigests) || batchDigests.length < consumed) return
+    digests = batchDigests.slice(0, consumed)
   }
   const file = cachePath(config, sessionId, key)
   try {
@@ -144,6 +207,7 @@ export function saveStagingNotes(config, sessionId, key, notes, consumed, source
       notes,
       consumed,
       ...(noteSources === undefined ? {} : { sources: noteSources }),
+      ...(digests === undefined ? {} : { batchDigests: digests }),
     }, { kind: 'staging-notes', backupExisting: true })
     pruneCache(config)
   } catch (error) {

@@ -33,10 +33,19 @@ export function todoLine(todo) {
   return `- [${status}] ${content}`
 }
 
-/** Truncate by Unicode code point so a surrogate pair cannot be split. */
+/**
+ * Truncate by Unicode code point so a surrogate pair cannot be split.
+ * A non-positive or non-finite budget yields '' (never a negative slice).
+ */
 function clipPoints(text, max) {
+  if (typeof max !== 'number' || Number.isNaN(max) || max <= 0) return ''
+  if (max === Infinity) return text
+  const limit = Math.floor(max)
+  if (limit <= 0) return ''
   const points = [...text]
-  return points.length <= max ? text : `${points.slice(0, max - 1).join('')}…`
+  if (points.length <= limit) return text
+  if (limit === 1) return '…'
+  return `${points.slice(0, limit - 1).join('')}…`
 }
 
 /** Clip a user instruction without losing its beginning. */
@@ -46,23 +55,54 @@ export function clipInstruction(text, max = 200) {
 }
 
 /**
- * Render the card, dropping the least important lines first when over budget.
+ * Clip rendered text to a UTF-16 code-unit budget without splitting a
+ * surrogate pair. Used only when even one-character fields do not fit.
+ */
+function clipToBudget(text, maxChars) {
+  let clipped = clipPoints(text, maxChars)
+  while (clipped.length > maxChars && [...clipped].length > 1) {
+    clipped = clipPoints(clipped, [...clipped].length - 1)
+  }
+  return clipped
+}
+
+/**
+ * Render the card within a hard character budget.
+ *
+ * Over-budget cards are repaired by first clipping long field values (goal,
+ * todo items, resume/unfinished actions, last instruction, touched files)
+ * fairly: every value keeps at least one character and the largest values
+ * lose the most. Whole sections are never popped from the tail while a
+ * bounded form still fits, so a long goal cannot push out todos, unfinished
+ * actions or the last user instruction. Only when even one-character fields
+ * exceed the budget are optional sections omitted, in order: touched files,
+ * recent actions, then the goal. The result is always at most maxChars
+ * UTF-16 code units, and '' when maxChars <= 0.
  * @param state - collected goal, todos, files, and last instruction.
  * @param maxChars - hard character budget.
  * @returns the section text, or an empty string when nothing is worth showing.
  */
-export function renderFocus(state, maxChars) {
-  const lines = []
+export function renderFocus(state, maxChars = 1600) {
+  const budget = typeof maxChars === 'number' && !Number.isNaN(maxChars) ? maxChars : 1600
+  if (budget <= 0) return ''
+  const parts = []
+  const fixed = (text, group = null) => parts.push({ fixed: text, group })
+  const field = (prefix, value, suffix = '', group = null) => parts.push({ prefix, value, suffix, group })
   if (state.goal !== null && state.goal !== undefined) {
-    const phase = state.goal.phase === undefined ? '' : ` (${state.goal.phase})`
-    lines.push(`Current goal: ${singleLine(state.goal.objective)}${phase}`)
+    const phase = state.goal.phase === undefined ? '' : ` (${clipPoints(singleLine(state.goal.phase), 40)})`
+    field('Current goal: ', singleLine(state.goal.objective), phase, 'goal')
   }
   if (Array.isArray(state.todos) && state.todos.length > 0) {
     // "Open todos" must not be crowded out by completed items.
     const open = state.todos.filter(todo => todo?.status !== 'completed')
     if (open.length > 0) {
-      lines.push('Open todos:')
-      for (const todo of open.slice(0, 8)) lines.push(todoLine(todo))
+      const shown = open.slice(0, 8)
+      fixed('Open todos:', 'todos')
+      for (const todo of shown) {
+        const status = todo?.status === 'completed' ? 'x' : todo?.status === 'in_progress' ? '~' : ' '
+        field(`- [${status}] `, typeof todo?.content === 'string' ? singleLine(todo.content) : '', '', 'todos')
+      }
+      if (open.length > shown.length) fixed(`- (+${open.length - shown.length} more open todos)`, 'todos')
     }
   }
   const unfinished = Array.isArray(state.unfinished)
@@ -73,31 +113,59 @@ export function renderFocus(state, maxChars) {
     ? state.resume.filter(item => !unfinishedText.has(item))
     : []
   if (recent.length > 0) {
-    lines.push('Recent actions:')
-    for (const item of recent.slice(-3)) lines.push(`- ${singleLine(item)}`)
+    fixed('Recent actions:', 'recent')
+    for (const item of recent.slice(-3)) field('- ', singleLine(item), '', 'recent')
   }
   if (unfinished.length > 0) {
-    lines.push('Unfinished actions:')
-    for (const item of unfinished.slice(0, 8)) lines.push(`- ${singleLine(item)}`)
-    if (unfinished.length > 8) lines.push(`- (+${unfinished.length - 8} more unfinished actions)`)
+    fixed('Unfinished actions:', 'unfinished')
+    for (const item of unfinished.slice(0, 8)) field('- ', singleLine(item), '', 'unfinished')
+    if (unfinished.length > 8) fixed(`- (+${unfinished.length - 8} more unfinished actions)`, 'unfinished')
   }
   if (typeof state.lastInstruction === 'string' && state.lastInstruction.length > 0) {
-    lines.push(`Last user instruction: ${singleLine(state.lastInstruction)}`)
+    field('Last user instruction: ', singleLine(state.lastInstruction), '', 'instruction')
   }
   if (Array.isArray(state.files) && state.files.length > 0) {
-    lines.push('Recently touched: ' + state.files.slice(0, 6)
-      .map(file => `${singleLine(file.path)} (${singleLine(file.op)})`).join(', '))
+    const files = state.files.slice(0, 6)
+      .map(file => `${singleLine(file?.path ?? '')} (${singleLine(file?.op ?? '')})`).join(', ')
+    field('Recently touched: ', files, '', 'files')
   }
-  if (lines.length === 0) return ''
+  if (parts.length === 0) return ''
   if (Number.isSafeInteger(state.asOf) && state.asOf >= 0) {
-    lines.unshift(`Focus projection through event ${state.asOf}.`)
+    parts.unshift({ fixed: `Focus projection through event ${state.asOf}.`, group: null })
   }
 
-  let text = lines.join('\n')
-  if (text.length <= maxChars) return text
-  // Drop the least important tail (the file list) before clipping text; the
-  // last user instruction and the resume actions stay longer.
-  while (lines.length > 1 && lines.join('\n').length > maxChars) lines.pop()
-  text = lines.join('\n')
-  return clipPoints(text, maxChars)
+  const render = (cap, dropped) => parts
+    .filter(part => part.group === null || !dropped.has(part.group))
+    .map(part => (part.fixed !== undefined
+      ? part.fixed
+      : `${part.prefix}${clipPoints(part.value, cap)}${part.suffix}`))
+    .join('\n')
+
+  const dropped = new Set()
+  const full = render(Infinity, dropped)
+  if (budget === Infinity || full.length <= budget) return full
+
+  // Even one-character fields can be too large for a tiny budget. Give up
+  // optional sections in reverse importance order, never popping the tail.
+  let base = render(1, dropped)
+  for (const group of ['files', 'recent', 'goal']) {
+    if (base.length <= budget) break
+    dropped.add(group)
+    base = render(1, dropped)
+  }
+  if (base.length > budget) return clipToBudget(base, budget)
+
+  // Fair bounded clipping: binary-search the largest per-field character cap
+  // that keeps every remaining section (and its short values) in the budget.
+  let high = 1
+  for (const part of parts) {
+    if (part.fixed === undefined) high = Math.max(high, [...part.value].length)
+  }
+  let low = 1
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2)
+    if (render(middle, dropped).length <= budget) low = middle
+    else high = middle - 1
+  }
+  return render(low, dropped)
 }

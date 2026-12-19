@@ -23,6 +23,19 @@ export function stableKey(value) {
   return `{${keys.map(key => `${JSON.stringify(key)}:${stableKey(value[key])}`).join(',')}}`
 }
 
+/**
+ * Workspace identity of one call. Relative paths resolve against the call-time
+ * working directory and execution host, so results from different workspaces
+ * are never interchangeable even when their raw arguments look identical.
+ * Results without workspace metadata share the conservative `unknown` group.
+ */
+function workspaceKey(result) {
+  return stableKey([
+    typeof result.host === 'string' && result.host.length > 0 ? result.host : null,
+    typeof result.cwd === 'string' && result.cwd.length > 0 ? result.cwd : null,
+  ])
+}
+
 /** Build one tombstone that is always shorter than the text it replaces. */
 function tombstone(text, charsBefore) {
   const points = [...String(text)]
@@ -129,10 +142,13 @@ export function planClear(input) {
         ? 'read'
         : result.name === 'edit' || result.name === 'write' ? result.name : null
       if (kind === null) continue
-      if (!byPath.has(path)) byPath.set(path, [])
-      byPath.get(path).push({ result, kind })
+      // The same relative path in another workspace (or on another host) is a
+      // different file: only results from the same workspace may supersede it.
+      const key = `${workspaceKey(result)}\u0000${path}`
+      if (!byPath.has(key)) byPath.set(key, { path, operations: [] })
+      byPath.get(key).operations.push({ result, kind })
     }
-    for (const [path, operations] of byPath) {
+    for (const { path, operations } of byPath.values()) {
       for (let index = 0; index < operations.length - 1; index += 1) {
         const { result, kind } = operations[index]
         if (kind !== 'read') continue
@@ -157,7 +173,10 @@ export function planClear(input) {
     for (const result of results) {
       if (!successful(result)) continue
       if (!duplicateTools.has(result.name) || result.args === null) continue
-      const key = `${result.name}\u0000${stableKey(result.args)}`
+      // Identical arguments do not make a read-only call duplicate when the
+      // call-time workspace changed: grep/glob and relative reads search
+      // different trees on the other side of a workspace-root/change.
+      const key = `${result.name}\u0000${workspaceKey(result)}\u0000${stableKey(result.args)}`
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(result)
     }
@@ -194,7 +213,7 @@ export function planClear(input) {
       // value after a write. Only a same-code, same-result later run can make
       // the older result redundant.
       if (typeof result.resultKey !== 'string' || result.resultKey.length === 0) continue
-      const key = `${code}\u0000${result.resultKey}`
+      const key = `${workspaceKey(result)}\u0000${code}\u0000${result.resultKey}`
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(result)
     }
@@ -223,7 +242,7 @@ export function planClear(input) {
       if (!successful(result)) continue
       if (!pollTools.has(result.name)) continue
       if (NON_REPLACEABLE_POLL_TOOLS.has(result.name)) continue
-      const key = `${result.name}\u0000${pollTarget(result)}`
+      const key = `${result.name}\u0000${workspaceKey(result)}\u0000${pollTarget(result)}`
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(result)
     }

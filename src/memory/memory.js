@@ -114,6 +114,9 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
   const first = Math.max(0, Number(startSeq))
   const last = Math.min(Number(session?.seq ?? 0) - 1, Number(endSeq))
   const calls = new Map()
+  // Call ids abandoned by a turn boundary in this span. A late result or PTC
+  // dispatch for one of them must never settle the abandoned call.
+  const abandoned = new Set()
   if (pendingCalls !== null && typeof pendingCalls === 'object' && !Array.isArray(pendingCalls)) {
     for (const [callId, call] of Object.entries(pendingCalls)) {
       if (typeof callId === 'string' && call !== null && typeof call === 'object') {
@@ -195,13 +198,19 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
       continue
     }
     if (event.type === 'turn/end') {
-      // Unsettled calls from an interrupted turn are abandoned. Keeping their
-      // argument snapshots would grow the journal forever and could associate
-      // an unrelated later result with the wrong call.
+      // Unsettled calls from an interrupted turn are abandoned. Forget both
+      // their argument snapshots and their call records, and remember their
+      // ids so a late tool/result or PTC dispatch arriving later in the same
+      // span is ignored instead of settling them again.
+      for (const callId of pending.keys()) {
+        if (typeof callId === 'string' && callId.length > 0) abandoned.add(callId)
+      }
       pending.clear()
+      calls.clear()
       continue
     }
     if (event.type === 'tool/call') {
+      abandoned.delete(event.data?.callId)
       calls.set(event.data?.callId, {
         name: typeof event.data?.name === 'string' ? event.data.name : 'tool',
         args: objectArgs(event.data?.arguments),
@@ -210,6 +219,7 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
       continue
     }
     if (event.type === 'tool/ptc-dispatch-start') {
+      abandoned.delete(event.data?.subCallId)
       calls.set(event.data?.subCallId, {
         name: typeof event.data?.name === 'string' ? event.data.name : 'tool',
         args: objectArgs(event.data?.arguments),
@@ -218,10 +228,13 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
       continue
     }
     if (event.type === 'tool/ptc-dispatch') {
-      const call = calls.get(event.data?.subCallId) ?? {
-        name: typeof event.data?.name === 'string' ? event.data.name : 'tool',
-        args: objectArgs(event.data?.arguments),
-      }
+      if (abandoned.has(event.data?.subCallId)) continue
+      // Only a dispatch for a call we actually observed (in this span or in
+      // the persisted pendingCalls from earlier refreshes) can settle facts.
+      // An orphan dispatch has no trusted call identity or arguments, so it
+      // must never fabricate a generic tool record.
+      const call = calls.get(event.data?.subCallId)
+      if (call === undefined) continue
       settle(seq, call.name, call.args, event.data?.isError === true, event.data?.content)
       pending.delete(event.data?.subCallId)
       continue
@@ -229,7 +242,14 @@ export function collectSpanFacts(session, startSeq, endSeq, pendingCalls = undef
     if (event.type === 'tool/result') {
       const message = event.data?.message
       const callId = message?.toolCallId ?? message?.source?.callId
-      const call = calls.get(callId) ?? { name: 'tool', args: null }
+      if (abandoned.has(callId)) continue
+      // An orphan result (for example a late result whose abandoned call was
+      // already dropped from pendingCalls by an earlier refresh) has no known
+      // tool call identity or arguments. Skipping it avoids fabricating a
+      // generic error/file fact; genuine pending calls are seeded into `calls`
+      // from pendingCalls and still settle normally across refreshes.
+      const call = calls.get(callId)
+      if (call === undefined) continue
       settle(seq, call.name, call.args, message?.isError === true, message?.content)
       pending.delete(callId)
     }
@@ -243,6 +263,12 @@ export function extractLedgerFromMessages(messages) {
   let latest = null
   for (const message of messages ?? []) {
     if (message?.role !== 'user') continue
+    // Only a checkpoint authored by the compaction pipeline may carry a
+    // ledger. An ordinary user message is conversation text: a pasted or
+    // forged <context-ledger> block in it must never be parsed and promoted
+    // into protected memory. This is the same allowlist the legacy migration
+    // in journal.js uses for pre-0.5 checkpoints.
+    if (message.source?.kind !== 'compact-checkpoint') continue
     const text = textOf(message.content)
     const start = text.lastIndexOf(LEDGER_OPEN)
     if (start < 0) continue

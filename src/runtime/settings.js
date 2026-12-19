@@ -21,7 +21,7 @@ const baseConfig = z.object({
   focusEnabled: z.boolean().default(DEFAULTS.focus.enabled)
     .description('Add a short focus card to the context.').volatile(),
   summaryLanguage: z.union(['auto', 'zh', 'en']).default(DEFAULTS.summary.language)
-    .description('Language of generated summaries.').volatile(),
+    .description('Language of generated summaries. Defaults to English for consistent output; Chinese and auto-detection are explicit opt-ins.').volatile(),
   stateDir: z.string().default(DEFAULTS.stateDir)
     .description('Optional explicit Curator private state directory.').volatile(),
   modelPolicies: z.array(z.any()).default(DEFAULTS.modelPolicies).volatile(),
@@ -37,6 +37,21 @@ function plainParsed(parsed) {
   return plain
 }
 
+/**
+ * Schemastery treats an explicit null for an array field as "missing" and
+ * substitutes the default. For modelPolicies that would silently turn a wrong
+ * value into [], so the raw candidate is checked before parsing.
+ */
+function rawModelPoliciesProblem(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  if (!Object.prototype.hasOwnProperty.call(value, 'modelPolicies')) return undefined
+  if (value.modelPolicies === undefined) return undefined
+  if (!Array.isArray(value.modelPolicies)) {
+    return 'context-curator: modelPolicies must be an array'
+  }
+  return undefined
+}
+
 function validateCrossFields(parsed) {
   // Throws a descriptive Error on invalid relations, pairing or policies.
   mergeSettings(DEFAULTS, plainParsed(parsed))
@@ -49,6 +64,10 @@ const standardSchema = (() => {
     version: standard.version,
     vendor: standard.vendor,
     validate(value) {
+      const policyProblem = rawModelPoliciesProblem(value)
+      if (policyProblem !== undefined) {
+        return { issues: [{ path: [], message: policyProblem }] }
+      }
       const result = standard.validate(value)
       if ('issues' in result) return result
       try {
@@ -82,6 +101,8 @@ export const Config = new Proxy(baseConfig, {
     return Reflect.get(target, property, receiver)
   },
   apply(target, thisArg, args) {
+    const policyProblem = rawModelPoliciesProblem(args[0])
+    if (policyProblem !== undefined) throw new Error(policyProblem)
     const parsed = Reflect.apply(target, thisArg, args)
     return validateCrossFields(parsed)
   },

@@ -300,7 +300,27 @@ function publishLockRecord(ownerPath, record, io) {
   const temporary = `${ownerPath}.tmp-${randomUUID()}`
   try {
     io.writeFileSync(temporary, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-    io.renameSync(temporary, ownerPath)
+    let lastError
+    for (let attempt = 0; attempt < 9; attempt += 1) {
+      try {
+        io.renameSync(temporary, ownerPath)
+        lastError = undefined
+        break
+      } catch (error) {
+        if (error instanceof StateStoreError) throw error
+        lastError = error
+        // The ticket update replaces this owner's own complete record. On
+        // Windows a concurrent contender reading that record can briefly
+        // surface EPERM/EACCES/EBUSY for the rename; retry only those
+        // transient sharing errors and retain the old complete record until
+        // the atomic replacement succeeds.
+        const retryable = process.platform === 'win32'
+          && ['EACCES', 'EBUSY', 'EPERM'].includes(error?.code)
+        if (!retryable || attempt === 8) throw error
+        pause(5 * 2 ** Math.min(3, attempt))
+      }
+    }
+    if (lastError !== undefined) throw lastError
   } catch (error) {
     try { io.rmSync(temporary, { force: true }) } catch { /* temp is not authority */ }
     throw error
@@ -553,7 +573,11 @@ function parseExisting(file, kind, io) {
   try {
     text = io.readFileSync(file, 'utf8')
   } catch (error) {
-    if (error?.code === 'ENOENT') return { missing: true, io }
+    // A non-directory ancestor means the document path cannot exist on POSIX
+    // (ENOTDIR); Windows reports the same situation as ENOENT. Normalize both
+    // for read-only callers. Writers still fail closed when preparing the
+    // path, so an unavailable state directory is never mistaken for writable.
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { missing: true, io }
     throw error
   }
   let parsed
@@ -615,7 +639,7 @@ function quarantineFailedReadback(file, kind, io) {
 // ---------------------------------------------------------------------------
 
 /**
- * Read a state document. Returns status 'missing' for ENOENT. A legacy raw
+ * Read a state document. Returns status 'missing' for ENOENT or ENOTDIR. A legacy raw
  * payload is passed to `migrate`; after a durable byte backup it is rewritten
  * as the current envelope. Migration holds the per-file write lock and
  * re-reads the live file inside it, so a document another process already

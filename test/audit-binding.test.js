@@ -447,6 +447,31 @@ test('B09 readback compares the envelope this write published, not merely any va
   assert.deepEqual(readStateDocument(file, { kind: 'test-doc' }).payload, { foreign: true })
 })
 
+test('B09 an ENOTDIR ancestor is missing for read-only callers while writes still fail closed', () => {
+  const root = tempRoot('b09-enotdir')
+  const ancestor = path.join(root, 'state-file')
+  const file = path.join(ancestor, 'sessions', 'session.tombstone')
+  writeFileSync(ancestor, 'not a directory')
+  const io = {
+    readFileSync(target, ...args) {
+      if (path.resolve(String(target)) === path.resolve(file)) {
+        const error = new Error('not a directory')
+        error.code = 'ENOTDIR'
+        throw error
+      }
+      return nodeFs.readFileSync(target, ...args)
+    },
+  }
+  assert.equal(readStateDocument(file, { kind: 'test-doc', io }).status, 'missing',
+    'POSIX ENOTDIR must not bypass the emergency read-only degradation path')
+  assert.throws(
+    () => writeStateDocument(file, { n: 1 }, { kind: 'test-doc', io }),
+    error => error instanceof StateStoreError && error.code === 'STATE_WRITE_FAILED'
+      && error.reason === 'lock-failed' && ['ENOTDIR', 'ENOENT'].includes(error.cause?.code),
+    'the same unavailable path must never accept a write',
+  )
+})
+
 // ---------------------------------------------------------------------------
 // B03 / B04 / B07: shared budget feasibility and policy validation
 // ---------------------------------------------------------------------------
@@ -876,6 +901,29 @@ test('B12 concurrent processes writing the same document never corrupt or tear i
   assert.deepEqual(names.filter(name => name.includes('.lock.') || name.includes('.tmp-')), [], 'no lock or temp files remain')
   assert.deepEqual(names.filter(name => name.endsWith('.bak')), [], 'no backups were created for valid replacements')
 })
+
+test('B12 a transient Windows sharing error updating our own lock ticket is retried',
+  { skip: process.platform !== 'win32' }, () => {
+    const root = tempRoot('b12-lock-rename-retry')
+    const file = path.join(root, 'doc.json')
+    let injected = false
+    const io = {
+      renameSync(source, destination) {
+        if (!injected && String(destination).includes('.lock.') && existsSync(destination)) {
+          injected = true
+          const error = new Error('simulated transient sharing violation')
+          error.code = 'EPERM'
+          throw error
+        }
+        return nodeFs.renameSync(source, destination)
+      },
+    }
+    const written = writeStateDocument(file, { n: 1 }, { kind: 'test-doc', io })
+    assert.equal(injected, true, 'the existing ticket record was replaced')
+    assert.equal(written.document.payload.n, 1)
+    assert.deepEqual(readStateDocument(file, { kind: 'test-doc' }).payload, { n: 1 })
+    assert.deepEqual(lockArtifacts(root), [], 'retrying leaves neither a temporary nor a lock record behind')
+  })
 
 test('B12 concurrent first migrations serialize, back up once, and never downgrade the published envelope', async () => {
   const root = tempRoot('b12-migrate')

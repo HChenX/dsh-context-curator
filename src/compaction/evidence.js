@@ -107,11 +107,6 @@ export function escapeEvidenceText(text) {
   return escapeEvidenceFence(escapeCheckpointTags(text))
 }
 
-/** Wrap untrusted tool/PTC text in an explicit data fence (escaping it first). */
-export function fenceUntrustedEvidence(text) {
-  return `${EVIDENCE_FENCE_OPEN}\n${escapeEvidenceText(text)}\n${EVIDENCE_FENCE_CLOSE}`
-}
-
 /**
  * Build the deterministic evidence sheet for one shadowed span.
  * @param messages - the replayed messages of the span.

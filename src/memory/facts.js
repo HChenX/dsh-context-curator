@@ -303,10 +303,6 @@ export function classifyUserText(text) {
     : { kind: 'request', constraint: false, reason: 'ordinary-request' }
 }
 
-export function isRetiredFact(item) {
-  return item?.status === 'deleted' || item?.status === 'superseded'
-}
-
 function appendAudit(journal, operation, options = {}) {
   if (!Array.isArray(journal.audit)) journal.audit = []
   // The audit list is capped at MAX_AUDIT, so its length alone is not

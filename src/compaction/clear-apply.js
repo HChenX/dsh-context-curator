@@ -35,23 +35,6 @@ function currentTurnOf(session) {
   return null
 }
 
-/**
- * Whether a compaction transaction already holds the durable lock.
- * An unmatched start older than the newest lifecycle seed is stale and ignored.
- * @param session - the session to inspect.
- * @returns whether writes must stop.
- */
-export function locked(session) {
-  for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
-    const event = session.eventAt(SessionSeq(seq))
-    if (event === undefined) continue
-    if (event.type === 'session/end-seed') return false
-    if (event.type === 'compaction/end') return false
-    if (event.type === 'compaction/start') return true
-  }
-  return false
-}
-
 /** Snapshot every current tool result with the call facts the planner needs. */
 function snapshotResults(session) {
   const calls = new Map()

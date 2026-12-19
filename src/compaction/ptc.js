@@ -92,23 +92,6 @@ function eventAt(session, seq) {
   }
 }
 
-/** Whether the session is running the PTC executor. */
-export function isPtcSession(session) {
-  try {
-    const tools = session?.requestHeader?.()?.tools
-    if (Array.isArray(tools) && tools.some(tool => tool?.name === 'run_code')) return true
-  } catch {
-    // A session without a request header still has dispatch events to inspect.
-  }
-  const end = Number(session?.seq ?? 0) - 1
-  const start = Math.max(0, end - 200)
-  for (let seq = end; seq >= start; seq -= 1) {
-    const event = eventAt(session, seq)
-    if (event?.type === 'tool/ptc-dispatch' || event?.type === 'tool/ptc-dispatch-start') return true
-  }
-  return false
-}
-
 /**
  * Scan PTC dispatch events in a seq range.
  *

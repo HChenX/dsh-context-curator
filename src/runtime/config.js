@@ -1,6 +1,6 @@
 /** Defaults, validation, factor normalization and per-route overrides. */
 
-import { checkpointBudgetTokens, DERIVED, SAFETY_RATIO } from '../compaction/policy.js'
+import { checkpointBudgetTokens, SAFETY_RATIO } from '../compaction/policy.js'
 
 export { checkpointBudgetTokens } from '../compaction/policy.js'
 
@@ -137,15 +137,6 @@ export function contextWindowFeasibility(config, contextWindow, options = {}) {
   }
   result.feasible = result.issues.length === 0
   return result
-}
-
-/** Throw the first concrete runtime-style problem for a config/window pair. */
-export function assertContextWindowFeasible(config, contextWindow, options = {}) {
-  const feasibility = contextWindowFeasibility(config, contextWindow, options)
-  if (!feasibility.feasible) {
-    throw new Error(`context-curator: ${feasibility.issues[0]?.message ?? 'context budget is infeasible'}`)
-  }
-  return feasibility
 }
 
 export function factorProblem(config) {

@@ -678,14 +678,6 @@ export function pruneTerminalTransactions(config, sessionId, options = {}) {
   return removed
 }
 
-export function hasTransactionStore(config) {
-  return typeof config?.stateDir === 'string' ? config.stateDir.length > 0 : true
-}
-
-export function transactionDirectoryExists(config, sessionId) {
-  return existsSync(transactionDirectory(config, sessionId))
-}
-
 /** Remove all sidecar evidence for a forgotten session. Caller holds its lease. */
 export function deleteSessionTransactions(config, sessionId) {
   const directory = transactionDirectory(config, sessionId)

@@ -26,13 +26,6 @@ export function actionTarget(args) {
   return ''
 }
 
-/** Fold one todo item into a stable marker line. */
-export function todoLine(todo) {
-  const status = todo?.status === 'completed' ? 'x' : todo?.status === 'in_progress' ? '~' : ' '
-  const content = typeof todo?.content === 'string' ? singleLine(todo.content) : ''
-  return `- [${status}] ${content}`
-}
-
 /**
  * Truncate by Unicode code point so a surrogate pair cannot be split.
  * A non-positive or non-finite budget yields '' (never a negative slice).

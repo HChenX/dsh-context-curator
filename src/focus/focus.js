@@ -330,12 +330,6 @@ export function focusAnchorText(ctx, agent, options, config = undefined) {
   return renderFocus(state, options.maxChars)
 }
 
-/** Compatibility entry point for consumers needing the structured state. */
-export function collectFocusState(ctx, agent, options) {
-  const projection = updateProjection(agent.session)
-  return currentState(ctx, agent, projection, options)
-}
-
 /** Register the focus card as runtime context for the lifetime of `ctx`. */
 export function registerFocus(ctx, configOrProvider, accept = () => true) {
   const read = typeof configOrProvider === 'function' ? configOrProvider : () => configOrProvider

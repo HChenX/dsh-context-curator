@@ -484,7 +484,23 @@ async function openCurator(page, url) {
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 40_000 })
   const plugins = page.getByRole('button', { name: /^(插件|Plugins)$/ })
   await plugins.first().waitFor({ timeout: 25_000 })
-  await plugins.first().click()
+  // A fresh Linux profile opens with the Preview Notice modal over the app,
+  // which makes the otherwise visible Plugins button inert. Dismiss visible
+  // modals before clicking, and retry if another one appears during startup.
+  let pluginsOpened = false
+  let pluginsError
+  for (let attempt = 0; attempt < 4 && !pluginsOpened; attempt += 1) {
+    await dismissModals(page)
+    await traceUi(page, `plugins attempt ${attempt + 1}`)
+    try {
+      await plugins.first().click({ timeout: 6_000 })
+      pluginsOpened = true
+    } catch (error) {
+      pluginsError = error
+      await dismissModals(page)
+    }
+  }
+  if (!pluginsOpened) throw pluginsError ?? new Error('browser verification failed: could not open the Plugins page')
   const card = page.getByRole('button', { name: /查看.*上下文管理员|View.*Context curator/i })
   await card.first().waitFor({ timeout: 50_000 })
   const continueButton = page.getByRole('button', { name: /^(继续|Continue)$/ })

@@ -142,6 +142,12 @@ export class CuratorRuntime extends Service {
     this._ownUpdateIds = new Map()
     this._ownUpdateDepth = 0
     this._presetBaselineDigests = new Map()
+    // Rows whose construct-time `loader/entry-init` arrived before their
+    // options did; resolved at the end of each pass instead of dirtying it.
+    this._constructingRows = new Set()
+    // Ids the running pass enumerated; construct-time rows outside this set are
+    // the only ones a finished pass can have missed.
+    this._passSeenIds = new Set()
     this.externalConflicts = new Map()
     this.modeDirty = false
     this.teardownResult = undefined
@@ -187,16 +193,82 @@ export class CuratorRuntime extends Service {
     })
     this.ctx.on?.('loader/entry-init', entry => {
       if (this.disposed) return
-      // The host emits this from the Entry constructor, before `update()`
-      // writes `entry.options` (lib/index.js:690 vs :749) and `init()` never
-      // re-emits it. Filtering on the construct-time name therefore never
-      // matches a newly created row, and a new preset declaration would keep
-      // its native compaction active while health still reported complete.
-      // A row cannot be identified here, so never reject the event on shape:
-      // noteLoaderEvent still suppresses our own writes for entries that do
-      // carry options, and scheduling coalesces a burst of constructions.
+      if (entry?.options?.name === PRESET_ENGINE) {
+        this.noteLoaderEvent(entry)
+        return
+      }
+      if (entry !== null && typeof entry === 'object') {
+        // The host emits this from the Entry constructor, before `update()`
+        // writes `entry.options` (lib/index.js:690 vs :749) and `init()` never
+        // re-emits it, so the row cannot be identified here. Record it and
+        // decide at the end of the pass instead: only a row that turns out to
+        // be a preset declaration the pass did not handle makes the mode stale.
+        // Dirtying the mode for every row constructed at startup would force a
+        // second, identical takeover.
+        this._constructingRows.add(entry)
+        if (!this._binding && !this._restoring) this.scheduleReconcile()
+        return
+      }
       this.noteLoaderEvent(entry)
     })
+  }
+
+  /**
+   * Resolve the rows whose `loader/entry-init` arrived before their options did.
+   * Returns true when one of them is a preset declaration this runtime has not
+   * already converged (a row created after startup, or one that appeared while
+   * a pass was enumerating); rows that stayed optionless are dropped, because
+   * they are plugin rows of other kinds.
+   */
+  resolveConstructingRows() {
+    const pending = this._constructingRows
+    this._constructingRows = new Set()
+    if (pending.size === 0) return false
+    const seenIds = this._passSeenIds ?? new Set()
+    const unresolved = []
+    let stale = false
+    for (const entry of pending) {
+      if (entry === null || typeof entry !== 'object') continue
+      const name = entry.options?.name
+      if (name === undefined) {
+        unresolved.push(entry)
+        continue
+      }
+      if (name !== PRESET_ENGINE) continue
+      const id = entryKey(entry)
+      if (typeof id !== 'string') continue
+      // The pass enumerated this row already, or this runtime owns it: either
+      // way the pass has decided about it, including a reported conflict.
+      if (seenIds.has(id) || this.modeBindings.has(id)) continue
+      const live = findEntry(this.modeLoader, id)
+      if (live === undefined) continue
+      // Only a declaration that still has active native compaction needs a new
+      // pass. A sibling copy the host re-created from our own write already
+      // carries the Curator engine and no active native backend.
+      let needsWork = true
+      try {
+        needsWork = disarmPresetConfig(live.options?.config).changed
+      } catch {
+        // An uninspectable declaration is treated as needing work: the pass
+        // reports it instead of leaving it silently unhandled.
+        needsWork = true
+      }
+      if (!needsWork) continue
+      stale = true
+      break
+    }
+    if (unresolved.length > 0 && !this.disposed) {
+      // One deferred re-check covers rows whose options land after the pass
+      // ends; it is not rescheduled again, so a row that never gains options
+      // cannot keep reconciling forever.
+      const timer = setTimeout(() => {
+        if (this.disposed) return
+        this._constructingRows = new Set(unresolved)
+        if (this.resolveConstructingRows()) this.scheduleReconcile()
+      }, 0)
+      timer.unref?.()
+    }
+    return stale
   }
 
   noteLoaderEvent(entry) {
@@ -231,6 +303,30 @@ export class CuratorRuntime extends Service {
       return
     }
     this.scheduleReconcile()
+  }
+
+  /**
+   * Ids the loader exposes right now. A pass records them so a finished pass can
+   * tell which construct-time rows it already enumerated from rows that appeared
+   * while it was running.
+   */
+  loadedEntryIds() {
+    const ids = new Set()
+    const loader = this.modeLoader
+    if (loader === undefined || loader === null) return ids
+    try {
+      const entries = typeof loader.entries === 'function'
+        ? [...loader.entries()]
+        : Object.values(loader.store ?? {})
+      for (const entry of entries) {
+        const id = entryKey(entry)
+        if (typeof id === 'string') ids.add(id)
+      }
+    } catch {
+      // An unenumerable loader records nothing as seen, so resolution stays
+      // conservative instead of dropping a real declaration.
+    }
+    return ids
   }
 
   beginOwnUpdate(id, digests = []) {
@@ -959,6 +1055,7 @@ export class CuratorRuntime extends Service {
     this.modeDirty = false
     this._ownUpdateIds.clear()
     this._ownUpdateDepth = 0
+    this._passSeenIds = this.loadedEntryIds()
     this.refreshCapabilities()
     this.modeState = {
       ...previous,
@@ -1346,14 +1443,16 @@ export class CuratorRuntime extends Service {
         rollbackIncomplete,
       })
       throw takeover
-    } finally {
-      this._binding = false
-      this.refreshCapabilities()
-      this._ownUpdateIds.clear()
-      this._ownUpdateDepth = 0
-      this._presetBaselineDigests.clear()
-      if (!this.disposed && this.modeDirty && this.retryTimer === undefined) {
-        this.scheduleReconcile()
+      } finally {
+        this._binding = false
+        this.refreshCapabilities()
+        this._ownUpdateIds.clear()
+        this._ownUpdateDepth = 0
+        this._presetBaselineDigests.clear()
+        if (!this.disposed && this.resolveConstructingRows()) this.modeDirty = true
+        this._passSeenIds = new Set()
+        if (!this.disposed && this.modeDirty && this.retryTimer === undefined) {
+          this.scheduleReconcile()
       }
     }
   }
@@ -1515,6 +1614,7 @@ export class CuratorRuntime extends Service {
         this._ownUpdateIds.clear()
         this._ownUpdateDepth = 0
         this._presetBaselineDigests.clear()
+        this._constructingRows.clear()
         this.refreshCapabilities()
       }
     }

@@ -26,6 +26,8 @@ export const FOCUS_OPTIONS = Object.freeze({
 
 /** Weak per-session projections: no ended session is retained by the plugin. */
 const PROJECTIONS = new WeakMap()
+/** Last stable runtime-context text for each session, never authored into the log. */
+const EMISSIONS = new WeakMap()
 const MAX_RECENT_ACTIONS = FOCUS_SNAPSHOT_LIMITS.recentActions
 const MAX_PENDING = FOCUS_SNAPSHOT_LIMITS.pending
 const MAX_INTERRUPTED = FOCUS_SNAPSHOT_LIMITS.interrupted
@@ -45,6 +47,7 @@ function newProjection() {
     files: [],
     todos: null,
     lastInstruction: null,
+    instructionActive: false,
   }
 }
 
@@ -154,12 +157,14 @@ function updateProjection(session) {
     if (event === undefined) break
     if (event.type === 'turn/end' || event.type === 'session/end-seed') {
       interruptPending(projection)
+      projection.instructionActive = false
       projection.cursor = seq + 1
       continue
     }
     if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
       const text = projectContent(event.data.content)
       if (text.trim().length > 0) projection.lastInstruction = clipInstruction(text)
+      projection.instructionActive = true
       projection.cursor = seq + 1
       continue
     }
@@ -260,6 +265,10 @@ export function restoreFocusSnapshot(session, snapshot) {
     files: snapshot.files,
     todos: snapshot.todos ?? null,
     lastInstruction: snapshot.lastInstruction ?? null,
+    // A persisted snapshot does not record an in-flight turn. The first render
+    // after restoration still emits the current instruction; this flag only
+    // decides whether a later user message should replace the cached card.
+    instructionActive: false,
   })
   return true
 }
@@ -314,8 +323,13 @@ function currentState(ctx, agent, projection, options) {
  * newest event folded into the log-derived fields.
  */
 export function focusAnchorText(ctx, agent, options, config = undefined) {
+  const live = liveFocus(ctx, agent, options, config)
+  return live === undefined ? '' : renderFocus(live.state, options.maxChars)
+}
+
+function liveFocus(ctx, agent, options, config) {
   const session = agent?.session
-  if (!session) return ''
+  if (!session) return undefined
   if (!PROJECTIONS.has(session) && config !== undefined) {
     try {
       const snapshot = readFocusSnapshot(config, session)
@@ -326,7 +340,49 @@ export function focusAnchorText(ctx, agent, options, config = undefined) {
   }
   const projection = updateProjection(session)
   const state = currentState(ctx, agent, projection, options)
-  return renderFocus(state, options.maxChars)
+  return { session, projection, state }
+}
+
+function surfaceBoundary(session) {
+  const generation = session?.surface?.replaceGeneration
+  return Number.isSafeInteger(generation) && generation >= 0 ? generation : 0
+}
+
+/**
+ * Stable runtime-context text for the focus card.
+ *
+ * DSH rewrites the whole runtime-context snapshot whenever any section text
+ * differs, so ordinary tool traffic (asOf advancing, recent actions and
+ * touched files changing) must not change this string. The emitted card is
+ * recomputed only when durable task state changes — goal, todos, unfinished
+ * actions, or the real user instruction of the active turn — and when the
+ * host replaces the context surface (a compaction or clearing boundary).
+ * The refreshed card still includes the latest recent work and files as an
+ * anchor for the new surface.
+ */
+export function focusRuntimeText(ctx, agent, options, config = undefined) {
+  const live = liveFocus(ctx, agent, options, config)
+  if (live === undefined) return ''
+  const { session, projection, state } = live
+  const cached = EMISSIONS.get(session)
+  // A user message from a turn that finished without another model step must
+  // not refresh the card retrospectively at the start of the next turn. Carry
+  // the last emitted instruction until a new active-turn instruction arrives.
+  const instruction = projection.instructionActive === true
+    ? state.lastInstruction
+    : (cached?.instruction ?? null)
+  const key = JSON.stringify([
+    state.goal,
+    state.todos,
+    state.unfinished,
+    instruction,
+    surfaceBoundary(session),
+    options,
+  ])
+  if (cached !== undefined && cached.key === key) return cached.text
+  const text = renderFocus(state, options.maxChars)
+  EMISSIONS.set(session, { key, text, instruction })
+  return text
 }
 
 /** Register the focus card as runtime context for the lifetime of `ctx`. */
@@ -345,8 +401,11 @@ export function registerFocus(ctx, configOrProvider, accept = () => true) {
           const agent = assembled?.agent
           if (!agent?.session || accept(agent) === false) return ''
           const current = read()
-          if (!current.focus.enabled) return ''
-          return focusAnchorText(ctx, agent, FOCUS_OPTIONS, current)
+          if (!current.focus.enabled) {
+            EMISSIONS.delete(agent.session)
+            return ''
+          }
+          return focusRuntimeText(ctx, agent, FOCUS_OPTIONS, current)
         } catch {
           return ''
         }

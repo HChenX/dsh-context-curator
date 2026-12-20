@@ -20,7 +20,7 @@ Replace `web` with your profile name. To pin a commit, append `#<commit>` to the
 - **Staged summaries** — long spans are summarized in batches and merged into one checkpoint.
 - **Omission recall** — clipped source material is stored as omission records and listed in the checkpoint.
 - **Memory** — a deterministic ledger of directives, the active goal, open todos, unresolved errors, and recent files, kept across checkpoints in a per-session journal.
-- **Focus card** — a short tail card with the current goal, todos, files, and pending work.
+- **Focus card** — a short tail card with the current goal, todos, files, and pending work. It refreshes at checkpoints and when the task state changes (goal, todos, unfinished work, or a new user instruction), not on every tool step.
 - **Tool-result clearing** — optional cleanup of stale or duplicate tool results before a checkpoint.
 - **Image offload** — image blocks are replaced with placeholders when the provider requires it.
 - **Ownership** — when loaded and bound, the plugin replaces DSH's native `compaction-basic`, `tool-result-pruner`, and `image-offload` engines and serves as the compaction provider.
@@ -71,7 +71,7 @@ Plugin settings are edited on the plugin detail page.
 | `minShadowPercent` | `8` | Smallest span rewritten into a checkpoint. |
 | `clearEnabled` | `false` | Clear stale or duplicate tool results before checkpointing. |
 | `memoryEnabled` | `true` | Keep the memory ledger and journal. |
-| `focusEnabled` | `true` | Add the focus card to the context. |
+| `focusEnabled` | `true` | Show the focus card at checkpoints and task-state changes. |
 | `summaryLanguage` | `en` | Checkpoint language: `en`, `zh`, or `auto`. |
 | `stateDir` | `''` | Custom state directory. Default is `$DSH_HOME/context-curator`. |
 | `modelPolicies` | `[]` | Per-route budget overrides. |

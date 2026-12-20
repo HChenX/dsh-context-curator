@@ -24,6 +24,8 @@
     ".": "./src/index.js",
     "./engine": "./src/compaction/engine.js",
     "./rewind": "./src/rewind/index.js",
+    "./rewind/locale/*.json": "./locale/rewind/*.json",
+    "./rewind/icon": "./src/rewind/icon.svg",
     "./client": "./src/ui/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"

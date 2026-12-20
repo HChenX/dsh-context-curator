@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Message retraction">
+  <defs>
+    <linearGradient id="rewind-stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4c6ef5"/>
+      <stop offset="1" stop-color="#15aabf"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#0b1020"/>
+  <path d="M27 24h11a12 12 0 0 1 0 24H26" fill="none" stroke="url(#rewind-stroke)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="m31 15-11 9 11 9" fill="none" stroke="url(#rewind-stroke)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M28 34h9" stroke="#dbe4ff" stroke-width="2.6" stroke-linecap="round" opacity="0.78"/>
+  <path d="M28 40h5.5" stroke="#dbe4ff" stroke-width="2.6" stroke-linecap="round" opacity="0.48"/>
+</svg>

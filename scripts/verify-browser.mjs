@@ -527,6 +527,10 @@ async function openCurator(page, url) {
   // The fresh profile may show an unrelated sign-in/preview dialog over the
   // settings form. Dismiss it only if it is actually visible.
   await dismissModals(page)
+  // The rewind row is a subpath plugin: it must show its own name and
+  // introduction in the bundle row list, not fall back to its module id.
+  await page.getByText('Message retraction', { exact: true }).first().waitFor({ state: 'visible', timeout: 20_000 })
+  await page.getByText(/Retract a message you sent:/).first().waitFor({ state: 'visible', timeout: 20_000 })
   await traceUi(page, 'curator opened')
 }
 

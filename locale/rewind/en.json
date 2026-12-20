@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Message retraction",
+    "description": "Retract a message you sent: stops the running turn, opens a new conversation from before that message so it and later replies leave the model context, and puts its text, quotes and attachments back in the composer. The first message and subagent messages cannot be retracted; the source conversation is archived."
+  }
+}

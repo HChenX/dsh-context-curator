@@ -1967,3 +1967,115 @@ test('a stale recall marker the model copies forward never reaches the committed
   assert.equal(visible.includes(stale), false, 'the committed checkpoint must not carry the dangling marker')
   assert.match(visible, /short consolidated checkpoint/)
 })
+
+test('a large checkpoint allowance starts with reasoning headroom while the committed allowance stays fixed', async () => {
+  const config = resolveConfig({ memory: { enabled: false } })
+  const calls = []
+  const ctx = ctxWithScript(() => 'short checkpoint', calls, 1_000_000)
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'inspect src/a.js' }] }]
+  const result = await summarizeCurator(ctx, config, { messages }, {
+    session: new SummarySession([userEvent]),
+    options: {},
+  }, undefined, {
+    summaryTokens: 9_600,
+    memoryTokens: 0,
+    evidenceTokens: 0,
+    target: 120_000,
+  })
+  assert.equal(calls.length, 1, 'a checkpoint that fits the allowance must be generated in one request')
+  assert.equal(calls[0].maxTokens, 14_400, 'first request = 9_600-token content allowance + reasoning headroom')
+  assert.equal(result.maxTokens, 14_400)
+  assert.deepEqual(result.meta.generation, {
+    initialMaxTokens: 14_400,
+    finalMaxTokens: 14_400,
+    attempts: 1,
+  })
+  assert.equal(result.meta.budgets.summaryTokens, 9_600, 'committed content allowance is unchanged')
+  assert.match(
+    calls[0].messages.at(-1).content[0].text,
+    /Keep the complete checkpoint within about 9600 tokens/,
+  )
+})
+
+test('a large checkpoint truncated in its first attempt retries once at doubled headroom and records both attempts', async () => {
+  const config = resolveConfig({ memory: { enabled: false } })
+  const calls = []
+  let attempt = 0
+  const ctx = ctxWithScript(() => {
+    attempt += 1
+    if (attempt === 1) {
+      const error = new Error('summarization truncated at the token cap (incomplete checkpoint)')
+      error.code = 'MAX_TOKENS'
+      return error
+    }
+    return 'recovered checkpoint'
+  }, calls, 1_000_000)
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'inspect src/a.js' }] }]
+  const result = await summarizeCurator(ctx, config, { messages }, {
+    session: new SummarySession([userEvent]),
+    options: {},
+  }, undefined, {
+    summaryTokens: 9_600,
+    memoryTokens: 0,
+    evidenceTokens: 0,
+    target: 120_000,
+  })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].maxTokens, 14_400)
+  assert.equal(calls[1].maxTokens, 28_800, 'the existing single retry doubles the initial headroom cap')
+  assert.deepEqual(result.meta.generation, {
+    initialMaxTokens: 14_400,
+    finalMaxTokens: 28_800,
+    attempts: 2,
+  })
+  assert.equal(result.meta.budgets.summaryTokens, 9_600)
+})
+
+test('generation headroom never relaxes the committed summary budget', async () => {
+  const config = resolveConfig({ memory: { enabled: false } })
+  const calls = []
+  const ctx = ctxWithScript(() => 'x'.repeat(40_400), calls, 1_000_000)
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'inspect src/a.js' }] }]
+  await assert.rejects(summarizeCurator(ctx, config, { messages }, {
+    session: new SummarySession([userEvent]),
+    options: {},
+  }, undefined, {
+    summaryTokens: 9_600,
+    memoryTokens: 0,
+    evidenceTokens: 0,
+    target: 120_000,
+  }), error => error.code === 'SUMMARY_BUDGET_EXCEEDED')
+  assert.equal(calls.length, 1, 'an oversized committed summary fails closed after one generated answer')
+  assert.equal(calls[0].maxTokens, 14_400)
+})
+
+test('a retained-anchor middle checkpoint tells the model the instruction is live context, not replaced', async () => {
+  const config = resolveConfig({ memory: { enabled: false } })
+  const calls = []
+  const ctx = ctxWithScript(() => 'middle checkpoint', calls, 1_000_000)
+  const messages = [
+    {
+      role: 'user',
+      content: [{
+        type: 'text',
+        text: '[context-curator] The message below is the latest real user instruction. '
+          + 'It is retained verbatim in the live context outside this checkpoint.\n'
+          + '<retained-user-instruction seq="3">\nFix the bug without changing the API.\n</retained-user-instruction>',
+      }],
+    },
+    { role: 'assistant', content: [{ type: 'text', text: 'older middle work: inspected files and found the cause' }] },
+  ]
+  const result = await summarizeCurator(ctx, config, { messages, retainedAnchor: true }, {
+    session: new SummarySession([userEvent]),
+    options: {},
+  }, undefined, {
+    summaryTokens: 9_600,
+    memoryTokens: 0,
+    evidenceTokens: 0,
+    target: 120_000,
+  })
+  const prompt = calls[0].messages.at(-1).content[0].text
+  assert.match(prompt, /The <retained-user-instruction> message is a read-only copy of the latest real user instruction/)
+  assert.match(prompt, /must never be described as summarized, replaced or compacted away/)
+  assert.match(result.summary.map(block => block.text).join('\n'), /middle checkpoint/)
+})

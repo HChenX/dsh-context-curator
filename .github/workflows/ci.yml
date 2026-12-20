@@ -25,7 +25,7 @@ jobs:
       - name: Install the supported DSH release for contract tests
         shell: bash
         run: |
-          npm install -g @deepseek-ai/dsh@0.3.0-rc.2
+          npm install -g @deepseek-ai/dsh@0.3.0-rc.4
           echo "DSH_ROOT=$(npm root -g)/@deepseek-ai/dsh" >> "$GITHUB_ENV"
       - name: Run tests
         shell: bash
@@ -42,6 +42,12 @@ jobs:
       - name: Verify settings page in a real browser
         shell: bash
         run: npm run verify:browser
+      - name: Verify message retraction in a real browser
+        shell: bash
+        run: npm run verify:rewind
+      - name: Verify mid-turn and turn-end compaction with real DSH modules
+        shell: bash
+        run: npm run verify:compaction
       - uses: actions/upload-artifact@v4
         if: always()
         with:

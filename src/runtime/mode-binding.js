@@ -14,7 +14,7 @@
  * indefinitely.
  *
  * The structural contract below is intentionally narrower than "any preset
- * shaped object". It is the shipped DSH 0.3.0-rc.2 preset shape. A mismatch is
+ * shaped object". It is the shipped DSH 0.3.x preset shape. A mismatch is
  * an explicit compatibility error, not a reason to leave native compaction
  * running beside Curator.
  */
@@ -192,7 +192,7 @@ function rowSet(rows, found = new Set()) {
 function planCompactionGroup(group, topLevelIndex) {
   if (group.id !== 'compaction' || group.name !== 'cordis:group' || group.group !== true
     || Array.isArray(group.config) === false || group.isolate?.compaction !== true) {
-    throw incompatible('unsupported-compaction-group', 'the compaction group does not match the verified DSH 0.3.0-rc.2 shape')
+    throw incompatible('unsupported-compaction-group', 'the compaction group does not match the verified DSH 0.3.x shape')
   }
   if (group.disabled === true) {
     return { state: 'inactive', changed: false, reason: 'compaction-group-disabled' }

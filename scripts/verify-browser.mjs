@@ -655,6 +655,8 @@ async function collectFailureDiagnostics(error) {
 
 try {
   stage = 'install throwaway profile'
+  // Report the release that actually serves as the host, not a hardcoded pin.
+  const hostVersion = runDsh(['--version']).trim()
   runDsh(['--profile', profile, '--from-default-profile', 'web', '--dump-config'])
   runDsh(['plugin', '--profile', profile, 'add', `file:${path.resolve(tarball)}`])
   const manualLayer = path.join(dshHome, 'profiles', profile, 'cordis.patch.yml')
@@ -808,7 +810,7 @@ try {
 
   console.log(JSON.stringify({
     ok: true,
-    host: '@deepseek-ai/dsh@0.3.0-rc.2',
+    host: `@deepseek-ai/dsh@${hostVersion}`,
     dshHome: 'throwaway',
     profile: 'throwaway',
     browser: path.basename(browserPath),

@@ -518,6 +518,103 @@ test('E03: with enough prefix the retained tail starts exactly at the protected 
   assert.equal(range.shadowedTokens, 1_000)
 })
 
+test('E03: a small prefix falls back to an interior middle span after the protected message', () => {
+  // The first real user message is protected at index 1 (35 tokens before it
+  // is only the 35-token retained boundary). The 3_000 middle message after
+  // it is too small for the target tail, so the retention boundary is used:
+  // indices 2..4 total 46_000 tokens, while the newest 5_000 tokens stay.
+  const range = selectRange(rangeInput([9_000, 35, 3_000, 40_000, 3_000, 2_000], {
+    systemHeadSeq: 1,
+    protectedIndex: 1,
+    retainTokens: 2_000,
+    minShadowTokens: 5_000,
+    targetTokens: 20_000,
+    summaryTokenEstimate: 1_000,
+  }))
+  assert.ok(range !== null)
+  assert.equal(range.kind, 'interior')
+  assert.equal(range.startIdx, 2, 'the protected latest user message at index 1 stays verbatim')
+  assert.equal(range.endIdx, 4)
+  assert.equal(range.shadowedTokens, 46_000)
+  assert.equal(range.predictedAfterTokens, 12_035)
+})
+
+test('E03: an interior range prefers the target tail and keeps the newest work whole', () => {
+  const range = selectRange(rangeInput([10_000, 30, 40_000, 30_000, 20_000], {
+    systemHeadSeq: 1,
+    protectedIndex: 1,
+    retainTokens: 4_000,
+    minShadowTokens: 5_000,
+    targetTokens: 20_000,
+    summaryTokenEstimate: 500,
+  }))
+  assert.ok(range !== null)
+  assert.equal(range.kind, 'interior')
+  assert.equal(range.startIdx, 2)
+  assert.equal(range.endIdx, 3, 'the newest 20_000-token node stays outside the checkpoint')
+  assert.equal(range.shadowedTokens, 70_000)
+  assert.ok(!range.startIdx <= 1, 'a shadowed span never includes the protected message')
+})
+
+test('E03: an interior range starts after the protected message even when it is not the first node', () => {
+  const range = selectRange(rangeInput([10_000, 30, 35, 40_000, 10_000], {
+    systemHeadSeq: 1,
+    protectedIndex: 2,
+    retainTokens: 2_000,
+    minShadowTokens: 5_000,
+    targetTokens: 25_000,
+    summaryTokenEstimate: 500,
+  }))
+  assert.ok(range !== null)
+  assert.equal(range.kind, 'interior')
+  assert.equal(range.startIdx, 3)
+  assert.ok(range.endIdx >= range.startIdx)
+  assert.ok(range.startIdx > 2, 'the protected message cannot enter the shadowed span')
+})
+
+test('E03: an interior start skips boundaries that would split a tool pair or step', () => {
+  const range = selectRange(rangeInput([10_000, 30, 40_000, 30_000, 10_000], {
+    systemHeadSeq: 1,
+    protectedIndex: 1,
+    retainTokens: 2_000,
+    minShadowTokens: 5_000,
+    targetTokens: 25_000,
+    summaryTokenEstimate: 500,
+    isBalancedBefore: seq => seq !== 3,
+  }))
+  assert.ok(range !== null)
+  assert.equal(range.kind, 'interior')
+  assert.equal(range.startIdx, 3, 'the unbalanced target-tail start is skipped for the next balanced one')
+  assert.equal(range.endIdx, 3)
+  assert.equal(range.shadowedTokens, 30_000)
+})
+
+test('E03: only the protected message plus one huge newest tool result has no safe range', () => {
+  const range = selectRange(rangeInput([10_000, 35, 35, 30_000], {
+    systemHeadSeq: 1,
+    protectedIndex: 2,
+    retainTokens: 2_000,
+    minShadowTokens: 5_000,
+    targetTokens: 20_000,
+    summaryTokenEstimate: 500,
+  }))
+  assert.equal(range, null)
+})
+
+test('E03: without a protected real user message the existing prefix behavior is unchanged', () => {
+  const range = selectRange(rangeInput([10_000, 5_000, 20_000, 30_000], {
+    systemHeadSeq: 1,
+    protectedIndex: null,
+    retainTokens: 4_000,
+    minShadowTokens: 5_000,
+    targetTokens: 20_000,
+    summaryTokenEstimate: 500,
+  }))
+  assert.ok(range !== null)
+  assert.equal(range.kind, 'prefix')
+  assert.equal(range.startIdx, 1)
+})
+
 test('R1: tool-result protection stays inside the total retention budget instead of stacking another retain budget', () => {
   const tokens = Array.from({ length: 14 }, () => 10_000)
   const toolIndexes = new Set([0, 1, 2, 3, 13])

@@ -117,8 +117,15 @@ export function resolvePolicy(config, info, header) {
 }
 
 /**
- * Choose an oldest balanced span. The newest tool result is always kept whole;
- * older results are added only while their priced total fits the retain budget.
+ * Choose a balanced span to shadow. The prefix mode keeps the newest work
+ * (including the latest real user message) byte-for-byte and summarizes only
+ * older history. When that prefix is too small, the interior mode keeps the
+ * same protected message and recent tail in place and summarizes an older
+ * middle span after the protected message.
+ *
+ * The newest tool result is always kept whole; older results are added only
+ * while their priced total fits the retain budget. A protected latest real
+ * user message is never part of a shadowed span.
  */
 export function selectRange(input) {
   const { nodes, surface, systemHeadSeq, isBalancedBefore, retainTokens, minShadowTokens } = input
@@ -134,7 +141,7 @@ export function selectRange(input) {
   }
   const totalTokens = price(0, nodes.length)
 
-  const keepBoundary = (minimumTailTokens) => {
+  const keepBoundary = (minimumTailTokens, clampToProtected = true) => {
     let accumulated = 0
     let boundary = nodes.length
     for (let index = nodes.length - 1; index >= 0; index -= 1) {
@@ -163,7 +170,7 @@ export function selectRange(input) {
       }
     }
 
-    if (input.protectedIndex !== null && input.protectedIndex !== undefined) {
+    if (clampToProtected && input.protectedIndex !== null && input.protectedIndex !== undefined) {
       const candidate = input.protectedIndex
       if (Number.isInteger(candidate) && candidate >= firstIdx) {
         // The latest real user instruction is a hard constraint: the retained
@@ -199,13 +206,48 @@ export function selectRange(input) {
     keepFrom = baseBoundary
     shadowed = price(firstIdx, keepFrom)
   }
-  if (keepFrom <= firstIdx || shadowed < minShadowTokens) return null
-  return Object.freeze({
-    startIdx: firstIdx,
-    endIdx: keepFrom - 1,
-    shadowedTokens: shadowed,
-    predictedAfterTokens: totalTokens - shadowed + estimate,
-  })
+  if (!(keepFrom <= firstIdx || shadowed < minShadowTokens)) {
+    return Object.freeze({
+      kind: 'prefix',
+      startIdx: firstIdx,
+      endIdx: keepFrom - 1,
+      shadowedTokens: shadowed,
+      predictedAfterTokens: totalTokens - shadowed + estimate,
+    })
+  }
+
+  // A prefix smaller than minShadowTokens used to make every pressure step
+  // defer until the context grew to the hard admission limit (or a new user
+  // message moved the protected point). Keep the protected message verbatim
+  // and summarize only the older work that follows it. The retained tail uses
+  // the same rules as the prefix mode; only the protected clamp is absent,
+  // because the start below is strictly after the protected index.
+  const protectedIndex = input.protectedIndex
+  if (!Number.isInteger(protectedIndex) || protectedIndex < firstIdx) return null
+  const targetTail = desiredRetain > 0 ? keepBoundary(desiredRetain, false) : null
+  const baseTail = keepBoundary(retainTokens, false)
+  const candidates = []
+  if (targetTail !== null) candidates.push(targetTail)
+  if (baseTail !== targetTail) candidates.push(baseTail)
+  for (const boundary of candidates) {
+    if (boundary <= protectedIndex + 1) continue
+    // The earliest balanced start maximizes the shadowed span. Later starts
+    // only remove more tokens from it, so the first balanced start that misses
+    // the minimum proves this boundary cannot satisfy it.
+    for (let start = Math.max(protectedIndex + 1, firstIdx); start < boundary; start += 1) {
+      if (!isBalancedBefore(surface[start])) continue
+      const middle = price(start, boundary)
+      if (middle < minShadowTokens) break
+      return Object.freeze({
+        kind: 'interior',
+        startIdx: start,
+        endIdx: boundary - 1,
+        shadowedTokens: middle,
+        predictedAfterTokens: totalTokens - middle + estimate,
+      })
+    }
+  }
+  return null
 }
 
 export function clearIsWorthIt(tokensRemoved, minClearTokens) {

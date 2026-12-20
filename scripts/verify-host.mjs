@@ -137,6 +137,8 @@ function setBundleSelected(selected) {
 }
 
 try {
+  // Report the release that actually serves as the host, not a hardcoded pin.
+  const hostVersion = runDsh(['--version']).trim()
   runDsh(['--profile', profile, '--from-default-profile', 'web', '--dump-config'])
   const patchFile = path.join(profileDir(), 'cordis.patch.yml')
   const manualBefore = readFileSync(patchFile, 'utf8')
@@ -284,7 +286,7 @@ try {
 
   console.log(JSON.stringify({
     ok: true,
-    host: '@deepseek-ai/dsh@0.3.0-rc.2',
+    host: `@deepseek-ai/dsh@${hostVersion}`,
     dshHome: 'throwaway',
     profile: 'throwaway',
     modelRequests: 0,

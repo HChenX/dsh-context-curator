@@ -469,6 +469,28 @@ export class CuratorEngine extends CompactionEngine {
       }
       return next()
     })
+    // A turn that finished above the proactive trigger is compacted while its
+    // turn is still open (after the last step/end, before turn/end). The user
+    // is reading the finished answer while this runs, so the next message does
+    // not have to wait for the summary at its first pre-step. This is optional
+    // housekeeping: a failure here must never turn a completed turn into an
+    // error; the normal pre-step path remains the authority on admission.
+    ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
+      if (!this.ownsAgent(agent)) return
+      if (signal?.aborted) return
+      try {
+        await this.compactIfNeeded(agent, 'pressure', signal, {
+          pendingTokens: 0,
+          origin: 'turn-end',
+        })
+      } catch (error) {
+        this.log('turn-end-compaction-deferred', {
+          error: error instanceof Error ? error.message : String(error),
+          errorCode: error?.code,
+          aborted: signal?.aborted === true,
+        })
+      }
+    })
     ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
       if (!this.ownsAgent(agent)) return next()
       if (failure?.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next()
@@ -1183,7 +1205,7 @@ export class CuratorEngine extends CompactionEngine {
    * still must produce a smaller, stable replacement.
    */
   async pressure(agent, header, signal, options = {}) {
-    const { ignoreTrigger = false, recordBackoff = false, pendingTokens = 0 } = options
+    const { ignoreTrigger = false, recordBackoff = false, pendingTokens = 0, origin = undefined } = options
     const session = agent.session
     if (header === undefined) return null
     await this.prepareForCompaction(session)
@@ -1265,6 +1287,9 @@ export class CuratorEngine extends CompactionEngine {
         signal?.throwIfAborted()
         const before = measurement.totalTokens
         let range
+        const protectedSeq = protectedIndex(session) === null
+          ? undefined
+          : session.surface.nodes[protectedIndex(session)]
         try {
           range = selectRange({
             nodes: measurement.nodes,
@@ -1292,11 +1317,13 @@ export class CuratorEngine extends CompactionEngine {
           throw error
         }
         if (range === null) {
-          // A provider-confirmed overflow may still be repairable after a
-          // checkpoint already committed in this run: when no balanced span
-          // remains, try emergency reduction on every round, not only before
-          // the first checkpoint.
-          if (ignoreTrigger) {
+          // A context above the hard admission envelope must not be sent as
+          // is. When no balanced span remains, try emergency reduction on
+          // every round, whether the pressure is proactive or a
+          // provider-confirmed overflow, and also after a checkpoint already
+          // committed in this run.
+          const overAdmission = measurement.totalTokens > policy.admission
+          if (overAdmission || ignoreTrigger) {
             const reduction = reduceOversizedResults(this.ctx, session, measurement.nodes)
             if (reduction !== null) {
               try {
@@ -1377,6 +1404,13 @@ export class CuratorEngine extends CompactionEngine {
           flush: this.committedFlush(session),
           flushStart: () => this.flushSession(session),
           transactionConfig: config,
+          // An interior checkpoint replaces an older middle span after the
+          // latest real user message, so that message stays live outside the
+          // checkpoint. Give the summarizer its text as read-only context;
+          // the anchor is never part of the shadowed seqs or provenance.
+          ...(range.kind === 'interior' && protectedSeq !== undefined
+            ? { anchorSeqs: [protectedSeq] }
+            : {}),
           extras: config.clear.enabled
             ? current => {
               const shadowed = new Set(session.surface.nodes.slice(range.startIdx, range.endIdx + 1))
@@ -1397,6 +1431,7 @@ export class CuratorEngine extends CompactionEngine {
         measurement = effective()
         this.log('checkpoint', {
           trigger: ignoreTrigger ? 'recovery' : 'pressure',
+          origin: origin ?? (ignoreTrigger ? 'recovery' : 'pressure'),
           compactionId: last.compactionId,
           provider: target.provider,
           model: target.model,
@@ -1450,7 +1485,47 @@ export class CuratorEngine extends CompactionEngine {
           break
         }
       }
-      const final = effective()
+      let final = effective()
+      if (final.totalTokens > policy.admission) {
+        // The last round may have reduced content without reaching admission,
+        // or ended after MAX_PRESSURE_ROUNDS. Only then spend the last resort
+        // on oversized tool results; the raw events stay in the log.
+        const reduction = reduceOversizedResults(this.ctx, session, final.nodes)
+        if (reduction !== null) {
+          try {
+            await this.committedFlush(session)()
+          } catch (error) {
+            this.log('emergency-reduction-failed', {
+              transactionId: reduction.transactionId,
+              replaced: reduction.replaced,
+              total: final.totalTokens,
+              admission: policy.admission,
+              error: error instanceof Error ? error.message : String(error),
+              errorCode: error?.code,
+            })
+            throw error
+          }
+          final = effective()
+          this.log('emergency-reduction', {
+            transactionId: reduction.transactionId,
+            replaced: reduction.replaced,
+            savedTokens: reduction.savedTokens,
+            total: final.totalTokens,
+            admission: policy.admission,
+          })
+          if (final.totalTokens <= policy.admission) {
+            this.publishHealth(session, {
+              phase: 'idle',
+              totalTokens: final.totalTokens,
+              lastEmergencyReduction: reduction,
+              lastFailure: null,
+              retryAt: undefined,
+              degradedReason: undefined,
+            })
+            return last ?? { emergencyReduction: reduction }
+          }
+        }
+      }
       if (final.totalTokens > policy.admission) {
         const error = new Error(
           `context is still at ${final.totalTokens} tokens, above the admission limit ${policy.admission}; `
@@ -1521,11 +1596,13 @@ export class CuratorEngine extends CompactionEngine {
           return this.pressure(agent, session.requestHeader(), signal, {
             ignoreTrigger: true,
             pendingTokens: options.pendingTokens ?? 0,
+            ...(options.origin === undefined ? {} : { origin: options.origin }),
           })
         }
         return this.pressure(agent, session.requestHeader(), signal, {
           recordBackoff: true,
           pendingTokens: options.pendingTokens ?? 0,
+          ...(options.origin === undefined ? {} : { origin: options.origin }),
         })
       })
     } catch (error) {

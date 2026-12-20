@@ -55,6 +55,25 @@ function finalSummaryFloor(outputCeiling) {
 }
 
 /**
+ * Model request cap for a checkpoint whose committed content allowance is
+ * `contentCap`. Providers count hidden reasoning tokens against maxTokens, so
+ * starting at the content allowance itself makes a checkpoint that fills most
+ * of its budget truncate once and then regenerate from scratch at double the
+ * cap. Reserve headroom for that reasoning while keeping the committed content
+ * allowance (and the resulting budget check) unchanged.
+ */
+function generationCapFor(contentCap, available) {
+  const content = Number.isFinite(contentCap) && contentCap > 0 ? Math.floor(contentCap) : 1
+  const room = Number.isFinite(available) && available > 0 ? Math.floor(available) : 0
+  // Small-window allocations are deliberately tight: every extra token there
+  // changes the compact-structure and manifest decisions, so leave those
+  // byte-for-byte on their existing caps. Headroom only applies to a
+  // checkpoint allowance large enough to be filled by narrative + reasoning.
+  const headroom = content >= 4096 ? Math.max(1024, Math.ceil(content * 0.5)) : 0
+  return Math.max(1, Math.min(room, MAX_SUMMARY_TOKENS, content + headroom))
+}
+
+/**
  * Output room the manifest reserve must leave for the checkpoint text itself.
  *
  * `outputCeiling` is the whole output allocation of one checkpoint, shared by
@@ -332,6 +351,12 @@ export function renderInstruction(options) {
   const outputLimit = Number.isFinite(options.outputLimit)
     ? Math.max(16, Math.floor(options.outputLimit))
     : null
+  // Tiny-window checkpoints use the compact structure and an explicit
+  // outputLimit; adding this sentence there would only consume their scarce
+  // input budget. Large allowances get the committed-budget reminder.
+  const allowance = !compact && Number.isFinite(options.allowanceTokens) && options.allowanceTokens >= 4096
+    ? Math.floor(options.allowanceTokens)
+    : null
   const sections = [
     '## Primary Request and Intent',
     '- [user goals evidenced in the supplied history; quote exact wording where it matters]',
@@ -387,6 +412,14 @@ export function renderInstruction(options) {
       'Never copy or restate a prior snapshot metadata line ("Snapshot metadata:" or "快照元数据："); the curator stamps exactly one authoritative timestamp line, so repeating an older one would leave two conflicting times.',
     )
   }
+  if (options.retainedAnchor === true) {
+    rules.push(
+      'The <retained-user-instruction> message is a read-only copy of the latest real user instruction, '
+      + 'retained verbatim in the live context outside this checkpoint. The transcript after it is the older '
+      + 'middle span you are summarizing. Use the instruction only to interpret that span; it is not part of '
+      + 'the replaced range and must never be described as summarized, replaced or compacted away.',
+    )
+  }
 
   // Only the stable coverage boundary enters the prompt. Generated time is
   // deliberately injected afterward: including wall-clock time here changes
@@ -413,6 +446,9 @@ export function renderInstruction(options) {
         : ` This request allows at most ${outputLimit} output tokens, so every line must be short.`)
     : 'Output EXACTLY this Markdown structure, in order, with terse bullets (not paragraphs). '
       + 'Write "(none)" for an empty section; never omit a section.'
+      + (allowance === null
+        ? ''
+        : ` Keep the complete checkpoint within about ${allowance} tokens; that is its committed allowance, so an overlong draft would be rejected.`)
 
   return `You are the compaction engine for a long-running coding session. Condense the conversation ABOVE into one durable checkpoint so another model can resume without losing essential context.
 
@@ -1468,7 +1504,14 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
   if (ledgerText.length > 0) {
     evidence = [evidence, ledgerText].filter(part => part.length > 0).join('\n\n')
   }
-  const instruction = renderInstruction({ evidence, language, hasPrior, snapshot })
+  const instruction = renderInstruction({
+    evidence,
+    language,
+    hasPrior,
+    snapshot,
+    allowanceTokens: cap,
+    ...(input.retainedAnchor === true ? { retainedAnchor: true } : {}),
+  })
   const messages = [
     ...input.messages,
     deepFreeze({ role: 'user', content: [{ type: 'text', text: instruction }] }),
@@ -1486,12 +1529,19 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
 
   const capacity = await summaryCapacityInfo(ctx, cap, target, messages, input.tools, signal)
   const capacityCap = Math.max(0, capacity.available)
-  const firstCap = Math.max(1, Math.min(cap, Math.max(1, capacityCap)))
+  // The committed content allowance stays `cap`; the generation cap adds
+  // reasoning headroom so a checkpoint that fits the allowance does not get
+  // truncated by hidden reasoning tokens and regenerated from scratch.
+  const firstCap = generationCapFor(cap, capacityCap)
+  const generation = { initialMaxTokens: null, finalMaxTokens: null, attempts: 0 }
   // `finalCheckpoint` marks the call whose text is committed as the checkpoint.
   // Staged chunk/merge notes must stay free of curator status lines: they are
   // small, cached, and re-read by later prompts, so a status line in each note
   // would spend their output budget and offer the model an older time to copy.
   const attempt = async (maxTokens, requestMessages = messages, finalCheckpoint = false) => {
+    generation.attempts += 1
+    if (generation.initialMaxTokens === null) generation.initialMaxTokens = maxTokens
+    generation.finalMaxTokens = maxTokens
     const sourceSeqs = requestMessages.map(message => sourceSeqByMessage.get(message))
     const options = {
       provider: target.provider,
@@ -1609,6 +1659,24 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       (sum, message) => sum + estimateMessageTokens(ctx, message),
       0,
     ) + toolsCost
+    // Headroom only when the allowance is large enough (generationCapFor
+    // decides). Small-window caps keep their exact pre-existing ceilings so
+    // the compact structure, manifest reserve and tight-budget convergence
+    // tests stay unchanged.
+    const noteCapsFor = (requestMessages, contentAllowance, fallbackCeiling) => {
+      if (contentAllowance < 4096) {
+        // No reasoning headroom below the threshold: keep the historical
+        // initial/retry pair byte-for-byte, including the tight-window cases
+        // whose room is smaller than the configured allowance.
+        return { initial: contentAllowance, ceiling: fallbackCeiling }
+      }
+      const room = Math.max(1, window - estimateMessages(requestMessages) - 256)
+      const initial = generationCapFor(contentAllowance, room)
+      const ceiling = initial > contentAllowance
+        ? Math.min(room, MAX_SUMMARY_TOKENS, Math.max(initial, contentAllowance * 2))
+        : Math.min(room, MAX_SUMMARY_TOKENS, fallbackCeiling)
+      return { initial, ceiling }
+    }
     const units = messageUnits(input.messages)
     const messageSeq = sourceSeqByMessage
     const allSourceSeqs = Array.isArray(input.messageSeqs)
@@ -1867,7 +1935,8 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
         ...batches[index].messages,
         chunkPrompt(index + 1, batches.length),
       ]
-      const partial = await requestWithRetry(chunkInitial, outputCeiling, chunkMessages)
+      const chunkCaps = noteCapsFor(chunkMessages, chunkInitial, outputCeiling)
+      const partial = await requestWithRetry(chunkCaps.initial, chunkCaps.ceiling, chunkMessages)
       notes.push(escapeCheckpointTags(noteText(partial)))
       noteSources.push([...batches[index].sourceSeqs])
       consumed = index + 1
@@ -1978,11 +2047,10 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
             mergedSources.push(partSources)
             continue
           }
-          const partial = await requestWithRetry(
-            Math.min(chunkInitial, outputCeiling),
-            outputCeiling,
-            [...leader, notesMessage(partNotes), mergePrompt],
-          )
+          const mergeMessages = [...leader, notesMessage(partNotes), mergePrompt]
+          const mergeAllowance = Math.min(chunkInitial, outputCeiling)
+          const mergeCaps = noteCapsFor(mergeMessages, mergeAllowance, outputCeiling)
+          const partial = await requestWithRetry(mergeCaps.initial, mergeCaps.ceiling, mergeMessages)
           merged.push(preserveRecallMarkers(escapeCheckpointTags(noteText(partial)), partNotes))
           mergedSources.push(partSources)
         }
@@ -2133,16 +2201,24 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       { role: 'user', content: [{ type: 'text', text: instructionText }] },
     ]
     const finalInstructionFor = cap => (cap < MIN_STRUCTURED_FINAL_TOKENS
-      ? renderInstruction({ evidence, language, hasPrior, snapshot, compact: true, outputLimit: cap })
+      ? renderInstruction({
+        evidence,
+        language,
+        hasPrior,
+        snapshot,
+        compact: true,
+        outputLimit: cap,
+        ...(input.retainedAnchor === true ? { retainedAnchor: true } : {}),
+      })
       : instruction)
+    const finalCapsFor = cap => {
+      const requestMessages = finalMessagesFor(finalInstructionFor(cap))
+      return { ...noteCapsFor(requestMessages, cap, cap), messages: requestMessages }
+    }
     let finalResult
     try {
-      finalResult = await requestWithRetry(
-        finalCap,
-        finalCap,
-        finalMessagesFor(finalInstructionFor(finalCap)),
-        true,
-      )
+      const finalTry = finalCapsFor(finalCap)
+      finalResult = await requestWithRetry(finalTry.initial, finalTry.ceiling, finalTry.messages, true)
     } catch (error) {
       if (error?.code !== 'MAX_TOKENS') throw error
       // The model could not finish within the reserved room. Free the manifest
@@ -2168,12 +2244,8 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
       manifestDegraded = 'output-allocation'
       manifestBudgetTokens = retryManifest.pages[0].tokens
       finalCap = Math.max(1, outputCeiling - (retryManifest.pages[0].tokens + MANIFEST_RESERVE_MARGIN_TOKENS))
-      finalResult = await requestWithRetry(
-        finalCap,
-        finalCap,
-        finalMessagesFor(finalInstructionFor(finalCap)),
-        true,
-      )
+      const finalRetry = finalCapsFor(finalCap)
+      finalResult = await requestWithRetry(finalRetry.initial, finalRetry.ceiling, finalRetry.messages, true)
     }
     // Never let a throwing or non-finite meter turn a budget/manifest check
     // into a no-op: estimateMessageTokens falls back to a conservative count.
@@ -2472,6 +2544,14 @@ export async function summarizeCurator(ctx, config, input, agent, signal, budget
         memoryTokens: budgets?.memoryTokens ?? null,
         evidenceTokens: budgets?.evidenceTokens ?? null,
         instructionTokens: instructionBudget,
+      },
+      // Request-cap diagnostics only: the committed content allowance above
+      // stays summaryTokens. An initial cap above it is deliberate reasoning
+      // headroom, not a larger checkpoint.
+      generation: {
+        initialMaxTokens: generation.initialMaxTokens,
+        finalMaxTokens: generation.finalMaxTokens,
+        attempts: generation.attempts,
       },
     },
   }

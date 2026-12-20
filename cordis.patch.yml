@@ -16,3 +16,8 @@
     - id: curator-runtime
       name: '@hchenx/dsh-context-curator'
       config: {}
+    # Message retraction is an independent feature: its own row, module and
+    # lifecycle. It shares nothing with the compaction runtime above.
+    - id: curator-rewind
+      name: '@hchenx/dsh-context-curator/rewind'
+      config: {}

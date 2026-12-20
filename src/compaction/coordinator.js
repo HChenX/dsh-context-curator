@@ -492,7 +492,37 @@ function selectedToolCallIds(session, seqs) {
   return ids
 }
 
-function buildInput(session, shadowedSeqs) {
+function anchorMessage(entry, seq) {
+  const content = Array.isArray(entry?.message?.content) ? entry.message.content : []
+  const parts = []
+  for (const block of content) {
+    if (block?.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text)
+    } else if (block?.type === 'image') {
+      parts.push('[image attachment retained verbatim outside this checkpoint]')
+    } else if (block?.type === 'file') {
+      parts.push(`[file attachment ${String(block.attachment?.name ?? '')} retained verbatim outside this checkpoint]`)
+    } else if (block?.type !== undefined) {
+      parts.push(`[${String(block.type)} content retained outside this checkpoint]`)
+    }
+  }
+  if (parts.length === 0) return null
+  // The protected live instruction is read-only context for a middle-span
+  // checkpoint. Render it as text so no image-offload retry can mutate the
+  // original user message just because the summarizer saw it.
+  return Object.freeze({
+    role: 'user',
+    content: [{
+      type: 'text',
+      text: '[context-curator] The message below is the latest real user instruction. It is retained '
+        + 'verbatim in the live context outside this checkpoint and is provided only as context for the '
+        + 'older middle span that follows. Do not summarize, replace or claim it was compacted.\n\n'
+        + `<retained-user-instruction seq="${String(seq)}">\n${parts.join('\n')}\n</retained-user-instruction>`,
+    }],
+  })
+}
+
+function buildInput(session, shadowedSeqs, anchorSeqs = []) {
   const header = session.requestHeader()
   const head = systemHead(session)
   const system = head === undefined ? null : session.deriveEventMessage(head)
@@ -504,6 +534,18 @@ function buildInput(session, shadowedSeqs) {
   const regionEntries = shadowedSeqs
     .map(seq => ({ seq, message: session.deriveEventMessage(eventAt(session, seq)) }))
     .filter(entry => entry.message !== null && entry.message !== undefined)
+  const shadowed = new Set(shadowedSeqs.map(Number))
+  const anchorEntries = []
+  for (const rawSeq of anchorSeqs ?? []) {
+    const seq = Number(rawSeq)
+    if (!Number.isSafeInteger(seq) || shadowed.has(seq)) continue
+    if (anchorEntries.some(entry => Number(entry.seq) === seq)) continue
+    const event = eventAt(session, seq)
+    if (event?.type !== 'user/message' || event.data?.source?.kind !== 'user') continue
+    const message = anchorMessage({ message: session.deriveEventMessage(event) }, seq)
+    if (message === null) continue
+    anchorEntries.push({ seq, message })
+  }
   let ptcEvidence = ''
   try {
     const callIds = selectedToolCallIds(session, shadowedSeqs)
@@ -519,10 +561,22 @@ function buildInput(session, shadowedSeqs) {
   }
   return {
     ...(header?.tools === undefined ? {} : { tools: header.tools }),
-    messages: [...systemMessages, ...regionEntries.map(entry => entry.message)],
-    messageSeqs: [...systemSeqs, ...regionEntries.map(entry => entry.seq)],
+    messages: [
+      ...systemMessages,
+      ...anchorEntries.map(entry => entry.message),
+      ...regionEntries.map(entry => entry.message),
+    ],
+    // The anchor is carried by the same message/seq alignment as the
+    // transcript so image/evidence handling stays consistent, but it is not a
+    // shadowed source: provenance and replacement still use shadowedSeqs.
+    messageSeqs: [
+      ...systemSeqs,
+      ...anchorEntries.map(entry => Number(entry.seq)),
+      ...regionEntries.map(entry => entry.seq),
+    ],
     playbackSeqs: [...(head === undefined ? [] : [Number(head.seq)]), ...shadowedSeqs],
     ...(ptcEvidence.length === 0 ? {} : { ptcEvidence }),
+    ...(anchorEntries.length === 0 ? {} : { retainedAnchor: true }),
   }
 }
 
@@ -1471,6 +1525,7 @@ export async function compactRangeDurable(options) {
     ctx, session, agent, start, end, summarize, signal, extras, header,
     owner = 'current-turn', sourceCommandId, flush, flushStart, transactionConfig,
     flushTimeoutMs = DEFAULT_FLUSH_TIMEOUT_MS,
+    anchorSeqs = [],
   } = options
   const store = transactionStoreOf(options)
   if (transactionConfig !== undefined
@@ -1560,7 +1615,9 @@ export async function compactRangeDurable(options) {
         summaryStartedAt: new Date().toISOString(),
       })
     }
-    summaryResult = await summarize(buildInput(session, selection.shadowedSeqs), agent, signal)
+    summaryResult = await summarize(
+      buildInput(session, selection.shadowedSeqs, anchorSeqs), agent, signal,
+    )
     signal?.throwIfAborted()
     validateSummaryResult(summaryResult, message => new Error(message))
     if (messageCount(summaryResult) === 0) throw new Error('summarization produced no summary blocks')

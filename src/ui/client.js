@@ -148,6 +148,18 @@ window.__ModuleLoader__.load({
       'warning.triggerAboveAdmission': 'Trigger {trigger}% leaves no room after the output reservation and the 5% safety margin.',
       'warning.factorBudget': 'These factor shares do not produce a feasible budget for the Host.',
       'exportFailed': 'Could not export settings: {reason}',
+      'rewind.action': 'Retract',
+      'rewind.busy': 'Retracting…',
+      'rewind.errorGeneric': 'Could not retract this message.',
+      'rewind.errorTimeout': 'The running task did not stop in time. Nothing was retracted.',
+      'rewind.errorBusy': 'A retraction is already running for this conversation.',
+      'rewind.errorFirst': 'The first message cannot be retracted.',
+      'rewind.errorMissing': 'This message can no longer be retracted.',
+      'rewind.errorSubagent': 'Messages in a subagent session cannot be retracted.',
+      'rewind.errorUnsupported': 'This host does not support retracting messages.',
+      'rewind.errorNavigate': 'The message was retracted, but the new conversation could not be opened.',
+      'rewind.restoreFailed': 'The message was retracted, but its text could not be restored to the input box.',
+      'rewind.attachmentsFailed': 'The message was retracted, but some attachments could not be restored. Add them again.',
     }
 
     const ZH = {
@@ -208,6 +220,18 @@ window.__ModuleLoader__.load({
       'warning.factorBudget': '这组比例在 Host 侧无法得到可行的预算。',
       'exportFailed': '导出设置失败：{reason}',
       'importPoliciesError': '导入失败："modelPolicies" 必须是有效的路由策略数组，比例因子必须完整成组且预算关系一致。',
+      'rewind.action': '撤回',
+      'rewind.busy': '撤回中…',
+      'rewind.errorGeneric': '无法撤回这条消息。',
+      'rewind.errorTimeout': '正在运行的任务未能在限定时间内停止，本次未撤回。',
+      'rewind.errorBusy': '这个会话已有一个撤回操作正在进行。',
+      'rewind.errorFirst': '第一条消息无法撤回。',
+      'rewind.errorMissing': '这条消息已无法撤回。',
+      'rewind.errorSubagent': '子智能体会话中的消息不能撤回。',
+      'rewind.errorUnsupported': '当前宿主不支持撤回消息。',
+      'rewind.errorNavigate': '消息已撤回，但无法打开新会话。',
+      'rewind.restoreFailed': '消息已撤回，但原文未能恢复到输入框。',
+      'rewind.attachmentsFailed': '消息已撤回，但部分附件未能恢复，请重新添加。',
     }
 
     // The Host decides a factor combination on concrete token budgets, not on
@@ -1138,9 +1162,445 @@ window.__ModuleLoader__.load({
           section.rows)))
     }
 
+    // ---------------------------------------------------------------------
+    // Message retraction (rewind): an independent browser feature.
+    //
+    // Nothing in this block reads compaction state, settings or events. A
+    // retraction asks the Host to fork a `rewind` child without the clicked
+    // user message, switches to that child and puts the message's text,
+    // reference chips, quotes and attachments back into its composer.
+    // ---------------------------------------------------------------------
+
+    const REWIND_COMMAND = 'curator-rewind'
+    const REWIND_RESULT_PREFIX = 'curator-rewind:'
+
+    /**
+     * Markdown blockquote projection, byte-for-byte the shared composer
+     * formatter (`formatQuoteText` in ui-primitives). Kept local so the client
+     * bundle needs no extra runtime import for one map/join.
+     * @param text - excerpt text without quote markers.
+     * @returns one `> `-prefixed line per normalized line.
+     */
+    function formatRewindQuoteText(text) {
+      return text.replace(/\r\n?/gu, '\n').split('\n').map(line => `> ${line}`).join('\n')
+    }
+
+    /**
+     * Inverse of the blockquote projection: remove the first marker per line.
+     * @param text - consecutive blockquote lines.
+     * @returns excerpt text.
+     */
+    function rewindQuoteTextOf(text) {
+      return text.replace(/^ {0,3}>[ \t]?/gmu, '')
+    }
+
+    /**
+     * Decode canonical base64 into bytes. Works in the page and in Node tests.
+     * @param base64 - canonical base64 text.
+     * @returns the decoded bytes.
+     */
+    function decodeRewindBase64(base64) {
+      if (typeof base64 !== 'string' || base64.length === 0) return new Uint8Array(0)
+      const binary = atob(base64)
+      const bytes = new Uint8Array(binary.length)
+      for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+      return bytes
+    }
+
+    /**
+     * Pick the file name of a restored image: its stored display name when it
+     * has one, otherwise a name derived from the media type.
+     * @param attachment - durable image reference.
+     * @returns a non-empty display name.
+     */
+    function rewindImageName(attachment) {
+      if (typeof attachment?.name === 'string' && attachment.name.trim() !== '') return attachment.name
+      const subtype = typeof attachment?.mediaType === 'string' ? attachment.mediaType.split('/')[1] : undefined
+      return `image.${subtype === undefined || subtype === '' ? 'png' : subtype}`
+    }
+
+    /**
+     * Rebuild a composer DraftSnapshot from a sent user message's text.
+     *
+     * Recognized atoms:
+     * - blockquotes in the exact `> ` form the composer sends (quote blocks);
+     * - canonical `@[label](dsh-session:…)` and `@[label](dsh-plugin:…)`
+     *   mentions (session and plugin reference chips);
+     * - absolute `@path` / `@"quoted path"` mentions, including the open
+     *   quoted directory form `@"path/` (file and folder reference chips).
+     *
+     * Atoms inside a blockquote stay quote content. Relative `@word` text is
+     * left alone: the reference picker only inserts absolute paths, so a bare
+     * at-sign word typed by the user must not turn into a file chip.
+     *
+     * @param sourceText - the text parts of a durable user message.
+     * @returns `{ text, references, quotes? }` suitable for `setDraft`.
+     */
+    function rewindDraftFromText(sourceText) {
+      const text = String(sourceText ?? '').replace(/\r\n?/gu, '\n')
+      const quotes = []
+      const quoteRanges = []
+      for (const match of text.matchAll(/^ {0,3}>[^\n]*(?:\n {0,3}>[^\n]*)*/gmu)) {
+        const raw = match[0]
+        if (rewindQuoteTextOf(raw).trim() === '') continue
+        // Only the canonical `> ` projection is a quote atom. Markdown typed
+        // by hand as `>foo` stays ordinary text because it would not survive
+        // the draft validator's exact-spelling check.
+        if (!raw.split('\n').every(line => line.startsWith('> '))) continue
+        const excerpt = rewindQuoteTextOf(raw)
+        if (formatRewindQuoteText(excerpt) !== raw) continue
+        quotes.push({ offset: match.index, length: raw.length, text: excerpt })
+        quoteRanges.push({ offset: match.index, end: match.index + raw.length })
+      }
+      const overlapsQuote = (offset, end) => quoteRanges.some(range => offset < range.end && end > range.offset)
+      const spans = []
+      const addSpan = (span) => {
+        if (span.length <= 0) return
+        if (overlapsQuote(span.offset, span.offset + span.length)) return
+        if (spans.some(other => span.offset < other.offset + other.length && span.offset + span.length > other.offset)) return
+        spans.push(span)
+      }
+      // Canonical mentions first: labels may contain spaces, so the path
+      // grammar below must not shadow them.
+      for (const match of text.matchAll(/@\[((?:\\.|[^\\\]\n])*)\]\((dsh-session:[^)\s]+)\)/gu)) {
+        addSpan({
+          offset: match.index, length: match[0].length,
+          source: 'reference', ref: match[0], label: match[1].replace(/\\(.)/gu, '$1'), appearance: 'session', clipboardText: match[0],
+        })
+      }
+      for (const match of text.matchAll(/@\[((?:\\.|[^\\\]\n])*)\]\((dsh-plugin:[^\s)]+)\)/gu)) {
+        const packageName = match[2].slice('dsh-plugin:'.length)
+        if (!/^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/u.test(packageName)) continue
+        addSpan({
+          offset: match.index, length: match[0].length,
+          source: 'plugin', ref: match[0], label: match[1].replace(/\\(.)/gu, '$1'), clipboardText: match[0],
+        })
+      }
+      // `formatFileMention` shapes: `@path`, `@"path with spaces"` and, for a
+      // quoted directory, `@"path with spaces/` without a closing quote.
+      for (const match of text.matchAll(/(?<!\S)(@(?:"[^"\n]+"|"[^"\n]+\/(?=\s|$)|[^\s]+))/gu)) {
+        let raw = match[1]
+        const quotedFile = /^@".*"$/u.test(raw)
+        const quotedDirectory = raw.startsWith('@"') && !quotedFile && raw.endsWith('/')
+        if (!quotedFile && !quotedDirectory) raw = raw.replace(/[.,;:!?，。；：！？]+$/u, '')
+        if (raw.length <= 1) continue
+        const path = quotedFile ? raw.slice(2, -1) : quotedDirectory ? raw.slice(2) : raw.slice(1)
+        if (!/^(?:[A-Za-z]:[\\/]|\\\\|\/)/u.test(path)) continue
+        const folder = path.endsWith('/')
+        const label = path.split(/[\\/]/u).filter(Boolean).at(-1) ?? path
+        addSpan({
+          offset: match.index, length: raw.length,
+          source: 'reference', ref: raw, label: folder ? `${label}/` : label,
+          appearance: folder ? 'folder' : 'file', clipboardText: raw,
+        })
+      }
+      spans.sort((left, right) => left.offset - right.offset)
+      const references = spans.map(({ offset, length, source, ref, label, appearance, clipboardText }) => ({
+        source, ref, offset, length, label, clipboardText,
+        ...(appearance === undefined ? {} : { appearance }),
+      }))
+      quotes.sort((left, right) => left.offset - right.offset)
+      return { text, references, ...(quotes.length === 0 ? {} : { quotes }) }
+    }
+
+    /**
+     * Join the text parts of a durable user message (the client node keeps
+     * the event's content parts; prepared content carries a single text).
+     * @param content - message content parts or prepared `{ text }`.
+     * @returns the message's text.
+     */
+    function rewindMessageTextOf(content) {
+      if (typeof content === 'string') return content
+      if (Array.isArray(content)) {
+        return content.filter(part => part?.type === 'text' && typeof part.text === 'string')
+          .map(part => part.text).join('\n')
+      }
+      if (content !== null && typeof content === 'object' && typeof content.text === 'string') return content.text
+      return ''
+    }
+
+    /**
+     * Decode the Host command's JSON receipt.
+     * @param text - command result text.
+     * @returns the receipt with child and source session ids, or undefined.
+     */
+    function parseRewindReceipt(text) {
+      if (typeof text !== 'string' || !text.startsWith(REWIND_RESULT_PREFIX)) return undefined
+      try {
+        const value = JSON.parse(text.slice(REWIND_RESULT_PREFIX.length))
+        if (value === null || typeof value !== 'object') return undefined
+        if (typeof value.sessionId !== 'string' || typeof value.sourceSessionId !== 'string') return undefined
+        return value
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * Map a failed command result to a known failure code.
+     * @param text - command result text, `rewind: <code>: …`.
+     * @returns the code, or 'generic'.
+     */
+    function rewindFailureCode(text) {
+      const match = typeof text === 'string' ? /^rewind: ([a-z][a-z-]*)(?::|$)/u.exec(text) : null
+      return match === null ? 'generic' : match[1]
+    }
+
+    const REWIND_FAILURE_KEYS = Object.freeze({
+      'stop-timeout': 'rewind.errorTimeout',
+      'retract-in-progress': 'rewind.errorBusy',
+      'no-prefix': 'rewind.errorFirst',
+      'message-not-found': 'rewind.errorMissing',
+      'not-a-user-message': 'rewind.errorMissing',
+      'subagent-not-supported': 'rewind.errorSubagent',
+      'unsupported-host': 'rewind.errorUnsupported',
+      'navigate-failed': 'rewind.errorNavigate',
+    })
+
+    /** Locale key for one failure code; unknown codes use the generic message. */
+    function rewindFailureKey(code) {
+      return REWIND_FAILURE_KEYS[code] ?? 'rewind.errorGeneric'
+    }
+
+    /**
+     * Put the attachments of a retracted message back into the rewind child's
+     * composer: image bytes are read through the new session, verbatim file
+     * bytes travel in the receipt. Attachments the browser refuses or the
+     * Host cannot serve are reported once in the composer.
+     * @param scope - client context with sessions and conversation.
+     * @param receipt - decoded rewind receipt.
+     * @param input - the child session's input facade.
+     * @param t - bound locale translator.
+     */
+    async function restoreRewindAttachments(scope, receipt, input, t) {
+      const attachments = Array.isArray(receipt.restore?.attachments) ? receipt.restore.attachments : []
+      if (attachments.length === 0) return
+      const childId = receipt.sessionId
+      const binding = scope.sessions.binding(childId)
+      if (binding === undefined) {
+        input.notify('error', t('rewind.attachmentsFailed'))
+        return
+      }
+      const files = []
+      let failed = 0
+      for (const item of attachments) {
+        try {
+          if (item?.kind === 'image') {
+            const result = await binding.session.readAttachment(item.attachment)
+            if (result?.ok !== true) throw new Error('image attachment read failed')
+            const ref = result.value?.attachment ?? item.attachment
+            files.push(new File([result.value.data], rewindImageName(ref), { type: ref.mediaType }))
+          } else if (item?.kind === 'file') {
+            if (typeof item.dataBase64 !== 'string') throw new Error('file attachment bytes are unavailable')
+            files.push(new File([decodeRewindBase64(item.dataBase64)], item.attachment?.name || 'file', { type: 'application/octet-stream' }))
+          } else {
+            failed += 1
+          }
+        } catch {
+          failed += 1
+        }
+      }
+      // The user navigated away while bytes were being read: the child keeps its
+      // persisted text draft, and no attachment may leak into another session.
+      if (scope.sessions.binding(childId) !== binding) return
+      let drafts
+      try {
+        drafts = scope.conversation.createDrafts(childId, files, true)
+      } catch {
+        failed += files.length
+      }
+      if (drafts !== undefined && drafts.length > 0) {
+        const ids = drafts.map(draft => draft.id)
+        if (!input.addAttachments(ids)) {
+          failed += drafts.length
+          for (const id of ids) {
+            try { scope.conversation.releaseDraftAttachment(id) } catch { /* best-effort release */ }
+          }
+        }
+      }
+      if (failed > 0) input.notify('error', t('rewind.attachmentsFailed'))
+    }
+
+    /**
+     * Ask the Host to retract a message, open the rewind child and restore
+     * the message's text (references and quotes included) and attachments
+     * into that child's composer.
+     * @param scope - client context providing remote.commands, uiWorkspace,
+     *   sessions and conversation.
+     * @param sessionId - source session id.
+     * @param messageId - durable id of the clicked message.
+     * @param t - bound locale translator.
+     * @returns `{ ok: true }` or `{ ok: false, code }` for the clicked action.
+     */
+    async function performRewind(scope, sessionId, messageId, t) {
+      const translate = typeof t === 'function' ? t : key => key
+      let response
+      try {
+        response = await scope.remote.commands.execute(sessionId, `/${REWIND_COMMAND} ${messageId}`, [])
+      } catch {
+        return { ok: false, code: 'generic' }
+      }
+      if (response === null || typeof response !== 'object' || response.ok !== true) return { ok: false, code: 'generic' }
+      const result = response.value?.result
+      if (result === null || typeof result !== 'object') return { ok: false, code: 'generic' }
+      if (result.kind !== 'success') return { ok: false, code: rewindFailureCode(result.text) }
+      const receipt = parseRewindReceipt(result.text)
+      if (receipt === undefined) return { ok: false, code: 'generic' }
+
+      // Stage the child's composer BEFORE the view switches to it. Retaining
+      // the child opens its client binding; the input shell created for it is
+      // the same shell the composer will use when the session is shown, so
+      // the restored draft is already in place on the first rendered frame
+      // (no empty composer that fills in a moment later). When pre-staging is
+      // unavailable the draft is restored after the switch, as before.
+      let input
+      let warm
+      let staged = false
+      if (scope.sessions.scope(receipt.sessionId) === undefined && typeof scope.sessions.retain === 'function') {
+        try {
+          warm = scope.sessions.retain(receipt.sessionId, { source: 'mainView', facets: { conversation: true } })
+        } catch { /* fall back to restoring after the switch */ }
+      }
+      try {
+        const actx = scope.sessions.scope(receipt.sessionId)
+        input = actx === undefined ? undefined : scope.conversation.input.for(actx)
+        if (input !== undefined) {
+          // `setDraft` accepts a complete DraftSnapshot at runtime: the same
+          // path that restores persisted references and quotes after a reload.
+          input.setDraft(rewindDraftFromText(receipt.restore?.text ?? ''))
+          staged = true
+        }
+      } catch {
+        input = undefined
+      }
+      // Attachments use the same shell and start uploading while the view
+      // switches, so their cards are already in place when the child shows.
+      const attachments = staged && input !== undefined
+        ? restoreRewindAttachments(scope, receipt, input, translate).catch(() => {
+          try { input.notify('error', translate('rewind.attachmentsFailed')) } catch { /* best-effort */ }
+        })
+        : undefined
+      try {
+        scope.uiWorkspace.openSession(receipt.sessionId)
+      } catch {
+        try { warm?.release?.() } catch { /* best-effort */ }
+        return { ok: false, code: 'navigate-failed' }
+      }
+      if (!staged) {
+        try {
+          const actx = scope.sessions.scope(receipt.sessionId)
+          input = actx === undefined ? undefined : scope.conversation.input.for(actx)
+          if (input === undefined) throw new Error('the rewind session input is unavailable')
+          input.setDraft(rewindDraftFromText(receipt.restore?.text ?? ''))
+        } catch {
+          try {
+            if (input !== undefined) input.notify('error', translate('rewind.restoreFailed'))
+          } catch { /* the notice is best-effort */ }
+        }
+      }
+      try { warm?.release?.() } catch { /* best-effort */ }
+      // The Host archives the source in the background after it settles; the
+      // client only waits for the attachment staging it may have started.
+      try {
+        if (attachments !== undefined) await attachments
+        else if (input !== undefined) await restoreRewindAttachments(scope, receipt, input, translate)
+      } catch {
+        try { input?.notify('error', translate('rewind.attachmentsFailed')) } catch { /* best-effort */ }
+      }
+      return { ok: true }
+    }
+
+    const rewindStyles = Object.freeze({
+      wrap: { display: 'inline-flex', alignItems: 'center', gap: '4px' },
+      button: {
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        width: 'calc(28px + var(--dsh-content-font-delta, 0px))', height: 'calc(28px + var(--dsh-content-font-delta, 0px))',
+        padding: '6px', border: 'none', borderRadius: 'var(--dsw-radius-sm)', background: 'transparent',
+        color: 'var(--dsw-alias-label-tertiary)', cursor: 'pointer', opacity: 1,
+      },
+      busy: { cursor: 'progress', opacity: 0.55 },
+      error: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)', whiteSpace: 'nowrap' },
+    })
+
+    /** Curved back-arrow glyph for the retract action (inline, no extra import). */
+    function rewindIcon() {
+      return h('svg', {
+        viewBox: '0 0 24 24', width: 15, height: 15, fill: 'none', stroke: 'currentColor',
+        strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+      },
+      h('path', { d: 'M9 14 4 9l5-5' }),
+      h('path', { d: 'M4 9h10.5a5.5 5.5 0 0 1 0 11H11' }))
+    }
+
+    /**
+     * Per-user-message retract action registered in
+     * `conversation.chat.user-actions`.
+     * @param props - owner `messageId`, injected `retract`, and the bound
+     *   locale translator.
+     * @returns the action button, its busy state, or an inline failure note.
+     */
+    function RewindAction(props) {
+      const { messageId, retract, t } = props
+      const [pending, setPending] = React.useState(false)
+      const [failure, setFailure] = React.useState(null)
+      const alive = React.useRef(true)
+      // Synchronous guard: two clicks dispatched before React re-renders the
+      // busy state must still send one retraction, not two.
+      const inFlight = React.useRef(false)
+      React.useEffect(() => () => { alive.current = false }, [])
+      const onClick = React.useCallback(() => {
+        if (inFlight.current) return
+        inFlight.current = true
+        setPending(true)
+        setFailure(null)
+        Promise.resolve(retract(messageId)).then((result) => {
+          if (!alive.current) return
+          if (result?.ok === true) return
+          inFlight.current = false
+          setPending(false)
+          setFailure(t(rewindFailureKey(result?.code)))
+        }, () => {
+          if (!alive.current) return
+          inFlight.current = false
+          setPending(false)
+          setFailure(t('rewind.errorGeneric'))
+        })
+      }, [messageId, retract, t])
+      const label = pending ? t('rewind.busy') : t('rewind.action')
+      return h('span', { style: rewindStyles.wrap, 'data-curator-rewind': 'action-wrap' },
+        h('button', {
+          type: 'button',
+          'aria-label': label,
+          'aria-busy': pending || undefined,
+          title: label,
+          'data-curator-rewind': 'action',
+          'data-action-ongoing': pending || undefined,
+          style: pending ? { ...rewindStyles.button, ...rewindStyles.busy } : rewindStyles.button,
+          onClick,
+        }, rewindIcon()),
+        failure === null ? null : h('span', { role: 'status', style: rewindStyles.error, 'data-curator-rewind': 'error' }, failure))
+    }
+
     return {
       inject: ['slots', 'configForms', 'locale'],
       /** Parsing/serialization and pure form helpers are exposed for the client contract tests. */
+      /** Message retraction helpers are exposed for the client contract tests. */
+      rewindDraft: {
+        fromText: rewindDraftFromText,
+        formatQuoteText: formatRewindQuoteText,
+        quoteTextOf: rewindQuoteTextOf,
+        messageTextOf: rewindMessageTextOf,
+        parseReceipt: parseRewindReceipt,
+        failureCode: rewindFailureCode,
+        failureKey: rewindFailureKey,
+        imageName: rewindImageName,
+        decodeBase64: decodeRewindBase64,
+      },
+      rewindAction: {
+        perform: performRewind,
+        restoreAttachments: restoreRewindAttachments,
+        Action: RewindAction,
+      },
       settingsTransfer: {
         parse: parseSettingsDocument,
         serialize: serializeSettingsDocument,
@@ -1164,6 +1624,22 @@ window.__ModuleLoader__.load({
           name: 'plugins.bundle.config',
           key: BUNDLE_KEY,
         }, SettingsFormBound))), 'context-curator: settings page')
+
+        // Message retraction is registered only when the conversation services
+        // exist. A missing optional service removes the button; it never
+        // affects the settings page above.
+        if (typeof ctx.inject !== 'function') return
+        ctx.inject(['remote', 'remote.commands', 'uiWorkspace', 'sessions', 'conversation'], (scope) => {
+          scope.effect(() => scope.slots.inject('conversation.chat.user-actions', () => scope.slots.register({
+            name: 'conversation.chat.user-actions',
+            id: 'curator-retract',
+            order: 50,
+            locale: LOCALE_NS,
+            inject: (sessionId) => ({
+              retract: (messageId) => performRewind(scope, sessionId, messageId, t),
+            }),
+          }, RewindAction)), 'context-curator: retract action')
+        })
       },
     }
   },
